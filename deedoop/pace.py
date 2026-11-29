@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import logging
 import platform
 import sys
@@ -38,6 +39,14 @@ DEFAULT_LIMIT_MBPS = 40
 MIN_LIMIT_MBPS, MAX_LIMIT_MBPS = 5, 2000
 FULL_FLUSH_SECONDS = 2.0
 GENTLE_FLUSH_SECONDS = 10.0
+# The index on an array disk: every write there also reads and writes parity,
+# so scan results wait in memory and are written about once a minute, and the
+# write-ahead log is copied into the database about once a minute too (by the
+# worker's regular WAL shrink) instead of every 4 MB. A crash loses at most a
+# minute of reading; the scan reads those files again when it resumes.
+ARRAY_FLUSH_SECONDS = 60.0
+ARRAY_BATCH_ROWS = 50_000
+ARRAY_AUTOCHECKPOINT_PAGES = 16_384  # 64 MB of 4 KB pages, the WAL size limit
 # The benchmark proposes at most this many disks at once while the scan shares
 # the server; full speed may use every disk the benchmark found worth it.
 SHARED_MAX_DISKS = 2
@@ -62,7 +71,9 @@ def limit_bytes(settings: dict) -> int:
     return max(MIN_LIMIT_MBPS, min(mbps, MAX_LIMIT_MBPS)) * 1_000_000
 
 
-def flush_seconds(settings: dict) -> float:
+def flush_seconds(settings: dict, on_array: bool = False) -> float:
+    if on_array:
+        return ARRAY_FLUSH_SECONDS
     return GENTLE_FLUSH_SECONDS if pace_of(settings) == "gentle" else FULL_FLUSH_SECONDS
 
 
@@ -163,26 +174,66 @@ def _mount_of(path: Path, mountinfo: str) -> tuple[str, str] | None:
     return (best[1], best[2]) if best else None
 
 
-def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
-                mountinfo: str = "/proc/self/mountinfo") -> list[dict[str, str]]:
-    """Where the index database lives on the server, when that slows other
-    containers down: on an array disk (every write also updates parity) or
-    through /mnt/user (Unraid's share layer, which every container goes
-    through). Empty when it is fine or cannot be told."""
+def index_place(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
+                mountinfo: str = "/proc/self/mountinfo") -> dict:
+    """Where the index database lives: the array disks holding it (every write
+    there also updates parity) and whether /config goes through /mnt/user
+    (``shfs``, Unraid's share layer, which every container goes through)."""
     m = _mount_of(config_dir, mountinfo)
     if m is None:
-        return []
+        return {"array": [], "shfs": False}
     root, fstype = m
-    notes = []
     rel = root.strip("/")
-    on_array = sorted(d.name for d in mnt.glob("disk[0-9]*") if rel and (d / rel / db_name).is_file())
-    if on_array:
+    return {"array": sorted(d.name for d in mnt.glob("disk[0-9]*") if rel and (d / rel / db_name).is_file()),
+            "shfs": fstype == "fuse.shfs"}
+
+
+@functools.cache
+def index_on_array(config_dir: Path, mnt: Path) -> bool:
+    """Checked once per process: moving /config needs a container restart."""
+    return bool(index_place(config_dir, mnt)["array"])
+
+
+def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
+                mountinfo: str = "/proc/self/mountinfo") -> list[dict[str, str]]:
+    """Setup notes when where the index lives slows other containers down.
+    Empty when it is fine or cannot be told."""
+    place = index_place(config_dir, mnt, db_name, mountinfo)
+    notes = []
+    if place["array"]:
         notes.append({"level": "err", "text": (
-            f"The index is on the array ({', '.join(on_array)}), so every write also updates parity and slows "
-            "the other containers' disks. Set the appdata share to stay on a pool (cache), then move "
-            "deedoop's appdata folder there.")})
-    if fstype == "fuse.shfs":
+            f"The index is on the array ({', '.join(place['array'])}), so every write also updates parity. "
+            "deedoop already saves scan results in memory and writes them about once a minute. Best: keep /config "
+            "on an SSD outside the array (a pool, or an unassigned disk), even a small one; the index needs a "
+            "few GB at most."), "guide": "/guide/array"})
+    if place["shfs"]:
         notes.append({"level": "tip", "text": (
             "/config is mapped through /mnt/user, Unraid's share layer, which every container goes through. "
-            "Mapping it to the pool directly, for example /mnt/cache/appdata/deedoop, takes the index writes off it.")})
+            "Mapping it to the disk or pool that holds it, for example /mnt/disk1/appdata/deedoop or "
+            "/mnt/cache/appdata/deedoop, takes the index writes off it.")})
     return notes
+
+
+def array_checklist(place: dict, settings: dict, thumbs_dir: Path, config_dir: Path, slots: int) -> list[dict]:
+    """This server's setup as the in-app guide shows it (/guide/array): one row
+    per thing that matters while the index is on the array, ``ok`` when it is
+    already as good as it gets without an SSD."""
+    on_array = bool(place["array"])
+    thumbs_on_config = thumbs_dir == config_dir / "thumbs" or config_dir in thumbs_dir.parents
+    return [
+        {"label": "Where the index is", "ok": not on_array,
+         "now": f"on the array ({', '.join(place['array'])})" if on_array else "not on an array disk",
+         "fix": "An SSD outside the array (a pool or an unassigned disk) takes every index write off parity."},
+        {"label": "How /config is mapped", "ok": not place["shfs"],
+         "now": "through /mnt/user (Unraid's share layer)" if place["shfs"] else "directly",
+         "fix": "Map Appdata to the disk that holds it, for example /mnt/disk1/appdata/deedoop."},
+        {"label": "Thumbnails", "ok": not (on_array and thumbs_on_config),
+         "now": f"in {thumbs_dir}",
+         "fix": "Set the template's Thumbnail cache to /tmp/deedoop-thumbs to keep them in RAM."},
+        {"label": "Scan speed", "ok": pace_of(settings) == "gentle",
+         "now": "Gentle" if pace_of(settings) == "gentle" else "Full speed",
+         "fix": "Gentle reads only when other containers are not waiting on a disk, and caps each disk."},
+        {"label": "Disks read at once", "ok": slots <= SHARED_MAX_DISKS,
+         "now": str(slots),
+         "fix": f"{SHARED_MAX_DISKS} at most: each disk read also competes with the index writes for the controller."},
+    ]

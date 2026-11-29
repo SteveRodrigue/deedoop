@@ -492,10 +492,17 @@ def connect(path: Path | str) -> sqlite3.Connection:
     # After a checkpoint the write-ahead log is cut back to this size instead of
     # staying as large as it once grew (it reached gigabytes in a long first scan).
     conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
+    conn.execute(f"PRAGMA wal_autocheckpoint={int(AUTOCHECKPOINT_PAGES)}")
     return conn
 
 
 WAL_SIZE_LIMIT = 64 << 20
+# SQLite copies the write-ahead log into the database every this many pages.
+# A scan whose index is on an array disk raises it for its own process (see
+# pace.py), so the random writes of a checkpoint, each also a parity update,
+# come about once a minute instead of every 4 MB.
+DEFAULT_AUTOCHECKPOINT_PAGES = 1000
+AUTOCHECKPOINT_PAGES = DEFAULT_AUTOCHECKPOINT_PAGES
 
 
 def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:

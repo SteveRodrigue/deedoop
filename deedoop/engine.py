@@ -56,7 +56,7 @@ from .discovery import natural_key, sync_share_roots
 from .hashing import Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
 from .metadata import METADATA_EXTS, Reader, exiftool_available
-from .scanner import Excluder, walk_root
+from .scanner import BATCH_ROWS, Excluder, walk_root
 from .similar import DEFAULT_THRESHOLD, MAX_DISTANCE, rebuild_pairs, rebuild_similar_groups, similar_hashes
 
 log = logging.getLogger("deedoop.engine")
@@ -73,6 +73,7 @@ class ScanContext:
     job_id: int
     control: Control
     status: Status
+    index_on_array: bool = False  # set by run_scan: scan results wait in memory longer (see pace.py)
 
 
 def _disks_in_order(rows: list[sqlite3.Row]) -> list[str]:
@@ -258,6 +259,18 @@ def _route_pillow_warnings() -> None:
 
 def run_scan(ctx: ScanContext) -> dict:
     _route_pillow_warnings()
+    ctx.index_on_array = pace.index_on_array(ctx.db_path.parent, ctx.mnt)
+    if ctx.index_on_array:
+        # every connection this scan opens checkpoints rarely; the worker's
+        # regular WAL shrink still copies the log in about once a minute
+        db.AUTOCHECKPOINT_PAGES = pace.ARRAY_AUTOCHECKPOINT_PAGES
+    try:
+        return _run_scan(ctx)
+    finally:
+        db.AUTOCHECKPOINT_PAGES = db.DEFAULT_AUTOCHECKPOINT_PAGES
+
+
+def _run_scan(ctx: ScanContext) -> dict:
     conn = db.connect(ctx.db_path)
     try:
         sync_share_roots(conn, ctx.mnt)
@@ -274,6 +287,7 @@ def run_scan(ctx: ScanContext) -> dict:
         st.log("info", f"{len(roots)} folders on {len(disks)} disks, "
                        f"{'one disk at a time' if slots(settings, len(disks)) == 1 else str(slots(settings, len(disks))) + ' disks at once, each on to its next phase as soon as it is done'}, "
                        f"{pace.describe(settings)}; "
+                       f"{'index on the array, so results are written about once a minute; ' if ctx.index_on_array else ''}"
                        f"scanners: {', '.join(scanners.REGISTRY[k].label for k in on) or 'none (raw content only)'}")
         for d in disks:
             st.disk(d, state="waiting", pos=0)
@@ -292,7 +306,8 @@ def run_scan(ctx: ScanContext) -> dict:
                 files = new = changed = 0
                 for r in rows:
                     res = walk_root(c, r, ctx.job_id, excluder, ctx.control, st,
-                                    batch_seconds=pace.flush_seconds(settings))
+                                    batch_seconds=pace.flush_seconds(settings, ctx.index_on_array),
+                                    batch_rows=pace.ARRAY_BATCH_ROWS if ctx.index_on_array else BATCH_ROWS)
                     files, new, changed = files + res.files, new + res.new, changed + res.changed
                 st.disk(disk, state="walked", current="")
                 st.log("info", f"{disk}: {files:,} files, {new:,} new, {changed:,} changed")
@@ -556,7 +571,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
     st, control = ctx.status, ctx.control
     conn = db.connect(ctx.db_path)
     threads = max(1, int(settings["hash_threads"]))
-    flush_every = pace.flush_seconds(settings)  # gentle: fewer, larger commits to the cache pool
+    flush_every = pace.flush_seconds(settings, ctx.index_on_array)  # results wait in memory, then one commit
     pending: list[tuple] = []
     errors: list[tuple] = []
     last_flush = time.monotonic()

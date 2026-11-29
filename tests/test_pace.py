@@ -209,3 +209,83 @@ def test_index_on_the_cache_pool_needs_no_note(tmp_path):
     write(mnt / "cache/appdata/deedoop/deedoop.db", b"")
     assert pace.index_notes(Path("/config"), mnt, mountinfo=_mi(tmp_path, "/appdata/deedoop", "btrfs", "/dev/nvme0n1p1")) == []
     assert pace.index_notes(Path("/config"), mnt, mountinfo=str(tmp_path / "missing")) == []
+
+
+# -- the index on the array (no cache pool) -------------------------------------------------
+
+
+def test_index_on_the_array_batches_scan_writes_in_memory(unraid, monkeypatch):
+    for i in range(30):
+        write(unraid.mnt / f"disk1/Photos/f{i}.bin", b"same" * 100)
+    c = db.connect(unraid.db_path)
+    db.set_settings(c, {"shares": ["Photos"]})
+    jid = db.enqueue_job(c, "scan")
+    c.close()
+    monkeypatch.setattr(pace, "index_on_array", lambda config_dir, mnt: True)
+    seen = []
+    real_connect = db.connect
+
+    def connect(path):
+        conn = real_connect(path)
+        seen.append(conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0])
+        return conn
+
+    monkeypatch.setattr(db, "connect", connect)
+    st = Status()
+    run_scan(ScanContext(unraid.db_path, unraid.mnt, jid, Control(), st))
+    lines, _ = st.log_since(0)
+    assert any("index on the array, so results are written about once a minute" in str(x) for x in lines)
+    assert seen and set(seen) == {pace.ARRAY_AUTOCHECKPOINT_PAGES}
+    assert db.AUTOCHECKPOINT_PAGES == db.DEFAULT_AUTOCHECKPOINT_PAGES  # put back for the rest of the process
+    c = real_connect(unraid.db_path)
+    assert c.execute("SELECT COUNT(*) FROM hashes WHERE kind = 'blake3'").fetchone()[0] == 30  # all written at the end
+    c.close()
+
+
+def test_array_flush_is_once_a_minute_whatever_the_pace():
+    assert pace.flush_seconds({"scan_pace": "full"}, on_array=True) == pace.ARRAY_FLUSH_SECONDS == 60
+    assert pace.flush_seconds({"scan_pace": "gentle"}, on_array=False) == pace.GENTLE_FLUSH_SECONDS
+
+
+def test_thumbnail_cache_can_move_to_ram_but_never_onto_mnt(tmp_path, monkeypatch):
+    from deedoop import config
+
+    monkeypatch.setenv("DEEDOOP_CONFIG", str(tmp_path / "config"))
+    monkeypatch.setenv("DEEDOOP_MNT", str(tmp_path / "mnt"))
+    monkeypatch.setenv("DEEDOOP_THUMBS", "/tmp/deedoop-thumbs")
+    monkeypatch.setenv("DEEDOOP_THUMB_CACHE_MB", "256")
+    cfg = config.load()
+    assert cfg.thumbs_dir == Path("/tmp/deedoop-thumbs") and cfg.thumb_cache_bytes == 256 << 20
+    monkeypatch.setenv("DEEDOOP_THUMBS", str(tmp_path / "mnt/disk1/thumbs"))  # SC2: nothing written on /mnt
+    monkeypatch.setenv("DEEDOOP_THUMB_CACHE_MB", "lots")
+    cfg = config.load()
+    assert cfg.thumbs_dir == tmp_path / "config/thumbs" and cfg.thumb_cache_bytes == 1024 << 20
+
+
+# -- the in-app guide ----------------------------------------------------------------------
+
+
+def test_checklist_marks_what_to_change_on_the_array(tmp_path):
+    cfg_dir = tmp_path / "config"
+    place = {"array": ["disk1"], "shfs": True}
+    rows = pace.array_checklist(place, {"scan_pace": "full"}, cfg_dir / "thumbs", cfg_dir, 4)
+    assert [r["ok"] for r in rows] == [False, False, False, False, False]
+    rows = pace.array_checklist({"array": ["disk1"], "shfs": False}, {"scan_pace": "gentle"},
+                                Path("/tmp/deedoop-thumbs"), cfg_dir, 2)
+    assert [r["label"] for r in rows if not r["ok"]] == ["Where the index is"]
+    rows = pace.array_checklist({"array": [], "shfs": False}, {}, cfg_dir / "thumbs", cfg_dir, 1)
+    assert all(r["ok"] for r in rows)  # thumbnails in /config are fine off the array
+
+
+def test_guide_and_hints_show_when_the_index_is_on_the_array(unraid, monkeypatch):
+    with make_client(unraid) as client:
+        assert "array-hint" not in client.get("/").text
+        page = client.get("/guide/array").text
+        assert "is not on an array disk right now" in page
+        monkeypatch.setattr(pace, "index_on_array", lambda config_dir, mnt: True)
+        monkeypatch.setattr(pace, "index_place", lambda config_dir, mnt, *a, **kw: {"array": ["disk2"], "shfs": True})
+        assert 'href="/guide/array"' in client.get("/").text
+        assert 'href="/guide/array"' in client.get("/setup").text
+        page = client.get("/guide/array").text
+        assert "deedoop's index is on <strong>disk2</strong>" in page
+        assert "/mnt/disk2/appdata/deedoop" in page and page.count('class="pill warn"') == 3  # index, shfs, thumbnails

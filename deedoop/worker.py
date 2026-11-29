@@ -27,8 +27,8 @@ from .engine import ScanContext, regroup, run_scan
 log = logging.getLogger("deedoop.worker")
 
 PERSIST_SECONDS = 5.0
+ARRAY_PERSIST_SECONDS = 15.0  # the index on an array disk: fewer progress writes (each one updates parity)
 WAL_SHRINK_SECONDS = 60.0
-THUMB_CACHE_MAX = 1 << 30   # thumbnails in /config/thumbs; the oldest go first beyond this
 
 
 def _parse_hhmm(s: str) -> dt.time:
@@ -297,7 +297,7 @@ class Worker:
         if time.time() - self._last_purge_check < 3600:
             return
         self._last_purge_check = time.time()
-        prune_thumbnails(self.cfg.config_dir / "thumbs", THUMB_CACHE_MAX)
+        prune_thumbnails(self.cfg.thumbs_dir, self.cfg.thumb_cache_bytes)
         conn = db.connect(self.cfg.db_path)
         try:
             if changes.gate(conn, self.cfg.mnt)["open"]:
@@ -372,7 +372,8 @@ class Worker:
         conn = db.connect(self.cfg.db_path)
         last_shrink = time.monotonic()
         try:
-            while not stop.wait(PERSIST_SECONDS):
+            every = ARRAY_PERSIST_SECONDS if pace.index_on_array(self.cfg.config_dir, self.cfg.mnt) else PERSIST_SECONDS
+            while not stop.wait(every):
                 conn.execute("UPDATE jobs SET progress = ? WHERE id = ?",
                              (json.dumps(self.status.snapshot()), job_id))
                 db.add_log(conn, job_id, self.status.drain_log())

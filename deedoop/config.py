@@ -38,9 +38,28 @@ class AppConfig:
     tls_names: tuple[str, ...] = ()
     """Extra host names and addresses for the self-signed certificate (``DEEDOOP_TLS_NAMES``)."""
 
+    thumbs: Path | None = None
+    """Thumbnail and poster cache (``DEEDOOP_THUMBS``); default ``/config/thumbs``.
+    ``/tmp/deedoop-thumbs`` keeps it in RAM, off the array, rebuilt after a restart."""
+    thumb_cache_mb: int = 1024
+    """The cache's size limit (``DEEDOOP_THUMB_CACHE_MB``); the oldest go first beyond it."""
+
     @property
     def db_path(self) -> Path:
         return self.config_dir / "deedoop.db"
+
+    @property
+    def thumbs_dir(self) -> Path:
+        # SC2: deedoop writes nothing on /mnt outside safepath, so a cache path
+        # there (or a relative one) is ignored and the default is used.
+        t = self.thumbs
+        if t is None or not t.is_absolute() or t == self.mnt or self.mnt in t.parents:
+            return self.config_dir / "thumbs"
+        return t
+
+    @property
+    def thumb_cache_bytes(self) -> int:
+        return max(16, self.thumb_cache_mb) << 20
 
 
 ON = {"1", "on", "true", "yes"}
@@ -49,6 +68,13 @@ ON = {"1", "on", "true", "yes"}
 def env(name: str, default: str | None = None) -> str | None:
     """``DEEDOOP_<name>`` from the environment."""
     return os.environ.get("DEEDOOP_" + name, default)
+
+
+def _int(value: str | None, default: int) -> int:
+    try:
+        return int(value) if value else default
+    except ValueError:
+        return default
 
 
 def load() -> AppConfig:
@@ -66,5 +92,7 @@ def load() -> AppConfig:
         https=(env("HTTPS") or "").strip().lower() in ON,
         tls_cert=Path(env("TLS_CERT") or config_dir / "tls" / "cert.pem"),
         tls_key=Path(env("TLS_KEY") or config_dir / "tls" / "key.pem"),
+        thumbs=Path(env("THUMBS")) if env("THUMBS") else None,
+        thumb_cache_mb=_int(env("THUMB_CACHE_MB"), 1024),
         tls_names=tuple(n.strip() for n in (env("TLS_NAMES") or "").split(",") if n.strip()),
     )

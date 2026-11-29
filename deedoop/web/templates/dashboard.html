@@ -25,6 +25,11 @@
 </section>
 {% endif %}
 
+{% if index_on_array %}
+<p class="bench-note small" id="array-hint">deedoop's index is on an array disk, so its writes also update parity and can slow
+  your other containers. <a href="/guide/array">What this means and what you can do</a></p>
+{% endif %}
+
 {% if raw_only %}
 <p class="flash ok">Raw content only: every scanner is off on the <a href="/setup#scanners">Setup</a> screen, so deedoop finds byte-identical files and nothing else.</p>
 {% endif %}

@@ -160,7 +160,8 @@
     <span class="muted small">1 suits spinning disks; more helps only on fast SSDs</span></label>
   <h3 id="scan-speed">Sharing the server</h3>
   <p class="muted small">The disks deedoop reads are the ones your other containers use, and the index sits with their appdata.</p>
-  {% for n in index_notes %}<p class="{{ 'flash err' if n.level == 'err' else 'bench-note' }} small">{{ n.text }}</p>{% endfor %}
+  {% for n in index_notes %}<p class="{{ 'flash err' if n.level == 'err' else 'bench-note' }} small">{{ n.text }}{% if n.guide %}
+    <a href="{{ n.guide }}">What this means and what you can do</a>{% endif %}</p>{% endfor %}
   <label class="radio pace"><input type="radio" name="scan_pace" value="gentle" {{ "checked" if settings.scan_pace != "full" }}>
     <span><strong>Gentle</strong> <span class="muted small">(default)</span>. Other containers come first: deedoop reads when they are not
     waiting on a disk, at most <input type="number" name="read_limit_mbps" min="5" max="2000" value="{{ settings.read_limit_mbps }}" aria-label="MB/s per disk" style="width:5em"> MB/s per disk,

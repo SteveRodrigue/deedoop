@@ -427,3 +427,5 @@ button.danger { --edge: var(--err); }
 .bench-note p { margin: 0 0 8px; }
 table.compare { max-width: 640px; }
 table.compare tr.changed td:first-child { font-weight: 600; }
+ul.guide li, ol.steps li { margin-bottom: 8px; }
+table.checks td:last-child { width: 1%; white-space: nowrap; }
