@@ -519,6 +519,21 @@ def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
         conn.execute("PRAGMA busy_timeout=60000")
 
 
+def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: int = 100) -> bool:
+    """Run one small write that can be skipped, waiting at most ``wait_ms`` for
+    the write lock (a scan may hold it for a while). False when it was skipped."""
+    conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
+    try:
+        conn.execute(sql, params)
+        return True
+    except sqlite3.OperationalError as e:
+        if "locked" not in str(e) and "busy" not in str(e):
+            raise
+        return False
+    finally:
+        conn.execute("PRAGMA busy_timeout=60000")
+
+
 def init(path: Path | str, log: logging.Logger | None = None) -> None:
     """Create or upgrade the database. On a big index after an upgrade this can
     take minutes (a large write-ahead log to fold in, new indexes to build), so

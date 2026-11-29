@@ -9,6 +9,28 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.13.3] - 2026-11-29
+
+Pages load at once after a restart in the middle of a scan ([#37](https://github.com/SteveRodrigue/deedoop/pull/37)).
+
+### Fixed
+
+- After a crash or a stop during a scan, the first page took seconds (or up to
+  a minute, then failed) to load, and meanwhile nothing else answered, not even
+  the health check. The resumed scan was writing, and the sign-in check of
+  every request waited for its write lock inside the web server's main loop.
+  The checks now run in a worker thread, and noting a visit on the session
+  never waits for a scan: it is skipped and tried on the next page.
+- Saving the shares in Setup no longer waits for a scan in the main loop either.
+
+### Changed
+
+- The start-up page says "deedoop is getting its database ready" and covers a
+  restart after a stop mid-scan, not only an update. When the database cannot
+  be opened (a damaged index file, another container holding it, permissions),
+  it says so and what to do, instead of waiting forever. The raw error stays in
+  the container log only (SC8).
+
 ## [0.13.2] - 2026-11-29
 
 Steadier time left for each phase ([#36](https://github.com/SteveRodrigue/deedoop/pull/36)).

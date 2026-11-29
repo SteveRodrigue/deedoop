@@ -1,8 +1,8 @@
 """The web UI answers from the first second, even while the database is being
 upgraded.
 
-After an update, opening the database can take minutes on a big index (a large
-write-ahead log to fold in, new indexes to build). Until then the server used
+After an update or a stop in the middle of a scan, opening the database can take
+minutes on a big index (a large write-ahead log to fold in, new indexes to build). Until then the server used
 not to listen at all, and deedoop looked dead. :class:`StartupGate` listens at
 once: it serves a page that says what is happening and reloads itself, and
 hands every request to the real app once it is ready. It shows no data and
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import logging
+import sqlite3
 import threading
 from collections.abc import Callable
 
@@ -20,7 +21,7 @@ log = logging.getLogger("deedoop.startup")
 
 WAITING_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="5"><title>Starting · deedoop</title>
+<meta http-equiv="refresh" content="{refresh}"><title>Starting · deedoop</title>
 <style>
 :root { color-scheme: light dark; --bg: #f3f5f8; --card: #fff; --ink: #14213d; --muted: #52607a; --line: #d5dbe4; }
 @media (prefers-color-scheme: dark) { :root { --bg: #0e1622; --card: #162030; --ink: #e6edf5; --muted: #9aa8bc; --line: #26344a; } }
@@ -30,14 +31,39 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 h1 { font-size: 20px; margin: 0 0 8px; } p { margin: 8px 0; } .muted { color: var(--muted); font-size: 14px; }
 </style></head>
 <body><main><section>
-<h1>deedoop is upgrading its database</h1>
-<p>This happens once after an update. On a big index it can take several minutes, longer if the appdata
-folder is on an array disk rather than the cache pool.</p>
-<p><strong>Now: {step}</strong></p>
-<p class="muted">This page reloads by itself every 5 seconds. Please do not restart the container: the work
-would start over. The container log (Docker tab, deedoop icon, Logs) shows each step.</p>
+<h1>{title}</h1>
+{body}
 </section></main></body></html>
 """
+
+WAITING_TITLE = "deedoop is getting its database ready"
+WAITING_BODY = """<p>After an update, or when the container stopped in the middle of a scan, opening a big index
+can take several minutes, longer if the appdata folder is on an array disk rather than a pool.</p>
+<p><strong>Now: {step}</strong></p>
+<p class="muted">This page reloads by itself every 5 seconds. Please do not restart the container: the work
+would start over. The container log (Docker tab, deedoop icon, Logs) shows each step.</p>"""
+FAILED_TITLE = "deedoop could not open its database"
+FAILED_BODY = """<p><strong>{problem}</strong></p>
+<p>The container log (Docker tab, deedoop icon, Logs) has the details. Restart the container once the cause is
+fixed; this page checks again every 30 seconds.</p>"""
+
+
+def problem_text(e: BaseException) -> str:
+    """What went wrong, in words fit for a page anyone can load: never the raw
+    message, which may hold paths (SC8)."""
+    msg = str(e).lower()
+    if isinstance(e, sqlite3.DatabaseError) and ("malformed" in msg or "not a database" in msg):
+        return ("The index file (deedoop.db in /config) is damaged. Move it and its -wal and -shm files aside; "
+                "deedoop then starts with an empty index and the next scan rebuilds it.")
+    if isinstance(e, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg):
+        return ("Another program is holding the index file (deedoop.db in /config). Make sure only one deedoop "
+                "container uses this appdata folder.")
+    if isinstance(e, sqlite3.OperationalError) and ("readonly" in msg or "unable to open" in msg or "disk i/o" in msg):
+        return "The index file in /config cannot be read or written. Check the folder's permissions and free space."
+    if isinstance(e, OSError):
+        return "A file in /config cannot be read or written. Check the folder's permissions and free space."
+    return f"Unexpected error ({type(e).__name__})."
+
 
 HEADERS = [
     (b"content-type", b"text/html; charset=utf-8"),
@@ -109,8 +135,14 @@ class StartupGate:
             await send({"type": "http.response.body", "body": body})
             return
         await send({"type": "http.response.start", "status": 503, "headers": HEADERS})
-        page = WAITING_PAGE.replace("{step}", html.escape(self._step.step))
-        await send({"type": "http.response.body", "body": page.encode()})
+        await send({"type": "http.response.body", "body": self.page().encode()})
+
+    def page(self) -> str:
+        if self.error is not None:
+            title, body, refresh = FAILED_TITLE, FAILED_BODY.replace("{problem}", html.escape(problem_text(self.error))), "30"
+        else:
+            title, body, refresh = WAITING_TITLE, WAITING_BODY.replace("{step}", html.escape(self._step.step)), "5"
+        return WAITING_PAGE.replace("{title}", title).replace("{body}", body).replace("{refresh}", refresh)
 
     async def _lifespan(self, receive, send) -> None:
         while True:
