@@ -9,6 +9,19 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.14.1] - 2026-11-29
+
+Unraid's WebUI link works with HTTPS on ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Fixed
+
+- With `DEEDOOP_HTTPS=on`, plain `http://` on the web UI port did not answer,
+  so the Docker tab's **WebUI** link (`http://[IP]:[PORT:8080]/`) opened nothing.
+  The port now looks at the first byte of each connection: a TLS handshake is
+  served as before, and plain HTTP gets only a `308` redirect to `https://` on
+  the same host and port. No page, cookie or part of the request is sent back
+  over plain HTTP, and there is still no HSTS.
+
 ## [0.14.0] - 2026-11-29
 
 Every tab answers at once on a big index ([#39](https://github.com/SteveRodrigue/deedoop/pull/39)).
