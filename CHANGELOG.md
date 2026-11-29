@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.13.2] - 2026-11-29
 
-Steadier time left for each phase (#PR).
+Steadier time left for each phase ([#36](https://github.com/SteveRodrigue/deedoop/pull/36)).
 
 ### Changed
 
