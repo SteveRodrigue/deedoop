@@ -12,7 +12,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 ## [0.13.0] - 2026-11-29
 
 Each disk starts its next scan phase as soon as it is done with the last one
-([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+([#33](https://github.com/SteveRodrigue/deedoop/pull/33)).
 
 ### Changed
 
