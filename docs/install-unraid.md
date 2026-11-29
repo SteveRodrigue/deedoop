@@ -193,9 +193,10 @@ moves.
 Set **HTTPS** to `on`. deedoop uses `cert.pem` and `key.pem` from
 `/mnt/user/appdata/deedoop/tls/` if you put them there, otherwise it makes a
 self-signed certificate (your browser warns once; Setup shows the fingerprint
-to compare). Then edit the container in the advanced view and change
-**WebUI** to `https://[IP]:[PORT:8080]/`, so the Docker tab's **WebUI** link
-opens the right address. Plain `http://` no longer answers on that port.
+to compare). The Docker tab's **WebUI** link still says `http://`, and that
+is fine: plain `http://` on that port only answers with a redirect to
+`https://`. If you prefer to skip the redirect, edit the container in the
+advanced view and change **WebUI** to `https://[IP]:[PORT:8080]/`.
 
 ## Updating
 

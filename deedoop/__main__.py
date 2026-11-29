@@ -16,11 +16,10 @@ from .config import load
 
 
 def serve() -> None:
-    import ssl
-
     import uvicorn
 
     from . import tls
+    from .tls_port import sniffing_protocol
     from .web.app import create_app
     from .web.startup import StartupGate
     from .worker import Worker
@@ -29,9 +28,9 @@ def serve() -> None:
     info = tls.prepare(cfg)
     extra = {}
     if info.enabled:
-        # SC8: TLS 1.2+ with forward-secret AEAD ciphers (tls.CIPHERS).
-        extra = {"ssl_certfile": str(info.cert_path), "ssl_keyfile": str(info.key_path),
-                 "ssl_version": ssl.PROTOCOL_TLS_SERVER, "ssl_ciphers": tls.CIPHERS}
+        # SC8: TLS 1.2+ with forward-secret AEAD ciphers (tls.server_context). The port
+        # also answers plain http:// with a redirect, for Unraid's WebUI link (tls_port.py).
+        extra = {"http": sniffing_protocol(tls.server_context(info.cert_path, info.key_path))}
         logging.getLogger("deedoop.tls").info(
             "HTTPS on with %s certificate, SHA-256 fingerprint %s",
             "your" if info.source == "yours" else "a self-signed", info.fingerprint)
