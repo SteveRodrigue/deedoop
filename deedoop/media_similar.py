@@ -92,7 +92,7 @@ def plan(settings: dict) -> set[str]:
 
 def fingerprint(scan) -> None:
     for kind in kinds_on(scan.settings):
-        scan.run_phase(f"fp_{kind}", fp_candidates(scan.conn, kind), fp_disk)
+        scan.run_phase(f"fp_{kind}", lambda c, d, kind=kind: fp_candidates(c, kind, disk=d), fp_disk)
 
 
 def group(scan) -> dict:
@@ -123,15 +123,16 @@ _LOOSE = """
 """
 
 
-def fp_candidates(conn: sqlite3.Connection, kind: str) -> list[sqlite3.Row]:
+def fp_candidates(conn: sqlite3.Connection, kind: str, disk: str | None = None) -> list[sqlite3.Row]:
     hk = "afp" if kind == "audio" else "vfp"
     least = AUDIO_MIN_DURATION if kind == "audio" else VIDEO_MIN_DURATION
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, r.disk, r.path AS root_path, av.duration
             {_LOOSE} AND av.kind = ? AND av.duration >= ?
               AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind IN (?, ?))
+              {"AND r.disk = ?" if disk is not None else ""}
             ORDER BY r.disk, f.dev, f.inode""",  # SC5: placeholders only
-        (kind, least, hk, hk + "_none"),
+        (kind, least, hk, hk + "_none", *([disk] if disk is not None else [])),
     ).fetchall()
 
 

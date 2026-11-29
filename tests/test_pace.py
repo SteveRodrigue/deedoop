@@ -70,18 +70,22 @@ def test_full_hash_spends_from_the_thread_bucket(tmp_path, monkeypatch):
     assert sum(spent) == (9 << 20) + 2 * hashing.EDGE
 
 
-def test_each_disk_thread_gets_its_own_cap():
+def test_each_disk_job_gets_its_own_cap(tmp_path):
+    from tests.test_queue import fake_scan
+
     seen = {}
 
-    def fn(disk):
+    def fn(ctx, disk, phase, rows, settings):
         seen[disk] = (threading.current_thread().name, getattr(pace._local, "bucket", None))
 
-    engine.for_each_disk(["disk1", "disk2"], {"disk_mode": "parallel", "parallel_disks": 2,
-                                               "scan_pace": "gentle", "read_limit_mbps": 30}, fn)
+    scan, steps = fake_scan(tmp_path, ["disk1", "disk2"], ["walk"], fn,
+                            {"disk_mode": "parallel", "parallel_disks": 2, "scan_pace": "gentle", "read_limit_mbps": 30})
+    engine.run_queue(scan, steps)
     (_, b1), (_, b2) = seen["disk1"], seen["disk2"]
     assert b1 is not b2 and b1.rate == b2.rate == 30_000_000
     seen.clear()
-    engine.for_each_disk(["disk1"], {"disk_mode": "single", "scan_pace": "full"}, fn)
+    scan, steps = fake_scan(tmp_path, ["disk1"], ["walk"], fn, {"disk_mode": "single", "scan_pace": "full"})
+    engine.run_queue(scan, steps)
     assert seen["disk1"][1] is None
     assert getattr(pace._local, "bucket", None) is None  # nothing left behind on the caller
 

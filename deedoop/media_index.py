@@ -31,14 +31,15 @@ DURATION_TOLERANCE = 1.0  # seconds: a remux can round the container's duration 
 def index(scan) -> None:
     if scan.once("media_index"):
         return
-    scan.run_phase("probe", probe_candidates(scan.conn, scanners.media_exts(scan.settings)), probe_disk)
+    exts = scanners.media_exts(scan.settings)
+    scan.run_phase("probe", lambda c, d: probe_candidates(c, exts, disk=d), probe_disk)
 
 
 def after_hashes(scan) -> None:
     if scan.once("media_after_hashes"):
         return
-    scan.run_phase("hash_stream", stream_candidates(scan.conn, scanners.media_exts(scan.settings), scan.min_size),
-                   stream_disk)
+    exts, min_size = scanners.media_exts(scan.settings), scan.min_size
+    scan.run_phase("hash_stream", lambda c, d: stream_candidates(c, exts, min_size, disk=d), stream_disk)
     media_similar.fingerprint(scan)  # milestone 8: re-encoded copies
 
 
@@ -78,15 +79,16 @@ def _marks(n: int) -> str:
     return ",".join("?" * n)
 
 
-def probe_candidates(conn: sqlite3.Connection, exts: list[str]) -> list[sqlite3.Row]:
+def probe_candidates(conn: sqlite3.Connection, exts: list[str], disk: str | None = None) -> list[sqlite3.Row]:
     if not exts:
         return []
+    one = [disk] if disk is not None else []
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, f.ext, r.disk, r.path AS root_path
             {_LOOSE} AND f.ext IN ({_marks(len(exts))})
-              AND NOT EXISTS (SELECT 1 FROM av WHERE av.file_id = f.id)
+              AND NOT EXISTS (SELECT 1 FROM av WHERE av.file_id = f.id) {"AND r.disk = ?" if one else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
-        exts,
+        [*exts, *one],
     ).fetchall()
 
 
@@ -140,11 +142,13 @@ def probe_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: di
 # -- 2. stream hashes -----------------------------------------------------------------
 
 
-def stream_candidates(conn: sqlite3.Connection, exts: list[str], min_size: int = 1) -> list[sqlite3.Row]:
+def stream_candidates(conn: sqlite3.Connection, exts: list[str], min_size: int = 1,
+                      disk: str | None = None) -> list[sqlite3.Row]:
     """Files worth a stream hash: they share a stream layout and (within a
     second) a duration with another physical file, and the files of that
     cluster are not all byte-identical. Files already hashed are left out,
-    but still count as partners for new files."""
+    but still count as partners for new files. With ``disk``, only the files
+    on that disk are returned; their partners may be on any disk."""
     if not exts:
         return []
     rows = conn.execute(
@@ -170,6 +174,8 @@ def stream_candidates(conn: sqlite3.Connection, exts: list[str], min_size: int =
                 cluster = []
             cluster.append(r)
         out.extend(_worth_hashing(cluster))
+    if disk is not None:
+        out = [r for r in out if r["disk"] == disk]
     return sorted(out, key=lambda r: (r["disk"], r["dev"], r["inode"]))
 
 

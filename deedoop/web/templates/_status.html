@@ -8,11 +8,13 @@
       {% if active.state == "queued" and not live %}<span class="pill">queued</span>
       {% elif paused %}<span class="pill warn">paused</span>
       {% else %}<span class="pill ok">running</span>{% endif %}
-      {% if pv.phase_no %}· Phase {{ pv.phase_no }} of {{ pv.phase_count }}:{% elif live.phase %}·{% endif %}
-      {% if live.phase %}{{ pv.phase_name }}{% endif %}
+      {% if pv.per_disk and pv.phase_hi != pv.phase_no %}· Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}
+      {% elif pv.phase_no %}· Phase {{ pv.phase_no }} of {{ pv.phase_count }}: {{ pv.phase_name }}
+      {% elif live.phase %}· {{ pv.phase_name }}{% endif %}
+      {% if pv.per_disk and pv.busy > 1 %}<span class="muted">· {{ pv.busy }} disks working</span>{% endif %}
       {% if live.step %}· {{ live.step }}{% endif %}
       {% if live.started %}<div class="muted small">Started {{ (active.started_at or live.started) | clock }}{% if elapsed %} · running {{ elapsed }}{% endif %}
-        {% if live.mode %}· {{ "one disk at a time" if live.mode == "single" else "parallel disks (" ~ settings.parallel_disks ~ ")" }}{% endif %}</div>{% endif %}
+        {% if live.mode %}· {{ "one disk at a time" if (live.slots or 1) == 1 else live.slots ~ " disks at once, each on to its next phase when it is ready" }}{% endif %}</div>{% endif %}
     </div>
     <div class="row">
       {% if paused %}
@@ -26,12 +28,12 @@
   {% if queued_scan and active.type != "scan" %}<p class="small"><span class="pill">queued</span> Scan #{{ queued_scan }} starts as soon as this finishes.</p>{% endif %}
   {% if pv.segments %}
   <ol class="phases" aria-label="Phase {{ pv.phase_no }} of {{ pv.phase_count }}">
-    {% for seg in pv.segments %}<li class="{{ seg.state }}" title="{{ seg.name }}"><span{% if seg.state == "now" and pv.pct is not none %} style="width:{{ pv.pct }}%"{% endif %}></span></li>{% endfor %}
+    {% for seg in pv.segments %}<li class="{{ seg.state }}" title="{{ seg.title or seg.name }}"><span{% if seg.state == "now" and seg.pct is not none %} style="width:{{ seg.pct }}%"{% endif %}></span></li>{% endfor %}
   </ol>
   {% endif %}
   {% if live.disks and (pv.todo or pv.done) %}
   <p class="phase-progress small">
-    {% if live.phase == "walk" %}
+    {% if pv.walk %}
       {{ "{:,}".format(pv.done) }} files walked{% if pv.todo %} of about {{ "{:,}".format(pv.todo) }} <span class="muted">(the last scan's count)</span>{% endif %}
       · {{ pv.walked_bytes | bytes }} in {{ "{:,}".format(pv.walked_dirs) }} folders
     {% elif pv.unit == "bytes" %}
@@ -42,7 +44,7 @@
     {% if pv.unit == "bytes" and pv.rate_bytes >= 1024 %}· <span class="rate">{{ pv.rate_bytes | bytes }}/s</span>
     {% elif pv.rate_files >= 1 %}· <span class="rate">{{ "{:,}".format(pv.rate_files | round | int) }} files/s</span>{% endif %}
     {% if pv.eta %}· <strong>{{ pv.eta }}</strong>{% if pv.rough %} <span class="muted">(rough)</span>{% endif %}
-    {% elif live.phase == "walk" and not pv.todo %}<span class="muted">· first scan, so no total to count down from yet</span>{% endif %}
+    {% elif pv.walk and not pv.todo %}<span class="muted">· first scan, so no total to count down from yet</span>{% endif %}
     {% if pv.last_took %}<span class="muted">· last scan: {{ pv.last_took }}</span>{% endif %}
     <span class="muted">this phase</span>
   </p>
@@ -56,16 +58,21 @@
   {% endif %}
   {% if live.disks %}
   <table class="disks">
-    <thead><tr><th>Disk</th><th>State</th><th class="num">Files walked</th><th class="num">New / changed</th><th>Hashing</th><th>Current</th></tr></thead>
+    <thead><tr><th>Disk</th><th>State</th><th class="num hide-phone">Files walked</th><th class="num hide-phone">New / changed</th><th>Progress</th><th class="hide-phone">Current</th></tr></thead>
     <tbody>
-    {% for name in live.get("disks_order", live.disks.keys()) %}{% set d = live.disks.get(name, {}) %}
+    {% for name in live.get("disks_order", live.disks.keys()) %}{% set d = live.disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}
       <tr>
         <td>{{ name }}</td>
-        <td><span class="pill {{ 'ok' if d.state in ('walking','hashing','reading') }}">{{ d.state or "waiting" }}</span></td>
-        <td class="num">{{ "{:,}".format(d.walked or 0) }}{% if d.walked_bytes %}<div class="muted small">{{ d.walked_bytes | bytes }}</div>{% endif %}</td>
-        <td class="num">{{ "{:,}".format(d.new or 0) }} / {{ "{:,}".format(d.changed or 0) }}</td>
+        <td><span class="pill {{ 'ok' if (dv and dv.busy) or d.state in ('walking','hashing','reading') }}">{{ d.state or "waiting" }}</span>
+          {% if dv and dv.busy and dv.phase_no %}<div class="muted small">Phase {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.catch_up %}, catch-up{% endif %}</div>{% endif %}</td>
+        <td class="num hide-phone">{{ "{:,}".format(d.walked or 0) }}{% if d.walked_bytes %}<div class="muted small">{{ d.walked_bytes | bytes }}</div>{% endif %}</td>
+        <td class="num hide-phone">{{ "{:,}".format(d.new or 0) }} / {{ "{:,}".format(d.changed or 0) }}</td>
         <td>
-          {% if d.todo_files %}
+          {% if dv and dv.busy and dv.phase == "walk" and dv.todo %}
+            <progress max="100" value="{{ dv.pct }}"></progress> {{ dv.pct }}% <span class="muted small">of the last scan's count</span>
+          {% elif dv and dv.busy and dv.phase == "walk" %}
+            {{ "{:,}".format(d.walked or 0) }} files so far
+          {% elif d.todo_files and (not dv or dv.busy) %}
             {% if d.todo_bytes %}
               {% set pct = (100 * (d.done_bytes or 0) / d.todo_bytes) | round(1) %}
               <progress max="100" value="{{ pct }}"></progress> {{ pct }}% of {{ d.todo_bytes | bytes }}
@@ -74,8 +81,10 @@
               <progress max="100" value="{{ pct }}"></progress> {{ "{:,}".format(d.done_files or 0) }} / {{ "{:,}".format(d.todo_files) }} files
             {% endif %}
           {% endif %}
+          {% if dv and dv.busy and dv.eta %}<div class="muted small">{{ dv.eta }}{% if dv.rough %} (rough){% endif %}</div>
+          {% elif dv and dv.busy and dv.last_took %}<div class="muted small">last scan: {{ dv.last_took }}</div>{% endif %}
         </td>
-        <td class="path tail" title="{{ d.current }}"><bdi>{{ d.current | tail }}</bdi></td>
+        <td class="path tail hide-phone" title="{{ d.current }}"><bdi>{{ d.current | tail }}</bdi></td>
       </tr>
     {% endfor %}
     </tbody>

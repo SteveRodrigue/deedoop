@@ -205,7 +205,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         # Phase times of the last scan that finished (a stopped one only knows its first phases).
         done_scan = c.execute("SELECT progress FROM jobs WHERE type = 'scan' AND state = 'done' "
                               "ORDER BY id DESC LIMIT 1").fetchone()
-        last_times = (json.loads(done_scan["progress"]) or {}).get("phase_times", {}) if done_scan else {}
+        last_done = (json.loads(done_scan["progress"]) or {}) if done_scan else {}
+        last_times = last_done.get("phase_times", {})
         return {
             "active": dict(active) if active else None,
             "last": dict(last) if last else None,
@@ -213,7 +214,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             "last_progress": last_progress,
             "live": live,
             "elapsed": elapsed,
-            "pv": progress_view(live, now, last_walked, last_times) if live else {},
+            "pv": progress_view(live, now, last_walked, last_times, last=last_done) if live else {},
             "last_took": fmt_duration(last_progress["active"]) if last_progress.get("active") else "",
             "log_tail": worker.status.recent_log(8) if worker.current_job else [],
             "paused": worker.control.paused if worker.current_job else False,

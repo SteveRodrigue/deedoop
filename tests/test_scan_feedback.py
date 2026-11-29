@@ -151,7 +151,7 @@ def test_jobs_run_in_their_own_process_and_report_back(unraid):
         assert job["state"] == "done", job
         assert seen_child
         log = client.get(f"/log?job={job['id']}").text
-        assert "Walking folders: finished in" in log and "Finished in" in log  # lines from the job's process
+        assert "disk1: Walking folders finished in" in log and "Finished in" in log  # lines from the job's process
         c = db.connect(unraid.db_path)
         prog = json.loads(c.execute("SELECT progress FROM jobs").fetchone()[0])
         groups = c.execute("SELECT COUNT(*) FROM groups WHERE method = 'exact'").fetchone()[0]
