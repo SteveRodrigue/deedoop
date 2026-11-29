@@ -9,6 +9,26 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.13.3] - 2026-11-29
+
+A resumed scan no longer sits on "waiting for a free slot" ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Fixed
+
+- In the job queue, every disk looked for its files to read with a query of
+  its own, and each one goes through the whole index. On a 2-million-file index
+  on an array disk, two of them at once kept both slots on "looking for work"
+  for many minutes while the other disks waited, which is what a scan resumed
+  after a restart looked like. Each list is now found once for every disk and
+  shared out. It is found again only when something it depends on changed: that
+  disk's own files for most phases, and any disk's for the cross-disk hashes.
+- Stop now ends such a query at once instead of waiting for it.
+
+### Changed
+
+- A disk waiting on that list says "finding files to read", and the scan log
+  says how long finding it took when that was 10 seconds or more.
+
 ## [0.13.2] - 2026-11-29
 
 Steadier time left for each phase ([#36](https://github.com/SteveRodrigue/deedoop/pull/36)).
