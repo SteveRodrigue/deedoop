@@ -9,7 +9,7 @@ web UI port looks at the first byte of each connection before anything is read:
   as uvicorn's own ``ssl_*`` options would.
 - Anything else gets a ``308`` to ``https://<same host and port>/`` and is closed.
   Nothing else is sent over plain HTTP: no page, no cookie, no path from the
-  request (SC5: no reflected input), and the Host header is only used when it is
+  request, and (SC7) the Host header is only used when it is
   a plain host name or address with an optional port.
 
 There is still no HSTS (see ``tls.py``): with a self-signed certificate it would
