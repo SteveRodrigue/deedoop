@@ -28,6 +28,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from argon2.profiles import RFC_9106_LOW_MEMORY
 
+from . import db
 from .db import Tx
 
 log = logging.getLogger("deedoop.auth")
@@ -264,7 +265,10 @@ def load_session(conn: sqlite3.Connection, token: str | None) -> Session | None:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (row["token_hash"],))
         return None
     if now - row["last_seen"] > 60:  # one write a minute is plenty
-        conn.execute("UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, row["token_hash"]))
+        # Never wait for a scan's write lock just to note the visit: the first page
+        # after a restart always got here and hung while the resumed scan wrote.
+        # Missing it once only means trying on the next page.
+        db.try_write(conn, "UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, row["token_hash"]))
     return Session(row["token_hash"], row["user_id"], row["username"], row["csrf"], row["created_at"],
                    row["last_seen"], row["auth_at"])
 
