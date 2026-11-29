@@ -340,19 +340,24 @@ def fmt_bytes(n: float | None) -> str:
 # -- what the status card shows ------------------------------------------------------
 
 ETA_MIN_SECONDS = 15        # no ETA until a phase has run this long
-ETA_LIVE_SECONDS = 3        # ... or this long, when the live speed is known
-ETA_MIN_FRACTION = 0.01     # ... and done 1% of its work
+ETA_FIRM_FRACTION = 0.01    # below 1% done the ETA is marked rough
+ETA_MIN_FRACTION = 0.001    # ... and none at all below 0.1%
 
 
-def _eta(done: float, todo: float, spent: float, rate: float, paused: bool) -> str:
+def _eta(done: float, todo: float, spent: float, paused: bool) -> tuple[str, bool]:
+    """Time left in a phase from how long the done part took: X% done in Y
+    seconds leaves Y * (100 - X) / X. Files take very different times to
+    process, so the speed over the last few seconds made the ETA jump about;
+    the average over the whole phase so far only drifts. Returns the text and
+    whether it is still rough (under 1% done)."""
     if paused:
-        return "paused"
-    if done < todo and spent >= ETA_LIVE_SECONDS and rate > 0:
-        # The speed over the last few seconds: shows up sooner and follows a disk that slows down.
-        return "about " + fmt_seconds((todo - done) / rate) + " left"
-    if spent >= ETA_MIN_SECONDS and todo and done / todo >= ETA_MIN_FRACTION and done < todo:
-        return "about " + fmt_seconds(spent * (todo - done) / done) + " left"
-    return ""
+        return "paused", False
+    if not todo or done <= 0 or done >= todo or spent < ETA_MIN_SECONDS:
+        return "", False
+    frac = done / todo
+    if frac < ETA_MIN_FRACTION:
+        return "", False
+    return "about " + fmt_seconds(spent * (1 - frac) / frac) + " left", frac < ETA_FIRM_FRACTION
 
 
 def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked: int = 0,
@@ -369,15 +374,15 @@ def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked
     if phase == "walk":
         done, todo, out["rough"] = d.get("walked", 0), last_walked, True
         todo = todo if todo > done else 0
-        rate = d.get("rate_files", 0.0)
     elif d.get("todo_bytes"):
-        done, todo, out["unit"], rate = d.get("done_bytes", 0), d["todo_bytes"], "bytes", d.get("rate_bytes", 0.0)
+        done, todo, out["unit"] = d.get("done_bytes", 0), d["todo_bytes"], "bytes"
     else:
-        done, todo, rate = d.get("done_files", 0), d.get("todo_files", 0), d.get("rate_files", 0.0)
+        done, todo = d.get("done_files", 0), d.get("todo_files", 0)
     out["done"], out["todo"] = done, todo
     if todo:
         out["pct"] = round(100 * min(1.0, done / todo), 1)
-        out["eta"] = _eta(done, todo, active - d.get("phase_active", 0.0), rate, paused)
+        out["eta"], rough = _eta(done, todo, active - d.get("phase_active", 0.0), paused)
+        out["rough"] = out["rough"] or rough
     return out
 
 
@@ -427,8 +432,8 @@ def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
         if todo and all(v["todo"] for v in busy):
             out["pct"] = round(100 * min(1.0, done / todo), 1)
             started = min(disks[n].get("phase_active", 0.0) for n, v in views.items() if v["busy"])
-            rate = out["rate_bytes"] if out["unit"] == "bytes" else out["rate_files"]
-            out["eta"] = _eta(done, todo, active - started, rate, paused)
+            out["eta"], rough = _eta(done, todo, active - started, paused)
+            out["rough"] = out["rough"] or rough
         if len(busy) == 1:
             out["last_took"] = busy[0]["last_took"]
     elif lo == hi:
@@ -450,7 +455,7 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
     """Phase x of y, how far the current phase is, and a rough ETA for it.
 
     The ETA is the phase's working time so far (pauses left out) scaled by the
-    work left: crude, but honest about being per phase. Later phases depend on
+    work left (see ``_eta``): steady, and honest about being per phase. Later phases depend on
     what earlier ones find, so there is no ETA for the whole scan. While
     walking, the total is the number of files the last scan walked, if any.
     """
@@ -483,14 +488,8 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
         frac = min(1.0, done / todo)
         out["pct"] = round(100 * frac, 1)
         spent = live.get("active", 0.0) - live.get("phase_active", 0.0)
-        if live.get("paused_since"):
-            out["eta"] = "paused"
-        elif done < todo and spent >= ETA_LIVE_SECONDS and (rate := out["rate_bytes"] if out["unit"] == "bytes"
-                                                           else out["rate_files"]) > 0:
-            # The speed over the last few seconds: shows up sooner and follows a disk that slows down.
-            out["eta"] = "about " + fmt_seconds((todo - done) / rate) + " left"
-        elif spent >= ETA_MIN_SECONDS and frac >= ETA_MIN_FRACTION and done < todo:
-            out["eta"] = "about " + fmt_seconds(spent * (todo - done) / done) + " left"
+        out["eta"], rough = _eta(done, todo, spent, bool(live.get("paused_since")))
+        out["rough"] = out["rough"] or rough
     # how long this phase took in the last scan: a rough guide while the ETA has nothing to go on
     took = (last_times or {}).get(phase)
     out["last_took"] = fmt_seconds(took) if took else ""
