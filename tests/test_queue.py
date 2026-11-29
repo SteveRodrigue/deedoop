@@ -7,8 +7,10 @@ import threading
 import time
 from collections import Counter
 
+import pytest
+
 from deedoop import db, engine
-from deedoop.control import Control, Status, progress_view
+from deedoop.control import Control, Status, Stopped, progress_view
 from deedoop.engine import Scan, ScanContext, Step, run_scan
 from tests.conftest import write
 
@@ -25,7 +27,7 @@ def fake_scan(tmp_path, disks, phases, worker, settings=None, candidates=None):
     conn = db.connect(path)
     s = {"disk_mode": "parallel", "parallel_disks": 2, "scan_pace": "full", **(settings or {})}
     scan = Scan(ctx, conn, s, list(disks))
-    rows = candidates or (lambda c, d: [{"size": 1}])
+    rows = candidates or (lambda c, d: [{"size": 1, "disk": x} for x in disks if d in (None, x)])
     return scan, [Step(p, rows, worker) for p in phases]
 
 
@@ -94,7 +96,7 @@ def test_a_disk_done_early_catches_up_with_copies_found_later(unraid, conn, monk
 
     def candidates(c, phase, min_size, disk=None):
         rows = real_candidates(c, phase, min_size, disk=disk)
-        if (phase, disk) == ("hash_full", "disk1"):
+        if phase == "hash_full":  # disk1 got there: one list for every disk
             disk1_done.set()
         return rows
 
@@ -146,3 +148,70 @@ def test_status_shows_each_disks_own_phase(monkeypatch):
     st.set(phase="group", per_disk=False)
     v = progress_view(st.snapshot(), clock[0])
     assert (v["phase_no"], v["phase_count"]) == (4, 4) and "per_disk" not in v
+
+
+def test_a_scan_stopped_mid_queue_resumes_and_finishes(unraid, conn, monkeypatch):
+    """Found live (v0.13.0): after a restart mid-scan, scan #6 sat on "waiting
+    for a free slot" and "looking for work". The resumed queue must run to the
+    end and find what a scan from scratch finds."""
+    data = os.urandom(300_000)
+    for d in ("disk1", "disk2"):
+        write(unraid.mnt / f"{d}/Photos/copy.bin", data)
+        write(unraid.mnt / f"{d}/Photos/{d}-only.bin", os.urandom(200_000 + len(d)))
+    db.set_settings(conn, {"shares": ["Photos"], "disk_mode": "parallel", "parallel_disks": 2,
+                           "scanners": {"photo": False, "video": False, "audio": False, "archive": False}})
+    jid = db.enqueue_job(conn, "scan")
+    real = engine._hash_disk
+
+    def stop_at_quick_hash(ctx, disk, phase, rows, settings):
+        ctx.control.stop("shutdown")  # as a container restart does
+        return real(ctx, disk, phase, rows, settings)
+
+    monkeypatch.setattr(engine, "_hash_disk", stop_at_quick_hash)
+    first = Control()
+    with pytest.raises(Stopped):
+        run_scan(ScanContext(unraid.db_path, unraid.mnt, jid, first, Status()))
+    monkeypatch.setattr(engine, "_hash_disk", real)
+
+    out: dict = {}
+    st = Status()
+    st.reset(job=jid, type="scan", phase="starting")
+    t = threading.Thread(target=lambda: out.update(
+        summary=run_scan(ScanContext(unraid.db_path, unraid.mnt, jid, Control(), st))), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), f"the resumed scan hangs: {st.raw().get('disks')}"
+    assert out["summary"]["groups"] == 1
+    disks = st.raw()["disks"]
+    assert {d["state"] for d in disks.values()} == {"finished"}
+    assert not any(d.get("busy") for d in disks.values())
+
+
+def test_disks_share_one_candidate_query_per_phase(tmp_path):
+    """Each candidate query goes through the whole index (minutes on a big one):
+    four disks in the same phase run it once, not four times."""
+    calls = Counter()
+
+    def rows(c, d):
+        calls[d] += 1
+        return [{"size": 1, "disk": x} for x in ("disk1", "disk2", "disk3", "disk4")]
+
+    scan, steps = fake_scan(tmp_path, ["disk1", "disk2", "disk3", "disk4"], ["metadata", "sidecars"],
+                            lambda *a: None, candidates=rows)
+    engine.run_queue(scan, steps)
+    assert calls == Counter({None: 2})  # one per phase, for every disk
+
+
+def test_stop_interrupts_a_long_candidate_query(tmp_path):
+    scan, steps = fake_scan(tmp_path, ["disk1"], ["hash_full"], lambda *a: None)
+
+    def slow(c, d):  # a query that would run for a long time
+        return c.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) "
+                         "SELECT COUNT(*) FROM n").fetchall()
+
+    steps = [Step("hash_full", slow, lambda *a: None)]
+    threading.Timer(0.3, scan.ctx.control.stop, args=("stopped",)).start()
+    t0 = time.monotonic()
+    with pytest.raises(Stopped):
+        engine.run_queue(scan, steps)
+    assert time.monotonic() - t0 < 10

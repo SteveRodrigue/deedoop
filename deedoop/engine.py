@@ -51,7 +51,7 @@ from .archive_index import (
     refresh_coverage,
 )
 from .categories import group_category
-from .control import Control, JobProblem, Status, fmt_bytes, phase_name
+from .control import Control, JobProblem, Status, fmt_bytes, fmt_seconds, phase_name
 from .discovery import natural_key, sync_share_roots
 from .hashing import Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
@@ -172,16 +172,43 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
         lowest = min(min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps)) for d in disks)
         st.set(phase=plan[min(lowest, len(plan) - 1)])  # "group" follows once the queue is empty
 
-    def job(disk: str, i: int, catch_up: bool) -> int:
+    # What each phase reads, found once for every disk and shared out: the
+    # queries go through the whole index (on a 2M-file index each one takes
+    # from seconds to minutes, longer when the index is on the array), so a
+    # disk must not run its own copy of a query another disk just ran.
+    # ``fed`` counts, per disk, the phases that feed others and found work. A
+    # disk takes its share of a list only if nothing it depends on changed
+    # since the list was found: its own files for most phases, every disk's
+    # for the cross-disk ones.
+    fed = {d: 0 for d in disks}
+    found: dict[str, tuple[dict[str, int], dict[str, list]]] = {}
+    locks = {s.phase: threading.Lock() for s in steps}
+
+    def fresh(phase: str, seen: dict[str, int], disk: str) -> bool:
+        return seen == fed if phase in CROSS_DISK else seen.get(disk) == fed[disk]
+
+    def candidates(disk: str, step: Step) -> list:
+        st.disk(disk, state="finding files to read", busy=False, current="")
+        with locks[step.phase]:  # a second disk waits here for the list the first one is finding
+            seen, by_disk = found.get(step.phase, ({}, {}))
+            if disk not in by_disk or not fresh(step.phase, seen, disk):
+                seen = dict(fed)
+                t0 = time.monotonic()
+                rows = _query(ctx, step, None)
+                by_disk = {d: [] for d in disks}
+                for r in rows:
+                    by_disk.setdefault(r["disk"], []).append(r)
+                found[step.phase] = (seen, by_disk)
+                if (took := time.monotonic() - t0) >= 10:
+                    st.log("info", f"Finding files for {phase_name(step.phase).lower()} on every disk took "
+                                   f"{fmt_seconds(took)}")
+            return by_disk.pop(disk, [])
+
+    def job(disk: str, i: int, catch_up: bool) -> tuple[int, bool]:
         step = steps[i]
-        st.disk(disk, state="looking for work", busy=False, current="")
-        c = db.connect(ctx.db_path)
-        try:
-            rows = step.candidates(c, disk)
-        finally:
-            c.close()
+        rows = candidates(disk, step)
         if not rows:
-            return 0
+            return 0, False
         byte_phase = step.phase in BYTE_PHASES
         todo_bytes = sum(r["size"] for r in rows) if byte_phase else 0
         st.disk_phase(disk, step.phase, todo_files=0 if step.phase == "walk" else len(rows), todo_bytes=todo_bytes,
@@ -193,7 +220,7 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
         with pace.limited(rate):  # gentle: this disk's reads are capped (see pace.py)
             got = step.worker(ctx, disk, step.phase, rows, settings)
         st.disk_phase_done(disk)
-        return got if isinstance(got, int) else len(rows)
+        return (got if isinstance(got, int) else len(rows)), True
 
     error: BaseException | None = None
     with ThreadPoolExecutor(max_workers=n_slots, thread_name_prefix="disk") as pool:
@@ -217,11 +244,13 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
             for fut in done:
                 d, i = running.pop(fut)
                 try:
-                    work = fut.result()
+                    work, ran = fut.result()
                 except BaseException as e:  # noqa: BLE001 - re-raised once the running jobs are back
                     error = error or e
                     continue
                 finished[d].add(i)
+                if steps[i].phase in FEEDS and (work or (ran and steps[i].phase == "walk")):
+                    fed[d] += 1  # (a walk may also have found files gone)
                 if work and steps[i].phase in FEEDS:
                     for other in disks:
                         for j in range(i + 1, len(steps)):
@@ -230,6 +259,20 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
     if error is not None:
         raise error
     _save_cursor(scan.conn, ctx.job_id, {"phase": "queue_done"})
+
+
+def _query(ctx: ScanContext, step: Step, disk: str | None) -> list:
+    """Run a phase's candidate query on its own connection. Stop interrupts it:
+    on a large index it can run for minutes."""
+    c = db.connect(ctx.db_path)
+    c.set_progress_handler(lambda: 1 if ctx.control.stopping else 0, 10_000)
+    try:
+        return step.candidates(c, disk)
+    except sqlite3.OperationalError:
+        ctx.control.checkpoint()  # raises Stopped when that is why the query ended
+        raise
+    finally:
+        c.close()
 
 
 # -- Pillow's warnings about damaged metadata ------------------------------------------
@@ -297,7 +340,7 @@ def _run_scan(ctx: ScanContext) -> dict:
 
         def walk_candidates(_c: sqlite3.Connection, disk: str) -> list[sqlite3.Row]:
             # roots already walked before a restart are not walked again
-            return [r for r in roots if r["disk"] == disk and r["last_scan_job"] != ctx.job_id]
+            return [r for r in roots if (disk is None or r["disk"] == disk) and r["last_scan_job"] != ctx.job_id]
 
         def walk_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> int:
             c = db.connect(ctx.db_path)
