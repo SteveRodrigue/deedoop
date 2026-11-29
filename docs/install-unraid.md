@@ -120,6 +120,35 @@ the bottom of each page shows how far it is, and you can pause or stop it (it
 carries on from where it was). Later scans only read new and changed files and
 are much quicker.
 
+## Sharing the server with other containers
+
+A scan reads the same disks as Plex, the \*arr apps and your other containers,
+and writes its index next to their appdata. If they stutter or time out while
+deedoop scans:
+
+1. **Keep Setup > Disk mode > Sharing the server on Gentle** (the default from
+   0.12.0). deedoop then reads at the lowest I/O priority (only when no other
+   program is waiting on that disk), at most 40 MB/s per disk (change the
+   number there), and writes its index every 10 seconds instead of every 2.
+   **Full speed** is for when nothing else needs the server, for example a
+   scheduled night scan.
+2. **Read fewer disks at once.** Parallel mode with 4 disks also shares one
+   controller and the CPU with everyone else. While gentle, the benchmark
+   proposes at most 2 disks; one disk at a time is the quietest.
+3. **Keep the index on a pool, not the array.** In **Shares > appdata**, the
+   primary storage should be your cache pool with no move to the array. An
+   index on an array disk makes every write update parity too. Setup warns when
+   it finds deedoop's database on an array disk.
+4. **Optional: map `/config` to the pool directly**, for example
+   `/mnt/cache/appdata/deedoop` instead of `/mnt/user/appdata/deedoop`. The
+   `/mnt/user` path goes through Unraid's share layer (`shfs`), which every
+   container goes through; the direct path takes deedoop's writes off it. Stop
+   the container before you change the path; the files are the same.
+
+How much the I/O priority helps depends on each disk's I/O scheduler (on the
+Unraid terminal: `cat /sys/block/sdX/queue/scheduler`). `bfq` honours it fully,
+`mq-deadline` mostly; the read cap works whatever the scheduler.
+
 ## Letting deedoop change files
 
 Read-only is the default on purpose. To let deedoop quarantine duplicates or

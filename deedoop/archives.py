@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 import blake3
 import xxhash
 
+from . import pace
 from .hashing import EDGE, SMALL, Expected, FileChanged, _open
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, image_hash_for
 from .limits import MAX_DEPTH, ArchiveTooLarge, Budget
@@ -174,6 +175,7 @@ def _pump(src, sink: Sink, checkpoint, budget: Budget | None) -> None:
             break
         if budget:
             budget.read(len(b))
+        pace.spend(len(b))  # decompressed bytes: at least as many as were read from disk
         sink.write(b)
 
 

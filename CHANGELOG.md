@@ -9,6 +9,30 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.12.0] - 2026-11-28
+
+Scans share the server with your other containers ([#32](https://github.com/SteveRodrigue/deedoop/pull/32)).
+
+### Added
+
+- **Setup > Disk mode > Sharing the server.** **Gentle** (the default) reads at
+  the idle I/O priority, so other programs waiting on a disk go first, caps
+  each disk at 40 MB/s (you set the number) and writes the index every 10
+  seconds instead of every 2. **Full speed** reads as fast as the disks allow,
+  still at the lowest normal I/O priority. The scan log's first line says which
+  one a scan uses.
+- Setup warns when the index database is on an array disk (every write also
+  updates parity) and suggests mapping `/config` to the pool directly when it
+  goes through `/mnt/user`.
+- The Unraid guide has a section on sharing the server with other containers.
+
+### Changed
+
+- While gentle, the benchmark proposes at most 2 disks at once, and says what it
+  would propose at full speed. Benchmarks from before this version are read the
+  same way, so a saved proposal of 4 disks now shows 2.
+- The benchmark itself still runs at full priority, so it measures the disks.
+
 ## [0.11.1] - 2026-11-28
 
 ### Changed

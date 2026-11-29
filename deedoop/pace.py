@@ -1,0 +1,188 @@
+"""Sharing the server while a scan runs.
+
+On Unraid the disks a scan reads are the disks Plex, the *arr apps and every
+other container read too, and the index lives on the same cache pool as their
+appdata. Reading four array disks flat out made other containers stall
+(v0.11), so a scan can be **gentle** (the default) or run at **full speed**:
+
+* I/O priority of the job's process. Gentle uses the *idle* class: the kernel
+  serves deedoop's reads when no other program is waiting on that disk.
+  Full speed uses the lowest *best-effort* level, still below other
+  containers. Threads and the ExifTool and ffmpeg processes started later
+  inherit it. How much it helps depends on the disk's I/O scheduler (BFQ
+  honours it fully, mq-deadline since Linux 5.14), so it is not the only lever.
+* A read cap per disk (gentle only): each disk's reader thread spends from its
+  own token bucket before every read, so one disk is never read faster than
+  ``read_limit_mbps``. This holds whatever the scheduler does.
+* Fewer, larger index commits (gentle only): new rows and hashes are written
+  every ``GENTLE_FLUSH_SECONDS`` instead of every 2 seconds, so the cache pool
+  sees fewer small writes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import platform
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+log = logging.getLogger("deedoop.pace")
+
+PACES = ("gentle", "full")
+DEFAULT_LIMIT_MBPS = 40
+MIN_LIMIT_MBPS, MAX_LIMIT_MBPS = 5, 2000
+FULL_FLUSH_SECONDS = 2.0
+GENTLE_FLUSH_SECONDS = 10.0
+# The benchmark proposes at most this many disks at once while the scan shares
+# the server; full speed may use every disk the benchmark found worth it.
+SHARED_MAX_DISKS = 2
+
+# ioprio_set(2): which, class and level.
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE = 2, 3
+IOPRIO_CLASS_SHIFT = 13
+_SYS_IOPRIO_SET = {"x86_64": 251, "amd64": 251, "aarch64": 30, "arm64": 30, "i686": 289, "i386": 289,
+                   "armv7l": 314, "armv6l": 314}
+
+
+def pace_of(settings: dict) -> str:
+    return settings.get("scan_pace") if settings.get("scan_pace") in PACES else "gentle"
+
+
+def limit_bytes(settings: dict) -> int:
+    """Bytes per second one disk may be read at, 0 for no cap."""
+    if pace_of(settings) != "gentle":
+        return 0
+    mbps = int(settings.get("read_limit_mbps") or DEFAULT_LIMIT_MBPS)
+    return max(MIN_LIMIT_MBPS, min(mbps, MAX_LIMIT_MBPS)) * 1_000_000
+
+
+def flush_seconds(settings: dict) -> float:
+    return GENTLE_FLUSH_SECONDS if pace_of(settings) == "gentle" else FULL_FLUSH_SECONDS
+
+
+def describe(settings: dict) -> str:
+    """One line for the scan log."""
+    if pace_of(settings) == "gentle":
+        return f"gentle: other programs' disk reads first, at most {limit_bytes(settings) // 1_000_000} MB/s per disk"
+    return "full speed"
+
+
+# -- I/O priority ------------------------------------------------------------------------
+
+
+def ioprio_value(pace: str) -> int:
+    if pace == "gentle":
+        return IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT
+    return (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 7
+
+
+def set_io_priority(pace: str) -> bool:
+    """Lower the calling thread's I/O priority (threads and processes it starts
+    later inherit it). Call it first thing in the job's process. Lowering a
+    priority needs no privilege; True when the kernel took it."""
+    nr = _SYS_IOPRIO_SET.get(platform.machine().lower())
+    if nr is None or not sys.platform.startswith("linux"):  # not Linux, or an unknown CPU
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        ok = libc.syscall(nr, IOPRIO_WHO_PROCESS, 0, ioprio_value(pace)) == 0
+    except (OSError, AttributeError):
+        return False
+    if not ok:
+        log.warning("could not lower the scan's I/O priority (errno %s)", ctypes.get_errno())
+    return ok
+
+
+# -- read cap ----------------------------------------------------------------------------
+
+
+class Bucket:
+    """A token bucket: ``spend(n)`` sleeps just long enough that reads average
+    ``rate`` bytes a second, allowing a burst of ``burst`` seconds' worth."""
+
+    def __init__(self, rate: int, burst: float = 0.5, clock=time.monotonic, sleep=time.sleep):
+        self.rate, self.burst, self.clock, self.sleep = rate, burst, clock, sleep
+        self.t = clock() - burst
+
+    def spend(self, n: int) -> None:
+        now = self.clock()
+        self.t = max(self.t, now - self.burst) + n / self.rate
+        if (wait := self.t - now) > 0:
+            self.sleep(wait)
+
+
+_local = threading.local()
+
+
+@contextlib.contextmanager
+def limited(rate: int) -> Iterator[None]:
+    """Reads made by this thread inside the block are capped at ``rate``
+    bytes a second (0: no cap). One reader thread works on one disk, so this
+    is a cap per disk."""
+    before = getattr(_local, "bucket", None)
+    _local.bucket = Bucket(rate) if rate > 0 else None
+    try:
+        yield
+    finally:
+        _local.bucket = before
+
+
+def spend(n: int) -> None:
+    """Called by every reader before it reads ``n`` bytes of a file on /mnt."""
+    b = getattr(_local, "bucket", None)
+    if b is not None and n > 0:
+        b.spend(n)
+
+
+# -- where the index lives ---------------------------------------------------------------
+
+
+def _mount_of(path: Path, mountinfo: str) -> tuple[str, str] | None:
+    """(root inside the mounted file system, file system type) of the mount
+    holding ``path``, from /proc/self/mountinfo."""
+    best: tuple[int, str, str] | None = None
+    target = str(path).rstrip("/") or "/"
+    try:
+        lines = Path(mountinfo).read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        f = left.split()
+        if not sep or len(f) < 5 or not right.split():
+            continue
+        point = f[4].replace("\\040", " ")
+        if (target == point or target.startswith(point.rstrip("/") + "/")) and (best is None or len(point) > best[0]):
+            best = (len(point), f[3].replace("\\040", " "), right.split()[0])
+    return (best[1], best[2]) if best else None
+
+
+def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
+                mountinfo: str = "/proc/self/mountinfo") -> list[dict[str, str]]:
+    """Where the index database lives on the server, when that slows other
+    containers down: on an array disk (every write also updates parity) or
+    through /mnt/user (Unraid's share layer, which every container goes
+    through). Empty when it is fine or cannot be told."""
+    m = _mount_of(config_dir, mountinfo)
+    if m is None:
+        return []
+    root, fstype = m
+    notes = []
+    rel = root.strip("/")
+    on_array = sorted(d.name for d in mnt.glob("disk[0-9]*") if rel and (d / rel / db_name).is_file())
+    if on_array:
+        notes.append({"level": "err", "text": (
+            f"The index is on the array ({', '.join(on_array)}), so every write also updates parity and slows "
+            "the other containers' disks. Set the appdata share to stay on a pool (cache), then move "
+            "deedoop's appdata folder there.")})
+    if fstype == "fuse.shfs":
+        notes.append({"level": "tip", "text": (
+            "/config is mapped through /mnt/user, Unraid's share layer, which every container goes through. "
+            "Mapping it to the pool directly, for example /mnt/cache/appdata/deedoop, takes the index writes off it.")})
+    return notes

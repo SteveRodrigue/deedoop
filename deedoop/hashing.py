@@ -23,6 +23,8 @@ from dataclasses import dataclass
 import blake3
 import xxhash
 
+from . import pace
+
 EDGE = 64 * 1024
 SMALL = 2 * EDGE
 CHUNK = 4 * 1024 * 1024
@@ -80,6 +82,7 @@ def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
         _check(fd, exp)
         h = xxhash.xxh3_128()
         h.update(exp.size.to_bytes(8, "little"))
+        pace.spend(min(exp.size, SMALL))
         if exp.size <= SMALL:
             data = _read_exact(fd, exp.size, 0)
             if len(data) != exp.size:
@@ -116,6 +119,8 @@ def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpo
         while True:
             if checkpoint:
                 checkpoint()
+            if read < exp.size:
+                pace.spend(min(CHUNK, exp.size - read))  # the read cap per disk (gentle scans)
             b = os.read(fd, CHUNK)
             if not b:
                 break

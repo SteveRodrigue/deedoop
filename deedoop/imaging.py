@@ -25,6 +25,7 @@ from pathlib import Path
 import blake3
 import xxhash
 
+from . import pace
 from .hashing import EDGE, SMALL, Expected, FileChanged, _check, _drop_cache, _open
 
 try:
@@ -160,6 +161,8 @@ def read_image_bytes(path: str, exp: Expected, checkpoint=None) -> bytes:
         while True:
             if checkpoint:
                 checkpoint()
+            if got < exp.size:
+                pace.spend(min(4 * 1024 * 1024, exp.size - got))  # the read cap per disk (gentle scans)
             b = os.read(fd, 4 * 1024 * 1024)
             if not b:
                 break

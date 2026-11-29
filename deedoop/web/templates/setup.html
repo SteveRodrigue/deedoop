@@ -158,6 +158,15 @@
     Parallel: read up to <input type="number" name="parallel_disks" min="2" max="32" value="{{ settings.parallel_disks }}"> disks at once</label>
   <label>Hash threads per large file <input type="number" name="hash_threads" min="1" max="64" value="{{ settings.hash_threads }}">
     <span class="muted small">1 suits spinning disks; more helps only on fast SSDs</span></label>
+  <h3 id="scan-speed">Sharing the server</h3>
+  <p class="muted small">The disks deedoop reads are the ones your other containers use, and the index sits with their appdata.</p>
+  {% for n in index_notes %}<p class="{{ 'flash err' if n.level == 'err' else 'bench-note' }} small">{{ n.text }}</p>{% endfor %}
+  <label class="radio pace"><input type="radio" name="scan_pace" value="gentle" {{ "checked" if settings.scan_pace != "full" }}>
+    <span><strong>Gentle</strong> <span class="muted small">(default)</span>. Other containers come first: deedoop reads when they are not
+    waiting on a disk, at most <input type="number" name="read_limit_mbps" min="5" max="2000" value="{{ settings.read_limit_mbps }}" aria-label="MB/s per disk" style="width:5em"> MB/s per disk,
+    and writes its index less often.</span></label>
+  <label class="radio pace"><input type="radio" name="scan_pace" value="full" {{ "checked" if settings.scan_pace == "full" }}>
+    <span><strong>Full speed</strong>. Reads as fast as the disks allow, for when nothing else needs the server, such as a scheduled night scan.</span></label>
   <p class="muted small">Changes here are saved with <strong>Save settings</strong> at the end of Schedule, below.</p>
 </section>
 
@@ -295,6 +304,11 @@
   <p class="small">CPU: {{ bench.cpus }} cores, BLAKE3 {{ bench.hash_mbps_1_thread }} MB/s on one thread, {{ bench.hash_mbps_all_threads }} MB/s on all.</p>
 
   <h3 id="proposal">Proposal</h3>
+  {% set fastest = bench.proposal.fastest_disks or bench.proposal.parallel_disks %}
+  {% if bench.proposal.disk_mode == "parallel" and settings.scan_pace != "full" and fastest > 2 %}
+  <p class="muted small">Gentle scans read at most 2 disks at once, so your other containers keep their share of the disks and
+    the controller. At <a href="#scan-speed">full speed</a> the benchmark proposes {{ fastest }}.</p>
+  {% endif %}
   {% set to_change = bench_rows | selectattr("changed") | list %}
   <table class="compare">
     <thead><tr><th>Disk mode setting</th><th>Now</th><th>Proposed</th><th><span class="sr-only">Change</span></th></tr></thead>
