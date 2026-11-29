@@ -28,7 +28,7 @@ def in_scope(paths: list[str], *candidates: str) -> bool:
     return False
 
 
-def archive_candidates(conn: sqlite3.Connection, settings: dict) -> list[sqlite3.Row]:
+def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(ARCHIVE_EXTS)
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path,
@@ -37,8 +37,9 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict) -> list[sqlite3
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
               AND f.ext IN ({",".join("?" * len(exts))})
               AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?)
-            ORDER BY r.disk, r.path, f.dir, f.name""",
-        [*exts, ARCHIVE_VERSION if settings.get("similar_matching") else 1],
+              {"AND r.disk = ?" if disk is not None else ""}
+            ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
+        [*exts, ARCHIVE_VERSION if settings.get("similar_matching") else 1, *([disk] if disk is not None else [])],
     ).fetchall()
     paths = settings["takeout_paths"]
     out = []
@@ -53,7 +54,7 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict) -> list[sqlite3
     return out
 
 
-def loose_json_candidates(conn: sqlite3.Connection, settings: dict) -> list[sqlite3.Row]:
+def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | None = None) -> list[sqlite3.Row]:
     """Takeout folders someone already extracted: read their JSON sidecars."""
     paths = settings["takeout_paths"]
     if not paths:
@@ -64,7 +65,9 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict) -> list[sqli
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND f.ext = 'json'
               AND f.size <= {JSON_LIMIT}
               AND NOT EXISTS (SELECT 1 FROM sidecar_json s WHERE s.file_id = f.id)
-              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = 'json_none')"""
+              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = 'json_none')
+              {"AND r.disk = ?" if disk is not None else ""}""",  # SC5: placeholders only
+        [disk] if disk is not None else [],
     ).fetchall()
     out = []
     for r in rows:

@@ -282,6 +282,8 @@ table.scan-log tr.error td.msg { color: var(--err); }
   table.plan td.move .path { white-space: normal; word-break: break-all; }
   table.plan th:nth-child(3), table.plan td:nth-child(3) { width: 96px; }
   .col-mtime { display: none; }
+  table.disks { display: table; width: 100%; }
+  table.disks progress { display: block; width: 100%; }
 }
 
 /* changes (milestone 6) */

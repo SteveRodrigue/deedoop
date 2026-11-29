@@ -100,7 +100,7 @@ def test_scan_log_records_phases_and_unreadable_files(unraid, monkeypatch):
             r = client.get("/log")
             assert r.status_code == 200
             text = r.text
-            assert "Walking folders" in text and "Full hashing likely duplicates: finished in" in text
+            assert "Walking folders" in text and "disk2: Quick hashing same-size files finished in" in text
             assert "Finished in" in text and "1 exact groups" in text
             if os.geteuid() != 0:  # root reads everything
                 assert "cannot open folder" in text

@@ -1,9 +1,22 @@
 """The exact-duplicate scan: walk, partial hash, full hash, group.
 
-Reads are organised per disk. In ``single`` mode the disks are processed one
-after the other, so only one array disk works at a time; in ``parallel``
-mode up to ``parallel_disks`` disks are read at once, one reader thread
-each. Hashes are computed lazily: only files that share a size with another
+Reads are organised per disk, as a queue of jobs: one job is one phase on one
+disk. In ``single`` mode one job runs at a time, so only one array disk works
+at a time; in ``parallel`` mode up to ``parallel_disks`` jobs run at once, never
+two on the same disk. Whenever a slot frees up it takes the next job that is
+ready: the earliest phase first, then the first disk. A disk that finished a
+phase goes on to its next one while the other disks are still in theirs; no
+slot waits for every disk to finish a phase (see :func:`run_queue`).
+
+Most phases only look at the disk's own files. Three compare files across
+disks (``CROSS_DISK``): the quick hash (same size as a file elsewhere), the
+full hash (same quick hash) and the stream hash (same length and stream
+layout). A disk runs them as soon as it gets to them, with what the index
+knows then; when another disk later adds files or hashes they could match, the
+disk gets a catch-up job for the files that match now. Building the groups is
+the one step that waits for every disk.
+
+Hashes are computed lazily: only files that share a size with another
 physical file get a partial hash, and only files that also share a partial
 hash get a full BLAKE3 hash.
 
@@ -13,6 +26,7 @@ already walked by an interrupted job are not walked again when it resumes.
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import json
 import logging
@@ -23,7 +37,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,7 +51,7 @@ from .archive_index import (
     refresh_coverage,
 )
 from .categories import group_category
-from .control import Control, JobProblem, Status, fmt_bytes
+from .control import Control, JobProblem, Status, fmt_bytes, phase_name
 from .discovery import natural_key, sync_share_roots
 from .hashing import Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
@@ -67,25 +81,6 @@ def _disks_in_order(rows: list[sqlite3.Row]) -> list[str]:
                   key=lambda d: (0 if re.fullmatch(r"disk\d+", d) else 1, natural_key(d)))
 
 
-def for_each_disk(disks: list[str], settings: dict, fn: Callable[[str], None]) -> None:
-    """Run ``fn(disk)`` for every disk, one at a time or in parallel. In gentle
-    mode each disk's reads are capped (see ``pace.py``)."""
-    rate = pace.limit_bytes(settings)
-
-    def one(disk: str) -> None:
-        with pace.limited(rate):
-            fn(disk)
-
-    if settings["disk_mode"] == "parallel" and len(disks) > 1:
-        workers = max(1, min(int(settings["parallel_disks"]), len(disks)))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="disk") as pool:
-            for f in [pool.submit(one, d) for d in disks]:
-                f.result()
-    else:
-        for d in disks:
-            one(d)
-
-
 @dataclass
 class Scan:
     """One scan as the scanner plugins see it (see ``scanners.py``)."""
@@ -96,6 +91,7 @@ class Scan:
     disks: list[str]
     min_size: int = 1
     pairs: bool = True  # rebuild similar pairs and archive coverage too (False after a change: groups only)
+    steps: list = field(default_factory=list)
     _once: set = field(default_factory=set)
 
     def once(self, name: str) -> bool:
@@ -105,24 +101,134 @@ class Scan:
         self._once.add(name)
         return False
 
-    def run_phase(self, phase: str, todo: list[sqlite3.Row], worker) -> None:
-        st, disks, settings, ctx = self.ctx.status, self.disks, self.settings, self.ctx
-        st.set(phase=phase)
-        by_disk: dict[str, list] = {d: [] for d in disks}
-        for row in todo:
-            by_disk.setdefault(row["disk"], []).append(row)
-        for d, rows in by_disk.items():
-            st.disk(d, state="waiting" if rows else "idle", todo_files=len(rows),
-                    todo_bytes=sum(r["size"] for r in rows) if phase in BYTE_PHASES else 0,
-                    done_files=0, done_bytes=0, current="")
-        if todo:
-            size = f" ({fmt_bytes(sum(r['size'] for r in todo))})" if phase in BYTE_PHASES else ""
-            st.log("info", f"{len(todo):,} files to read{size} on {sum(1 for r in by_disk.values() if r)} disks")
-        else:
-            st.log("info", "Nothing to read")
-        for_each_disk([d for d in disks if by_disk.get(d)], settings,
-                      lambda disk: worker(ctx, disk, phase, by_disk.get(disk, []), settings))
-        _save_cursor(self.conn, ctx.job_id, {"phase": phase + "_done"})
+    def run_phase(self, phase: str, candidates: Candidates, worker: Worker) -> None:
+        """Add a phase to the scan: ``candidates(conn, disk)`` lists what the
+        phase reads on one disk, ``worker(ctx, disk, phase, rows, settings)``
+        reads it. The phases run later, disk by disk, through the job queue."""
+        if all(st.phase != phase for st in self.steps):
+            self.steps.append(Step(phase, candidates, worker))
+
+
+# Phases whose files on one disk depend on the files of the other disks.
+CROSS_DISK = frozenset({"hash_partial", "hash_full", "hash_stream"})
+# Phases that add what a cross-disk phase compares: files (walk, archive
+# members), quick and full hashes (photos give both), and stream layouts.
+FEEDS = frozenset({"walk", "archives", "hash_image", "probe", "hash_partial", "hash_full"})
+
+Candidates = Callable[[sqlite3.Connection, str], list]
+Worker = Callable[..., "int | None"]
+
+
+@dataclass(frozen=True)
+class Step:
+    phase: str
+    candidates: Candidates
+    worker: Worker
+
+
+def slots(settings: dict, disks: int) -> int:
+    """How many jobs run at once: the parallel-disk limit, one in single mode."""
+    if settings["disk_mode"] != "parallel" or disks < 2:
+        return 1
+    return max(1, min(int(settings["parallel_disks"]), disks))
+
+
+def run_queue(scan: Scan, steps: list[Step]) -> None:
+    """Run every step on every disk as a queue of (disk, phase) jobs.
+
+    Each disk goes through ``steps`` in order. ``slots`` jobs run at once and
+    never two on one disk; a free slot takes the ready job with the earliest
+    phase (then the first disk), so with 2 slots and 4 disks, disk 1 starts
+    its second phase as soon as disks 3 and 4 have both started walking, and
+    no slot waits for the other disks to finish a phase.
+
+    A disk runs a cross-disk phase with what the index knows when it starts.
+    When a phase that feeds it then finds new work on any disk, every disk
+    that already started that cross-disk phase gets it again (a catch-up job:
+    the files are skipped once hashed, so it reads only the new matches). A
+    catch-up only follows a phase that found work and only goes to later
+    phases, so the queue always ends.
+    """
+    ctx, st, settings, disks = scan.ctx, scan.ctx.status, scan.settings, scan.disks
+    rate = pace.limit_bytes(settings)
+    order = {d: i for i, d in enumerate(disks)}
+    plan = [s.phase for s in steps]
+    pending: dict[str, list[int]] = {d: list(range(len(steps))) for d in disks}
+    started: dict[str, set[int]] = {d: set() for d in disks}
+    finished: dict[str, set[int]] = {d: set() for d in disks}
+    running: dict[Future, tuple[str, int]] = {}
+    n_slots = slots(settings, len(disks))
+
+    def show() -> None:
+        busy = {d: i for d, i in running.values()}
+        for d in disks:
+            pos = min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps))
+            if d in busy:
+                st.disk(d, pos=pos)
+            else:
+                st.disk(d, pos=pos, busy=False, current="",
+                        state=("waiting for a free slot" if n_slots > 1 else "waiting") if pending[d] else "finished")
+        lowest = min(min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps)) for d in disks)
+        st.set(phase=plan[min(lowest, len(plan) - 1)])  # "group" follows once the queue is empty
+
+    def job(disk: str, i: int, catch_up: bool) -> int:
+        step = steps[i]
+        st.disk(disk, state="looking for work", busy=False, current="")
+        c = db.connect(ctx.db_path)
+        try:
+            rows = step.candidates(c, disk)
+        finally:
+            c.close()
+        if not rows:
+            return 0
+        byte_phase = step.phase in BYTE_PHASES
+        todo_bytes = sum(r["size"] for r in rows) if byte_phase else 0
+        st.disk_phase(disk, step.phase, todo_files=0 if step.phase == "walk" else len(rows), todo_bytes=todo_bytes,
+                      done_files=0, done_bytes=0, catch_up=catch_up)
+        what = "folders" if step.phase == "walk" else "files"
+        size = f", {fmt_bytes(todo_bytes)}" if byte_phase else ""
+        extra = "; catch-up for files that match files found on other disks since" if catch_up else ""
+        st.log("info", f"{disk}: {phase_name(step.phase)} ({len(rows):,} {what}{size}{extra})")
+        with pace.limited(rate):  # gentle: this disk's reads are capped (see pace.py)
+            got = step.worker(ctx, disk, step.phase, rows, settings)
+        st.disk_phase_done(disk)
+        return got if isinstance(got, int) else len(rows)
+
+    error: BaseException | None = None
+    with ThreadPoolExecutor(max_workers=n_slots, thread_name_prefix="disk") as pool:
+        show()
+        while True:
+            busy = {d for d, _ in running.values()}
+            while error is None and len(running) < n_slots:
+                ready = [d for d in disks if pending[d] and d not in busy]
+                if not ready:
+                    break
+                d = min(ready, key=lambda x: (pending[x][0], order[x]))
+                i = pending[d].pop(0)
+                catch_up = i in finished[d]
+                started[d].add(i)
+                running[pool.submit(job, d, i, catch_up)] = (d, i)
+                busy.add(d)
+            show()
+            if not running:
+                break
+            done, _ = wait(list(running), return_when=FIRST_COMPLETED)
+            for fut in done:
+                d, i = running.pop(fut)
+                try:
+                    work = fut.result()
+                except BaseException as e:  # noqa: BLE001 - re-raised once the running jobs are back
+                    error = error or e
+                    continue
+                finished[d].add(i)
+                if work and steps[i].phase in FEEDS:
+                    for other in disks:
+                        for j in range(i + 1, len(steps)):
+                            if steps[j].phase in CROSS_DISK and j in started[other] and j not in pending[other]:
+                                bisect.insort(pending[other], j)
+    if error is not None:
+        raise error
+    _save_cursor(scan.conn, ctx.job_id, {"phase": "queue_done"})
 
 
 # -- Pillow's warnings about damaged metadata ------------------------------------------
@@ -164,39 +270,38 @@ def run_scan(ctx: ScanContext) -> dict:
         st = ctx.status
         on = scanners.active_keys(settings)
         st.set(phase="walk", disks_order=disks, mode=settings["disk_mode"], scanners=on,
-               plan=scanners.plan(settings))
+               plan=scanners.plan(settings), slots=slots(settings, len(disks)))
         st.log("info", f"{len(roots)} folders on {len(disks)} disks, "
-                       f"{'one disk at a time' if settings['disk_mode'] == 'single' else str(settings['parallel_disks']) + ' disks in parallel'}, "
+                       f"{'one disk at a time' if slots(settings, len(disks)) == 1 else str(slots(settings, len(disks))) + ' disks at once, each on to its next phase as soon as it is done'}, "
                        f"{pace.describe(settings)}; "
                        f"scanners: {', '.join(scanners.REGISTRY[k].label for k in on) or 'none (raw content only)'}")
         for d in disks:
-            st.disk(d, state="waiting")
+            st.disk(d, state="waiting", pos=0)
 
         # 1. walk
         excluder = Excluder(settings["exclusions"])
 
-        def walk_disk(disk: str) -> None:
+        def walk_candidates(_c: sqlite3.Connection, disk: str) -> list[sqlite3.Row]:
+            # roots already walked before a restart are not walked again
+            return [r for r in roots if r["disk"] == disk and r["last_scan_job"] != ctx.job_id]
+
+        def walk_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> int:
             c = db.connect(ctx.db_path)
             try:
                 st.disk(disk, state="walking")
                 files = new = changed = 0
-                for r in roots:
-                    if r["disk"] != disk:
-                        continue
-                    if r["last_scan_job"] == ctx.job_id:
-                        continue  # already walked before a restart
+                for r in rows:
                     res = walk_root(c, r, ctx.job_id, excluder, ctx.control, st,
                                     batch_seconds=pace.flush_seconds(settings))
                     files, new, changed = files + res.files, new + res.new, changed + res.changed
                 st.disk(disk, state="walked", current="")
                 st.log("info", f"{disk}: {files:,} files, {new:,} new, {changed:,} changed")
+                return new + changed
             finally:
                 c.close()
 
-        for_each_disk(disks, settings, walk_disk)
-        _save_cursor(conn, ctx.job_id, {"phase": "walked"})
         scan = Scan(ctx, conn, settings, disks, max(1, int(settings["min_size"])))
-
+        scan.run_phase("walk", walk_candidates, walk_disk)
         # 2. scanners that read before the exact hashes: archives, photos, media headers
         for key in scanners.active_keys(settings):
             if scanners.REGISTRY[key].index:
@@ -204,19 +309,24 @@ def run_scan(ctx: ScanContext) -> dict:
         # 3. metadata: headers only, through ExifTool, for the photo and video scanners
         if settings["metadata"] and (exts := scanners.exiftool_exts(settings)):
             if exiftool_available():
-                scan.run_phase("metadata", _metadata_candidates(conn, exts), _metadata_disk)
+                scan.run_phase("metadata", lambda c, d: _metadata_candidates(c, exts, disk=d), _metadata_disk)
             else:
                 log.warning("exiftool not found; skipping metadata")
         # 4. partial hashes, 5. full hashes: every file type, always
         for phase in ("hash_partial", "hash_full"):
-            scan.run_phase(phase, _candidates(conn, phase, scan.min_size), _hash_disk)
+            scan.run_phase(phase, lambda c, d, phase=phase: _candidates(c, phase, scan.min_size, disk=d), _hash_disk)
         # 6. scanners that need the exact hashes: media stream hashes
         for key in scanners.active_keys(settings):
             if scanners.REGISTRY[key].after_hashes:
                 scanners.hook(scanners.REGISTRY[key].after_hashes)(scan)
 
-        # 7. groups
-        st.set(phase="group")
+        # every phase above, disk by disk, as one queue of jobs
+        st.set(per_disk=True, plan=[s.phase for s in scan.steps] + ["group"])
+        st.set(phase="walk")
+        run_queue(scan, scan.steps)
+
+        # 7. groups: the one step that needs every disk
+        st.set(phase="group", per_disk=False)
         summary = regroup(conn, settings, scan=scan)
         st.set(phase="done")
         return summary
@@ -249,14 +359,14 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
 
 
 def photo_index(scan: Scan) -> None:
-    conn, settings, min_size = scan.conn, scan.settings, scan.min_size
+    settings, min_size = scan.settings, scan.min_size
     # one full read gives the image-data hash and the exact hashes
     similar = bool(settings["similar_matching"])
     if settings["image_matching"] or similar:
-        scan.run_phase("hash_image", _image_candidates(conn, min_size), _hash_disk)
+        scan.run_phase("hash_image", lambda c, d: _image_candidates(c, min_size, disk=d), _hash_disk)
     # perceptual hashes for photos indexed before similar matching was on
     if similar:
-        scan.run_phase("hash_similar", _similar_candidates(conn, min_size), _hash_disk)
+        scan.run_phase("hash_similar", lambda c, d: _similar_candidates(c, min_size, disk=d), _hash_disk)
 
 
 def photo_plan(settings: dict) -> set[str]:
@@ -298,8 +408,9 @@ def photo_drop(scan: Scan) -> None:
 
 def archive_index(scan: Scan) -> None:
     # members are streamed through the same hashes, nothing is extracted
-    scan.run_phase("archives", archive_candidates(scan.conn, scan.settings), archive_disk)
-    scan.run_phase("sidecars", loose_json_candidates(scan.conn, scan.settings), json_disk)
+    settings = scan.settings
+    scan.run_phase("archives", lambda c, d: archive_candidates(c, settings, disk=d), archive_disk)
+    scan.run_phase("sidecars", lambda c, d: loose_json_candidates(c, settings, disk=d), json_disk)
 
 
 def archive_group(scan: Scan) -> dict:
@@ -328,14 +439,19 @@ _LIVE = f"""
 """
 
 
-def _candidates(conn: sqlite3.Connection, phase: str, min_size: int) -> list[sqlite3.Row]:
+def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str | None = None) -> list[sqlite3.Row]:
+    """Files to quick-hash (they share a size with another physical copy) or
+    to hash in full (they also share a quick hash), on ``disk`` or on every
+    disk. The copies they share it with may be on any disk."""
+    on_disk = "AND live.disk = :disk" if disk is not None else ""
     if phase == "hash_partial":
         live = _LIVE.format(extra="", join="")
         sql = f"""
             WITH live AS ({live}),
             keys AS (SELECT size FROM live GROUP BY size HAVING COUNT(DISTINCT phys) > 1)
             SELECT live.* FROM live JOIN keys USING (size)
-            WHERE live.container_id = 0 AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'partial')
+            WHERE live.container_id = 0 {on_disk}
+              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'partial')
             ORDER BY live.disk, live.dev, live.inode
         """
     else:
@@ -348,37 +464,45 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int) -> list[sql
             keys AS (SELECT size, pv FROM live GROUP BY size, pv
                      HAVING COUNT(DISTINCT phys) > 1)
             SELECT live.* FROM live JOIN keys USING (size, pv)
-            WHERE live.container_id = 0 AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'blake3')
+            WHERE live.container_id = 0 {on_disk}
+              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'blake3')
             ORDER BY live.disk, live.dev, live.inode
         """
-    return conn.execute(sql, {"min": min_size}).fetchall()
+    return conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
 
 
-def _image_candidates(conn: sqlite3.Connection, min_size: int) -> list[sqlite3.Row]:
+_DISK = "AND r.disk = ?"  # one disk's files, for that disk's job in the queue
+
+
+def _disk_arg(disk: str | None) -> list[str]:
+    return [disk] if disk is not None else []
+
+
+def _image_candidates(conn: sqlite3.Connection, min_size: int, disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(IMAGE_HASH_EXTS)
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
         WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
-                      AND f.size <= {MAX_IMAGE_BYTES})
+                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""})
         SELECT * FROM live
         WHERE NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind IN ('img_exact', 'img_none'))
         ORDER BY live.disk, live.dev, live.inode
     """
-    return conn.execute(sql.replace(":min", "?"), [min_size, *exts]).fetchall()
+    return conn.execute(sql.replace(":min", "?"), [min_size, *exts, *_disk_arg(disk)]).fetchall()
 
 
-def _similar_candidates(conn: sqlite3.Connection, min_size: int) -> list[sqlite3.Row]:
+def _similar_candidates(conn: sqlite3.Connection, min_size: int, disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(IMAGE_HASH_EXTS)
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
         WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
-                      AND f.size <= {MAX_IMAGE_BYTES})
+                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""})
         SELECT * FROM live
         WHERE EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'img_exact')
           AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind IN ('phash', 'sim_none'))
         ORDER BY live.disk, live.dev, live.inode
     """
-    return conn.execute(sql.replace(":min", "?"), [min_size, *exts]).fetchall()
+    return conn.execute(sql.replace(":min", "?"), [min_size, *exts, *_disk_arg(disk)]).fetchall()
 
 
 def similar_threshold(settings: dict) -> int:
@@ -388,15 +512,17 @@ def similar_threshold(settings: dict) -> int:
         return DEFAULT_THRESHOLD
 
 
-def _metadata_candidates(conn: sqlite3.Connection, exts: set[str] | None = None) -> list[sqlite3.Row]:
+def _metadata_candidates(conn: sqlite3.Connection, exts: set[str] | None = None,
+                         disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(exts if exts is not None else METADATA_EXTS)
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
-        WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))}))
+        WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
+                      {_DISK if disk is not None else ""})
         SELECT * FROM live WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.file_id = live.id)
         ORDER BY live.disk, live.root_path, live.dir, live.name
     """
-    return conn.execute(sql.replace(":min", "?"), [1, *exts]).fetchall()
+    return conn.execute(sql.replace(":min", "?"), [1, *exts, *_disk_arg(disk)]).fetchall()
 
 
 def _metadata_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> None:
