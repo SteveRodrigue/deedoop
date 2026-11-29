@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.14.1] - 2026-11-29
 
-Unraid's WebUI link works with HTTPS on ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+Unraid's WebUI link works with HTTPS on ([#40](https://github.com/SteveRodrigue/deedoop/pull/40)).
 
 ### Fixed
 
