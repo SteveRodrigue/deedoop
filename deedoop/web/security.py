@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
 
 from fastapi import HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 
 from .. import auth, db
@@ -131,6 +132,21 @@ class Guard:
         self.network = network
 
     async def __call__(self, request: Request) -> None:
+        # The checks read and write the index, and SQLite blocks while a scan holds
+        # its write lock. In the server's event loop that froze every page at once,
+        # even /healthz, for up to a minute (found live after a restart with a scan
+        # resuming), so they run in a worker thread; only reading the form awaits.
+        need_token = await run_in_threadpool(self._before_token, request)
+        if not need_token:
+            return
+        token = request.headers.get("x-csrf-token")
+        if token is None and request.headers.get("content-type", "").startswith(
+                ("application/x-www-form-urlencoded", "multipart/form-data")):
+            token = (await request.form()).get("csrf_token")
+        await run_in_threadpool(self._check_token, request, token)
+
+    def _before_token(self, request: Request) -> bool:
+        """Session, host and origin checks. True when the request still needs its CSRF token checked."""
         conn = db.connect(self.db_path)
         try:
             sess = auth.load_session(conn, request.cookies.get(auth.COOKIE))
@@ -149,19 +165,23 @@ class Guard:
             if request.method in SAFE_METHODS:
                 if sess is None and not request.state.public_view and not _public(path):
                     raise _to_login(request)
-                return
+                return False
 
             if not _same_origin(request):
                 auth.event(conn, "csrf", sess.username if sess else "", ip, f"{request.method} {path}: other origin")
                 raise HTTPException(403, "This form came from another site, so deedoop refused it.")
             if path in SIGNIN_PATHS:
-                return
+                return False
             if sess is None:
                 raise _to_login(request)
-            token = request.headers.get("x-csrf-token")
-            if token is None and request.headers.get("content-type", "").startswith(
-                    ("application/x-www-form-urlencoded", "multipart/form-data")):
-                token = (await request.form()).get("csrf_token")
+            return True
+        finally:
+            conn.close()
+
+    def _check_token(self, request: Request, token: object) -> None:
+        sess, ip, path = request.state.session, request.state.client_ip, request.url.path
+        conn = db.connect(self.db_path)
+        try:
             if not isinstance(token, str) or not secrets.compare_digest(token, sess.csrf):
                 auth.event(conn, "csrf", sess.username, ip, f"{request.method} {path}: bad or missing token")
                 raise HTTPException(403, "This form has expired. Go back, reload the page and try again.")

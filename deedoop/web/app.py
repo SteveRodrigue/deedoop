@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, Form, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from .. import __version__, auth, av, benchmark, changes, db, media_similar, pace, plans, queries, scanners, similar
 from ..archive_index import refresh_coverage
@@ -496,12 +497,16 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     async def setup_shares(request: Request):
         form = await request.form()
         selected = sorted(set(form.getlist("share")))
-        c = conn()
-        try:
-            db.set_settings(c, {"shares": selected})
-            sync_share_roots(c, cfg.mnt)
-        finally:
-            c.close()
+
+        def save() -> None:  # in a thread: SQLite may wait for a scan, and the event loop must not
+            c = conn()
+            try:
+                db.set_settings(c, {"shares": selected})
+                sync_share_roots(c, cfg.mnt)
+            finally:
+                c.close()
+
+        await run_in_threadpool(save)
         return RedirectResponse("/setup?saved=shares", status_code=303)
 
     @app.post("/setup/custom")

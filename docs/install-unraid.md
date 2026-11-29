@@ -208,11 +208,13 @@ an update. To update:
    deedoop. Or, in the terminal: `docker pull ghcr.io/steverodrigue/deedoop:latest`,
    then edit the container and click **Apply**.
 
-The first start after an update can take a while on a big index: deedoop may
-need to upgrade its database or fold a large write-ahead log back into it,
-which means writing several GB to the appdata disk. Meanwhile the web UI shows
-an **Upgrading the database** page that reloads by itself and says what it is
-doing, and the container log shows each step. Leave it running and **do not
+The first start after an update, or after the container stopped in the middle
+of a scan, can take a while on a big index: deedoop may need to upgrade its
+database or fold a large write-ahead log back into it, which means writing
+several GB to the appdata disk. Meanwhile the web UI shows a **getting its
+database ready** page that reloads by itself and says what it is doing, and the
+container log shows each step. If the database cannot be opened, the page says
+why and what to do. Leave it running and **do not
 restart the container**: the work would start over. A scan that was running
 carries on from its phase once deedoop is ready.
 
