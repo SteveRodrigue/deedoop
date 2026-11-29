@@ -89,6 +89,7 @@ class Status:
         self._log: list[tuple[float, str, str]] = []
         self._flushed = 0
         self._samples: collections.deque[tuple[float, str, int, int]] = collections.deque(maxlen=64)
+        self._disk_samples: dict[str, collections.deque[tuple[float, str, int, int]]] = {}
 
     # -- progress -----------------------------------------------------------
 
@@ -99,6 +100,7 @@ class Status:
                           "phase_started": now, "phase_active": 0.0, "log_dropped": 0, **kw}
             self._log, self._flushed = [], 0
             self._samples.clear()
+            self._disk_samples.clear()
 
     def _active(self, now: float) -> float:
         d = self._data
@@ -108,6 +110,20 @@ class Status:
     def set(self, **kw: Any) -> None:
         with self._lock:
             phase = kw.get("phase")
+            if self._data.get("per_disk"):
+                # The scan's job queue: every disk is in a phase of its own and
+                # keeps its own times (see disk_phase). The scan-wide phase is
+                # only the earliest one a disk still has to do.
+                if phase is not None and phase != self._data.get("phase") and not kw.get("per_disk", True):
+                    now = time.time()
+                    if phase != "done":
+                        self._add_log(now, "info", f"{phase_name(phase)}")
+                    kw = {**kw, "phase_started": now, "phase_active": self._active(now)}
+                    for d in self._data.get("disks", {}).values():  # the disks' own phases are over
+                        for k in ("todo_files", "todo_bytes", "done_files", "done_bytes", "busy", "phase"):
+                            d.pop(k, None)
+                self._data.update(kw)
+                return
             if phase is not None and phase != self._data.get("phase") and self._data:
                 now = time.time()
                 prev, began = self._data.get("phase"), self._data.get("phase_active", 0.0)
@@ -128,6 +144,33 @@ class Status:
     def disk(self, name: str, **kw: Any) -> None:
         with self._lock:
             self._data.setdefault("disks", {}).setdefault(name, {}).update(kw)
+
+    def disk_phase(self, name: str, phase: str, **kw: Any) -> None:
+        """A disk starts a phase of its own (the scan's job queue, see
+        ``engine.run_queue``): its counters and its clock start again."""
+        with self._lock:
+            now = time.time()
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
+                d.pop(k, None)
+            d.update(phase=phase, phase_active=self._active(now), busy=True, current="", **kw)
+            self._disk_samples.pop(name, None)
+
+    def disk_phase_done(self, name: str) -> float:
+        """The disk finished its phase: log how long it took and keep the time
+        for the next scan's estimate (``phase_times`` holds the slowest disk)."""
+        with self._lock:
+            now = time.time()
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            phase = d.get("phase") or ""
+            took = max(0.0, self._active(now) - d.get("phase_active", 0.0))
+            d["busy"] = False
+            times = self._data.setdefault("disk_times", {}).setdefault(name, {})
+            times[phase] = round(times.get(phase, 0.0) + took, 1)
+            slowest = max(t.get(phase, 0.0) for t in self._data["disk_times"].values())
+            self._data.setdefault("phase_times", {})[phase] = slowest
+            self._add_log(now, "info", f"{name}: {phase_name(phase)} finished in {fmt_seconds(took)}")
+            return took
 
     def add(self, name: str, key: str, n: int) -> None:
         with self._lock:
@@ -172,8 +215,30 @@ class Status:
             if snap:
                 now = time.time()
                 snap["active"] = self._active(now)
-                snap["rate_files"], snap["rate_bytes"] = self._rates(snap, now)
+                if snap.get("per_disk"):
+                    snap["rate_files"], snap["rate_bytes"] = self._disk_rates(snap, now)
+                else:
+                    snap["rate_files"], snap["rate_bytes"] = self._rates(snap, now)
             return snap
+
+    def _disk_rates(self, snap: dict[str, Any], now: float) -> tuple[float, float]:
+        """Each busy disk's speed in its own phase (written into its row), and
+        the sums for the whole scan."""
+        total_files = total_bytes = 0.0
+        for name, d in (snap.get("disks") or {}).items():
+            if not d.get("busy"):
+                d["rate_files"] = d["rate_bytes"] = 0.0
+                continue
+            phase = d.get("phase") or ""
+            if phase == "walk":
+                files, size = d.get("walked", 0), d.get("walked_bytes", 0)
+            else:
+                files, size = d.get("done_files", 0), d.get("done_bytes", 0)
+            s = self._disk_samples.setdefault(name, collections.deque(maxlen=64))
+            d["rate_files"], d["rate_bytes"] = _rate(s, phase, files, size, now, bool(snap.get("paused_since")))
+            total_files += d["rate_files"]
+            total_bytes += d["rate_bytes"]
+        return total_files, total_bytes
 
     def _rates(self, snap: dict[str, Any], now: float) -> tuple[float, float]:
         """Files and bytes per second in the current phase over the last
@@ -187,20 +252,7 @@ class Status:
         else:
             files = sum(d.get("done_files", 0) for d in disks) or (snap.get("done") or 0)
             size = sum(d.get("done_bytes", 0) for d in disks)
-        s = self._samples
-        if s and s[-1][1] != phase:
-            s.clear()
-        if not s or now - s[-1][0] >= 0.25:
-            s.append((now, phase, files, size))
-        while len(s) > 2 and now - s[0][0] > RATE_WINDOW:
-            s.popleft()
-        if snap.get("paused_since") or len(s) < 2:
-            return 0.0, 0.0
-        t0, _, f0, b0 = s[0]
-        span = now - t0
-        if span < 0.5:
-            return 0.0, 0.0
-        return max(0.0, (files - f0) / span), max(0.0, (size - b0) / span)
+        return _rate(self._samples, phase, files, size, now, bool(snap.get("paused_since")))
 
     def clear(self) -> None:
         with self._lock:
@@ -232,6 +284,23 @@ class Status:
             out = self._log[self._flushed:]
             self._flushed = len(self._log)
             return out
+
+
+def _rate(s: collections.deque, phase: str, files: int, size: int, now: float, paused: bool) -> tuple[float, float]:
+    """Files and bytes per second over the last RATE_WINDOW seconds of samples."""
+    if s and s[-1][1] != phase:
+        s.clear()
+    if not s or now - s[-1][0] >= 0.25:
+        s.append((now, phase, files, size))
+    while len(s) > 2 and now - s[0][0] > RATE_WINDOW:
+        s.popleft()
+    if paused or len(s) < 2:
+        return 0.0, 0.0
+    t0, _, f0, b0 = s[0]
+    span = now - t0
+    if span < 0.5:
+        return 0.0, 0.0
+    return max(0.0, (files - f0) / span), max(0.0, (size - b0) / span)
 
 
 PHASE_NAMES = {
@@ -275,7 +344,109 @@ ETA_LIVE_SECONDS = 3        # ... or this long, when the live speed is known
 ETA_MIN_FRACTION = 0.01     # ... and done 1% of its work
 
 
-def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict | None = None) -> dict:
+def _eta(done: float, todo: float, spent: float, rate: float, paused: bool) -> str:
+    if paused:
+        return "paused"
+    if done < todo and spent >= ETA_LIVE_SECONDS and rate > 0:
+        # The speed over the last few seconds: shows up sooner and follows a disk that slows down.
+        return "about " + fmt_seconds((todo - done) / rate) + " left"
+    if spent >= ETA_MIN_SECONDS and todo and done / todo >= ETA_MIN_FRACTION and done < todo:
+        return "about " + fmt_seconds(spent * (todo - done) / done) + " left"
+    return ""
+
+
+def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked: int = 0,
+              last_took: float | None = None) -> dict:
+    """One disk's own phase x of y, progress and ETA, in the scan's job queue."""
+    phase = d.get("phase") or ""
+    out: dict[str, Any] = {"phase": phase, "phase_name": phase_name(phase) if phase else "",
+                           "phase_no": plan.index(phase) + 1 if phase in plan else 0, "busy": bool(d.get("busy")),
+                           "catch_up": bool(d.get("catch_up")), "pct": None, "eta": "", "unit": "files",
+                           "done": 0, "todo": 0, "rough": False,
+                           "last_took": fmt_seconds(last_took) if last_took and last_took >= 1 else ""}
+    if not out["busy"]:
+        return out
+    if phase == "walk":
+        done, todo, out["rough"] = d.get("walked", 0), last_walked, True
+        todo = todo if todo > done else 0
+        rate = d.get("rate_files", 0.0)
+    elif d.get("todo_bytes"):
+        done, todo, out["unit"], rate = d.get("done_bytes", 0), d["todo_bytes"], "bytes", d.get("rate_bytes", 0.0)
+    else:
+        done, todo, rate = d.get("done_files", 0), d.get("todo_files", 0), d.get("rate_files", 0.0)
+    out["done"], out["todo"] = done, todo
+    if todo:
+        out["pct"] = round(100 * min(1.0, done / todo), 1)
+        out["eta"] = _eta(done, todo, active - d.get("phase_active", 0.0), rate, paused)
+    return out
+
+
+def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
+    """The scan's job queue: every disk moves through the phases on its own,
+    so each has its own phase x of y and ETA (``disks``). The scan as a whole
+    is shown as a range, from the earliest phase a disk still has to do to the
+    furthest one a disk is working on, and each segment of the bar fills as disks get
+    through it. When the busy disks are all in the same phase, the totals,
+    speed and ETA are added up for that phase, as without the queue."""
+    plan: list[str] = live.get("plan") or []
+    disks: dict = live.get("disks") or {}
+    last = last or {}
+    last_disks, last_times = last.get("disks") or {}, last.get("disk_times") or {}
+    paused, active = bool(live.get("paused_since")), live.get("active", 0.0)
+    views = {}
+    for name, d in disks.items():
+        took = (last_times.get(name) or {}).get(d.get("phase") or "") or (last.get("phase_times") or {}).get(
+            d.get("phase") or "")
+        views[name] = disk_view(d, plan, active, paused, (last_disks.get(name) or {}).get("walked", 0), took)
+    end = len(plan) - 1  # "group": every disk is through the queue
+    pos = [min(int(d.get("pos", 0)), end) for d in disks.values()] or [0]
+    busy = [v for v in views.values() if v["busy"]]
+    # From the earliest phase a disk still has to do to the furthest one a disk is in now.
+    lo = min([p for p in pos if p < end] or [end])
+    hi = max([lo, *(v["phase_no"] - 1 for v in busy if v["phase_no"])])
+    phases = {v["phase"] for v in busy}
+    out: dict[str, Any] = {"plan": [{"key": p, "name": phase_name(p)} for p in plan], "per_disk": True,
+                           "phase_no": lo + 1, "phase_hi": hi + 1, "phase_count": len(plan),
+                           "phase_name": "", "pct": None, "eta": "", "rough": False, "unit": "files",
+                           "done": 0, "todo": 0, "busy": len(busy), "disks": views, "last_took": "",
+                           "walk": phases == {"walk"},
+                           "rate_files": live.get("rate_files", 0.0), "rate_bytes": live.get("rate_bytes", 0.0)}
+    if len(phases) == 1:
+        (phase,) = phases
+        out["phase_name"] = phase_name(phase)
+        if lo == hi:
+            out["phase_no"] = out["phase_hi"] = plan.index(phase) + 1 if phase in plan else lo + 1
+        out["unit"] = busy[0]["unit"]
+        out["rough"] = busy[0]["rough"]
+        done, todo = sum(v["done"] for v in busy), sum(v["todo"] for v in busy)
+        out["done"], out["todo"] = done, todo
+        if phase == "walk":
+            ds = disks.values()
+            out["walked_bytes"] = sum(d.get("walked_bytes", 0) for d in ds)
+            out["walked_dirs"] = sum(d.get("walked_dirs", 0) for d in ds)
+        if todo and all(v["todo"] for v in busy):
+            out["pct"] = round(100 * min(1.0, done / todo), 1)
+            started = min(disks[n].get("phase_active", 0.0) for n, v in views.items() if v["busy"])
+            rate = out["rate_bytes"] if out["unit"] == "bytes" else out["rate_files"]
+            out["eta"] = _eta(done, todo, active - started, rate, paused)
+        if len(busy) == 1:
+            out["last_took"] = busy[0]["last_took"]
+    elif lo == hi:
+        out["phase_name"] = phase_name(plan[lo]) if plan else ""
+    n = len(pos)
+    segments = []
+    for k, p in enumerate(plan):
+        through = sum(1 for x in pos if x > k)
+        here = any(v["busy"] and v["phase"] == p for v in views.values())
+        state = "done" if through == n and k < end else "now" if (through or here) and k < end else "todo"
+        segments.append({"name": phase_name(p), "state": state, "pct": round(100 * through / n, 1) if n else 0,
+                         "title": f"{phase_name(p)}: {through} of {n} disks done" if k < end else phase_name(p)})
+    out["segments"] = segments
+    return out
+
+
+def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict | None = None,
+                  last: dict | None = None) -> dict:
     """Phase x of y, how far the current phase is, and a rough ETA for it.
 
     The ETA is the phase's working time so far (pauses left out) scaled by the
@@ -283,13 +454,15 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
     what earlier ones find, so there is no ETA for the whole scan. While
     walking, the total is the number of files the last scan walked, if any.
     """
+    if live.get("per_disk"):
+        return queue_view(live, now, last or {"phase_times": last_times or {}})
     plan: list[str] = live.get("plan") or []
     phase = live.get("phase") or ""
     key = phase if phase in plan else ("group" if phase in ("similar", "media_pairs", "done") and "group" in plan else "")
     out: dict[str, Any] = {"plan": [{"key": p, "name": phase_name(p)} for p in plan],
                            "phase_no": plan.index(key) + 1 if key else 0, "phase_count": len(plan),
                            "phase_name": phase_name(phase) if phase else "", "pct": None, "eta": "",
-                           "rough": False, "unit": "files", "done": 0, "todo": 0,
+                           "rough": False, "unit": "files", "done": 0, "todo": 0, "walk": phase == "walk",
                            "rate_files": live.get("rate_files", 0.0), "rate_bytes": live.get("rate_bytes", 0.0)}
     disks = (live.get("disks") or {}).values()
     if phase == "walk":
@@ -323,6 +496,6 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
     out["last_took"] = fmt_seconds(took) if took else ""
     # whole-plan bar: each phase one segment
     no = out["phase_no"]
-    out["segments"] = [{"name": phase_name(p), "state": "done" if i + 1 < no else "now" if i + 1 == no else "todo"}
-                       for i, p in enumerate(plan)]
+    out["segments"] = [{"name": phase_name(p), "state": "done" if i + 1 < no else "now" if i + 1 == no else "todo",
+                        "pct": out["pct"] if i + 1 == no else None} for i, p in enumerate(plan)]
     return out

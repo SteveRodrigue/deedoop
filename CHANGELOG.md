@@ -9,6 +9,32 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.13.0] - 2026-11-29
+
+Each disk starts its next scan phase as soon as it is done with the last one
+([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Changed
+
+- **Scans are a queue of jobs, one phase on one disk each.** The parallel-disk
+  setting is the number of jobs that run at once, never two on one disk. When a
+  job ends, the free slot takes the next ready job, earliest phase first: with
+  2 at a time and 4 disks, disk 1 reads its photos while disk 4 is still
+  walking. Before, every disk had to finish a phase before any disk started the
+  next one. One disk at a time works as before, phase by phase.
+- The quick hash, the full hash and the stream hash compare files across disks.
+  A disk runs them with what the index knows when it gets there, and gets a
+  short **catch-up** job when another disk later finds files that could match.
+  Building the duplicate groups still waits for every disk.
+- The status card shows each disk's own phase (**phase 7 of 12**), progress and
+  time left. The scan as a whole shows as a range (**phases 2 to 7 of 12**,
+  "2 disks working"), and each segment of the bar fills as disks get through
+  it. When the busy disks are in the same phase, the totals and the time left
+  are added up as before. The status bar on other pages shows the range too.
+- The scan log has a line per disk and phase, with its files and how long it
+  took. The next scan's "last scan" hint uses the slowest disk.
+- On a phone, the disk table shows the disk, its state and phase, and progress.
+
 ## [0.12.0] - 2026-11-28
 
 Scans share the server with your other containers ([#32](https://github.com/SteveRodrigue/deedoop/pull/32)).
