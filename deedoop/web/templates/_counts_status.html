@@ -1,0 +1,14 @@
+{# Heavy counts show at once from the last time they were worked out
+   (summaries.py). While one is outdated or missing, this line says so and
+   htmx fetches the page again every 2 s, swapping in only this line and the
+   regions that show the counts (hx-select-oob), until they are fresh. #}
+{% if heavy and heavy.updating %}
+<p id="counts-status" class="updating small" role="status"
+   hx-get="{{ request.url.path }}{{ '?' ~ request.url.query if request.url.query }}" hx-trigger="load delay:2s"
+   hx-select="#counts-status" hx-swap="outerHTML"{% if heavy.ids %} hx-select-oob="{% for i in heavy.ids %}#{{ i }}{{ ',' if not loop.last }}{% endfor %}"{% endif %}>
+  <span class="spinner" aria-hidden="true"></span>
+  {% if heavy.since %}Updating in the background. Numbers below are from {{ heavy.since | clock }}.
+  {% else %}Counting in the background. This page fills in when it is done.{% endif %}</p>
+{% elif heavy and heavy.failed %}
+<p id="counts-status" class="updating small err" role="status">Some numbers could not be worked out. The container log says why; they are tried again after the next change.</p>
+{% else %}<p id="counts-status" hidden></p>{% endif %}

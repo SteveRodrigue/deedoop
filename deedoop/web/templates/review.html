@@ -21,14 +21,16 @@
 </div>
 {% endmacro %}
 {% block content %}
+<div id="review-tabs">
 <nav class="tabs kinds">
-  <a href="/review" class="on">Photos <span class="count">{{ "{:,}".format(counts.open) }}</span></a>
-  <a href="/review?kind=media">Songs and videos <span class="count">{{ "{:,}".format(media_counts.open) }}</span></a>
+  <a href="/review" class="on">Photos <span class="count">{{ counts.open | num }}</span></a>
+  <a href="/review?kind=media">Songs and videos <span class="count">{{ media_counts.open | num }}</span></a>
 </nav>
 <nav class="tabs">
-  <a href="/review" class="{{ 'on' if view == 'queue' }}">To review <span class="count">{{ "{:,}".format(counts.open) }}</span></a>
-  <a href="/review?view=decided" class="{{ 'on' if view == 'decided' }}">Reviewed <span class="count">{{ "{:,}".format(counts.decided) }}</span></a>
+  <a href="/review" class="{{ 'on' if view == 'queue' }}">To review <span class="count">{{ counts.open | num }}</span></a>
+  <a href="/review?view=decided" class="{{ 'on' if view == 'decided' }}">Reviewed <span class="count">{{ counts.decided | num }}</span></a>
 </nav>
+</div>
 
 <section class="card">
   <div class="row between">
@@ -72,7 +74,7 @@
     {% if pairs | length > 1 %}<div hidden>{% for p in (pairs[1].a, pairs[1].b) %}{% if p.thumb %}<img src="/thumb/{{ p.id }}?s=640" alt="" loading="eager">{% endif %}{% endfor %}</div>{% endif %}
   </section>
   {% else %}
-  <section class="card"><p class="muted">{% if counts.pairs %}All {{ "{:,}".format(counts.pairs) }} pairs are reviewed.{% else %}No similar photos found{% if settings.similar_matching %} yet. They appear after a scan{% endif %}.{% endif %}</p></section>
+  <section class="card" id="review-empty"><p class="muted">{% if counts is none %}Nothing to review right now.{% elif counts.pairs %}All {{ "{:,}".format(counts.pairs) }} pairs are reviewed.{% else %}No similar photos found{% if settings.similar_matching %} yet. They appear after a scan{% endif %}.{% endif %}</p></section>
   {% endif %}
 {% else %}
   <section class="card">

@@ -475,8 +475,15 @@ def queue(conn: sqlite3.Connection, decided: bool = False, limit: int = 200) -> 
     if decided:
         sql = PAIRS_WITH_DECISION + " AND rv.decision IS NOT NULL AND rv.decision != 'later' ORDER BY rv.decided_at DESC LIMIT ?"
     else:
-        sql = (PAIRS_WITH_DECISION + " AND (rv.decision IS NULL OR rv.decision = 'later') "
-               "ORDER BY rv.decision IS NOT NULL, mp.score DESC, mp.a, mp.b LIMIT ?")
+        # Not yet decided first, then "later", each closest first: two queries
+        # that read media_pairs_score in order and stop early (see similar.queue).
+        # Without INDEXED BY, SQLite starts from files_size and reads every file.
+        base = PAIRS_WITH_DECISION.replace("FROM media_pairs mp", "FROM media_pairs mp INDEXED BY media_pairs_score")
+        order = " ORDER BY mp.score DESC, mp.a, mp.b LIMIT ?"
+        out = conn.execute(base + " AND rv.decision IS NULL" + order, (limit,)).fetchall()
+        if len(out) < limit:
+            out += conn.execute(base + " AND rv.decision = 'later'" + order, (limit - len(out),)).fetchall()
+        return out
     return conn.execute(sql, (limit,)).fetchall()
 
 

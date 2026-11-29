@@ -69,13 +69,14 @@ def test_init_folds_a_large_write_ahead_log_in_and_logs_each_step(tmp_path, capl
     assert os.path.getsize(str(path) + "-wal") > 1 << 20
     # keep this connection open, as a crashed container would leave the log behind
     with caplog.at_level(logging.WARNING, logger="deedoop.db"):
-        c.execute("DROP INDEX files_root_state")  # one upgrade still to run
-        c.execute("DROP INDEX files_errors")
-        c.execute("PRAGMA user_version=10")
+        c.execute("DROP TABLE summaries")  # one upgrade still to run
+        c.execute("DROP INDEX similar_pairs_dist")
+        c.execute("DROP INDEX media_pairs_score")
+        c.execute("PRAGMA user_version=11")
         db.init(path)
     text = caplog.text
     assert "Folding the" in text and "Write-ahead log folded in" in text
-    assert "Upgrading the database from version 10" in text
+    assert "Upgrading the database from version 11" in text
     assert os.path.getsize(str(path) + "-wal") < 1 << 20
     c.close()
 

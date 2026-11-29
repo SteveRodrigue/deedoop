@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_counting.html" import counting %}
 {% block title %}Dashboard · deedoop{% endblock %}
 {% block content %}
 {% if notice %}<p class="flash {{ notice[0] }}" role="status">{{ notice[1] }}{% if notice[0] == "err" %} <a href="/setup">Go to Setup</a>{% endif %}</p>{% endif %}
@@ -38,7 +39,15 @@
   {% include "_status.html" %}
 </section>
 
-<section class="tiles">
+<section class="tiles" id="dash-tiles">
+  {% if not numbers.ready %}
+  <div class="tile"><div class="label">Reclaimable space</div><div class="value">{{ counting(numbers, "…") }}</div>
+    <div class="muted small">all methods, each copy counted once</div></div>
+  <div class="tile"><a href="/duplicates" class="label">Exact copies</a><div class="value">{{ counting(numbers, "…") }}</div>
+    <div class="muted small">{{ counting(numbers) }}</div></div>
+  <div class="tile"><div class="label">Indexed</div><div class="value">{{ counting(numbers, "…") }}</div>
+    <div class="muted small">{{ counting(numbers) }}</div></div>
+  {% else %}
   <div class="tile"><div class="label">Reclaimable space</div><div class="value">{{ stats.total_wasted | bytes }}</div>
     <div class="muted small">all methods, each copy counted once</div></div>
   <div class="tile"><a href="/duplicates" class="label">Exact copies</a><div class="value">{{ "{:,}".format(stats.groups) }}</div>
@@ -55,15 +64,17 @@
     <div class="muted small">pairs to review; {{ stats.media_similar_wasted | bytes }} possible, not counted above</div></div>{% endif %}
   {% if stats.archives %}<div class="tile"><a href="/archives" class="label">Archives</a><div class="value">{{ "{:,}".format(stats.archives) }}</div>
     <div class="muted small">{{ "{:,}".format(stats.archive_members) }} files inside, {{ "{:,}".format(stats.archive_new) }} not on disk yet</div></div>{% endif %}
+  {% endif %}
   <div class="tile"><div class="label">Index size</div><div class="value">{{ stats.index_bytes | bytes }}</div>
-    <div class="muted small">{{ "{:,}".format(stats.full_hashed) }} files fully hashed</div>
+    <div class="muted small">{% if numbers.ready %}{{ "{:,}".format(stats.full_hashed) }} files fully hashed{% else %}{{ counting(numbers) }}{% endif %}</div>
     <div class="muted small" title="The index database plus the thumbnail cache and TLS files in /config">All appdata: {{ stats.appdata_bytes | bytes }}</div></div>
 </section>
 
-<div class="cols">
+<div class="cols" id="dash-cols">
 <section class="card">
   <h2>Reclaimable by type</h2>
-  {% if by_cat %}
+  {% if not numbers.ready %}<p>{{ counting(numbers) }}</p>
+  {% elif by_cat %}
   {% set top = by_cat[0].wasted or 1 %}
   <table>
     {% for r in by_cat %}
@@ -80,7 +91,8 @@
 
 <section class="card">
   <h2>Disks</h2>
-  {% if disks %}
+  {% if not disk_snap.ready %}<p>{{ counting(disk_snap) }}</p>
+  {% elif disks %}
   <table>
     <thead><tr><th>Disk</th><th class="num">Files</th><th class="num">Size</th><th>Last walked</th></tr></thead>
     {% for d in disks %}

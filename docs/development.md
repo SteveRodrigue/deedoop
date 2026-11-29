@@ -52,6 +52,20 @@ Everything is in `deedoop/`:
 - `media_similar.py`: re-encoded songs and videos: fingerprints, pairs, review decisions
 - `tls.py`: built-in HTTPS
 - `control.py`: progress, ETA and the scan log lines
+- `summaries.py`: heavy page totals and checks, shown at once and refreshed in the background
+
+### Slow queries and pages
+
+A page never runs a query that reads much of the index while you wait.
+Profile a new list or total against a two-million-file index, and put
+anything slow behind `summaries.py`: `sums.get(conn, key, compute)` returns
+the last result at once (fresh or not) and starts a refresh; pass the
+snapshot and the ids of the elements that show it as `heavy=` to `render()`,
+and `_counts_status.html` fetches the page again with htmx (`hx-select-oob`)
+until it is fresh. Results that should be ready after a scan are registered
+with `sums.register`. Check the plan of every new query with `EXPLAIN QUERY
+PLAN`: without `ANALYZE`, SQLite often starts from `files_size` and reads
+every file (`CROSS JOIN` or `INDEXED BY` fix the order).
 
 ## Screenshots
 

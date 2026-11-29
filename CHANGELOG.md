@@ -9,6 +9,37 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.14.0] - 2026-11-29
+
+Every tab answers at once on a big index ([#39](https://github.com/SteveRodrigue/deedoop/pull/39)).
+
+### Changed
+
+- Tabs no longer wait for their heavy counts. On a two-million-file index,
+  Checks took 10 s to open, Changes 8 s, Organize 4 s, the Dashboard 3 s and
+  Review 1 s, and much longer from an array disk while a scan wrote. They now
+  open in about a fifth of a second: the totals, counts and checks show from
+  the last time they were worked out, a line at the top says they are updating
+  (or still being counted, with placeholders), and htmx fills them in when they
+  are ready, without reloading the page or touching a half-filled form.
+- The counts are worked out again right after every scan, removal or move, so
+  they are usually ready before you open a page, and kept in the index for the
+  next start. While a scan runs they refresh at most every two minutes. Any
+  change made from the web UI (marks, Review decisions, settings) refreshes
+  them too. Page views themselves never write to the index (SC1).
+- Organize builds its preview (up to 50,000 files) in the background: the
+  form shows at once, and the preview appears when it is ready.
+- The Changes screen's **Remove** button still shows the exact number of
+  marked copies: it uses the saved count only when nothing changed since.
+
+### Fixed
+
+- Archives took 5 s to open on a big index: SQLite read every file to find the
+  few archives. It now starts from the archives (milliseconds).
+- Review's next pair was found by sorting every similar pair (a second on a
+  big index); two new indexes let it read the closest pairs in order and stop.
+- The Dashboard read the reclaimable total twice.
+
 ## [0.13.3] - 2026-11-29
 
 Pages load at once after a restart in the middle of a scan ([#37](https://github.com/SteveRodrigue/deedoop/pull/37)).

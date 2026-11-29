@@ -429,3 +429,12 @@ table.compare { max-width: 640px; }
 table.compare tr.changed td:first-child { font-weight: 600; }
 ul.guide li, ol.steps li { margin-bottom: 8px; }
 table.checks td:last-child { width: 1%; white-space: nowrap; }
+
+/* Counts refreshed in the background (summaries.py, _live.html). */
+.updating { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; color: var(--muted); }
+.updating.err { color: var(--err); }
+.spinner { flex: none; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.counting { font-style: italic; }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-top-color: var(--accent); } }

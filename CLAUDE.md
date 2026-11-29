@@ -50,6 +50,8 @@ are not optional.
   pairs, review decisions.
 - `deedoop/tls.py` built-in HTTPS (your certificate or a self-signed one);
   `deedoop/control.py` progress, ETA and the scan log lines.
+- `deedoop/summaries.py` heavy page totals: shown at once, refreshed in the
+  background, saved after each job. Pages never run a slow query inline.
 - `deedoop/scanners.py` the scanner registry: photo, video, audio and archive
   analysis are plugins an admin can turn off. A new kind of analysis is a new
   `Scanner` row with hooks, never an `if` in the engine.

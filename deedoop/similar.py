@@ -350,8 +350,16 @@ def queue(conn: sqlite3.Connection, threshold: int, decided: bool = False, limit
     if decided:
         sql = PAIRS_WITH_DECISION + " AND rv.decision IS NOT NULL AND rv.decision != 'later' ORDER BY rv.decided_at DESC LIMIT :n"
     else:
-        sql = (PAIRS_WITH_DECISION + " AND (rv.decision IS NULL OR rv.decision = 'later') "
-               "ORDER BY rv.decision IS NOT NULL, sp.pdist, sp.ddist, sp.a, sp.b LIMIT :n")
+        # Not yet decided first, then "later", each closest first. Two queries,
+        # so each walks similar_pairs_dist in order and stops after ``limit``
+        # rows, instead of sorting every pair (a second on a big index).
+        order = " ORDER BY sp.pdist, sp.ddist, sp.a, sp.b LIMIT :n"
+        out = conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IS NULL" + order,
+                           {"t": threshold, "n": limit}).fetchall()
+        if len(out) < limit:
+            out += conn.execute(PAIRS_WITH_DECISION + " AND rv.decision = 'later'" + order,
+                                {"t": threshold, "n": limit - len(out)}).fetchall()
+        return out
     return conn.execute(sql, {"t": threshold, "n": limit}).fetchall()
 
 

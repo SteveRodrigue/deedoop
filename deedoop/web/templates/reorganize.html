@@ -50,7 +50,10 @@
   </form>
 </section>
 
-{% if error %}<p class="flash err">{{ error }}</p>
+<div id="plan-preview">
+{% if not preview.ready %}
+<section class="card"><p class="muted counting">{% if preview.failed %}The preview could not be built. The container log says why.{% else %}Building the preview: deedoop is working out where each file would go…{% endif %}</p></section>
+{% elif error %}<p class="flash err">{{ error }}</p>
 {% else %}
 <section class="tiles">
   <div class="tile"><div class="label">Files selected</div><div class="value">{{ "{:,}".format(summ.total) }}</div></div>
@@ -107,5 +110,6 @@
   {% endif %}
 </section>
 {% endif %}
+</div>
 {% endif %}
 {% endblock %}

@@ -36,14 +36,16 @@
 </div>
 {% endmacro %}
 {% block content %}
+<div id="review-tabs">
 <nav class="tabs kinds">
-  <a href="/review">Photos <span class="count">{{ "{:,}".format(photo_counts.open) }}</span></a>
-  <a href="/review?kind=media" class="on">Songs and videos <span class="count">{{ "{:,}".format(counts.open) }}</span></a>
+  <a href="/review">Photos <span class="count">{{ photo_counts.open | num }}</span></a>
+  <a href="/review?kind=media" class="on">Songs and videos <span class="count">{{ counts.open | num }}</span></a>
 </nav>
 <nav class="tabs">
-  <a href="/review?kind=media" class="{{ 'on' if view == 'queue' }}">To review <span class="count">{{ "{:,}".format(counts.open) }}</span></a>
-  <a href="/review?kind=media&view=decided" class="{{ 'on' if view == 'decided' }}">Reviewed <span class="count">{{ "{:,}".format(counts.decided) }}</span></a>
+  <a href="/review?kind=media" class="{{ 'on' if view == 'queue' }}">To review <span class="count">{{ counts.open | num }}</span></a>
+  <a href="/review?kind=media&view=decided" class="{{ 'on' if view == 'decided' }}">Reviewed <span class="count">{{ counts.decided | num }}</span></a>
 </nav>
+</div>
 
 <section class="card">
   <p style="margin:0">Songs and videos that sound or look the same but were encoded again: a FLAC and its MP3, a phone video and
@@ -76,7 +78,7 @@
       <a href="/changes">Changes</a> screen, after you confirm there. “Not the same” hides this pair for good.</p>
   </section>
   {% else %}
-  <section class="card"><p class="muted">{% if counts.pairs %}All {{ "{:,}".format(counts.pairs) }} pairs are reviewed.{% else %}No re-encoded songs or videos found{% if media_on %} yet. They appear after a scan{% endif %}.{% endif %}</p></section>
+  <section class="card" id="review-empty"><p class="muted">{% if counts is none %}Nothing to review right now.{% elif counts.pairs %}All {{ "{:,}".format(counts.pairs) }} pairs are reviewed.{% else %}No re-encoded songs or videos found{% if media_on %} yet. They appear after a scan{% endif %}.{% endif %}</p></section>
   {% endif %}
 {% else %}
   <section class="card">
