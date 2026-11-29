@@ -6,7 +6,10 @@
 
 When reading k disks together still gives at least 80% of the sum of their
 solo speeds, the controller and CPU keep up and k disks in parallel is worth
-it. The proposal is the largest such k (capped by CPU cores). Nothing is
+it. The fastest setting is the largest such k (capped by CPU cores). While
+the scan shares the server (gentle, the default) the proposal reads at most
+``pace.SHARED_MAX_DISKS`` disks at once, because other containers use the
+same disks and the same controller; at full speed it proposes k. Nothing is
 written to the disks; the page cache is dropped for the sample files before
 each read so the numbers are real disk reads.
 """
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 
 import blake3
 
+from . import pace
 from .control import Control
 from .discovery import natural_key
 
@@ -188,9 +192,10 @@ def run_benchmark(disk_paths: dict[str, list[str]], cfg: BenchConfig | None = No
         note = ("Reading disks together did not add throughput (controller, bus or CPU limit), "
                 "so one disk at a time is best.")
     else:
-        note = (f"{best_k} disks read together kept at least {int(EFFICIENCY * 100)}% of their solo speed. "
-                f"Parallel mode with {best_k} disks should scan about {best_k}x faster, "
-                f"with {best_k} disks spinning at once.")
+        note = (f"{best_k} disks read together kept at least {int(EFFICIENCY * 100)}% of their solo speed, "
+                f"so at full speed parallel mode with {best_k} disks should scan about {best_k}x faster. "
+                f"While the scan shares the server with other containers (gentle), "
+                f"at most {min(best_k, pace.SHARED_MAX_DISKS)} are proposed.")
 
     return {
         "created_at": time.time(),
@@ -202,7 +207,8 @@ def run_benchmark(disk_paths: dict[str, list[str]], cfg: BenchConfig | None = No
         "skipped": skipped,
         "proposal": {
             "disk_mode": "parallel" if best_k > 1 else "single",
-            "parallel_disks": max(best_k, 2),
+            "parallel_disks": max(best_k, 2),  # the fastest; see for_pace()
+            "fastest_disks": best_k,
             "hash_threads": threads,
         },
         "note": note,
@@ -224,6 +230,20 @@ def disk_paths_for_benchmark(conn, disks) -> dict[str, list[str]]:
 # -- comparing a proposal with the Disk mode settings --------------------------
 
 MODE_LABELS = {"single": "One disk at a time", "parallel": "Parallel"}
+
+
+def for_pace(proposal: dict, settings: dict) -> dict:
+    """The proposal for the scan pace in ``settings``. Gentle reads at most
+    ``pace.SHARED_MAX_DISKS`` disks at once, full speed every disk the benchmark
+    found worth it. Results saved before v0.12 have no ``fastest_disks``: their
+    ``parallel_disks`` was the fastest."""
+    fastest = int(proposal.get("fastest_disks") or proposal.get("parallel_disks", 2))
+    if proposal.get("disk_mode") != "parallel":
+        return dict(proposal)
+    k = fastest if pace.pace_of(settings) == "full" else min(fastest, pace.SHARED_MAX_DISKS)
+    if k < 2:
+        return {**proposal, "disk_mode": "single"}
+    return {**proposal, "parallel_disks": k}
 
 
 def disk_mode_view(s: dict) -> dict[str, object]:

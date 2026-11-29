@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .. import __version__, auth, av, benchmark, changes, db, media_similar, plans, queries, scanners, similar
+from .. import __version__, auth, av, benchmark, changes, db, media_similar, pace, plans, queries, scanners, similar
 from ..archive_index import refresh_coverage
 from ..archives import read_member_bytes
 from ..buildinfo import REPO_URL, build_info, build_label
@@ -463,14 +463,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             disk_files = {r["disk"]: r["files"] for r in queries.per_disk(c)}
             return render(request, "setup.html", disks=disks, shares=shares, settings=settings,
                           roots=roots, root_counts=queries.root_counts(c), disk_files=disk_files,
-                          bench=bench, bench_rows=benchmark.compare(settings, bench["proposal"]) if bench else [],
+                          bench=bench, bench_rows=benchmark.compare(settings, benchmark.for_pace(bench["proposal"], settings)) if bench else [],
                           bench_applied=applied if applied and bench_row and applied.get("bench_id") == bench_row["id"]
                           else None, error=error, saved=saved,
                           mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=changes.gate(c, cfg.mnt),
                           scanner_rows=scanners.status(settings), raw_only=scanners.raw_only(settings),
                           chromaprint=av.tools_available() and av.chromaprint_available(),
                           tls=tls_info or TlsInfo(), request_https=network.is_https(request),
-                          renew_days=RENEW_DAYS, events=auth.recent_events(c) if request.state.session else [], **job_view(c))
+                          renew_days=RENEW_DAYS, index_notes=pace.index_notes(cfg.config_dir, cfg.mnt),
+                          events=auth.recent_events(c) if request.state.session else [], **job_view(c))
         finally:
             c.close()
 
@@ -518,6 +519,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         disk_mode: str = Form("single"),
         parallel_disks: int = Form(2),
         hash_threads: int = Form(1),
+        scan_pace: str = Form("gentle"),
+        read_limit_mbps: int = Form(pace.DEFAULT_LIMIT_MBPS),
         schedule_enabled: str = Form(""),
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
@@ -534,6 +537,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     ):
         if disk_mode not in ("single", "parallel"):
             return RedirectResponse("/setup?error=Unknown+disk+mode", status_code=303)
+        if scan_pace not in pace.PACES:
+            return RedirectResponse("/setup?error=Unknown+scan+speed", status_code=303)
         try:
             dt.datetime.strptime(schedule_start, "%H:%M")
             dt.datetime.strptime(schedule_end, "%H:%M")
@@ -552,6 +557,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "disk_mode": disk_mode,
                 "parallel_disks": max(2, min(parallel_disks, 32)),
                 "hash_threads": max(1, min(hash_threads, 64)),
+                "scan_pace": scan_pace,
+                "read_limit_mbps": max(pace.MIN_LIMIT_MBPS, min(read_limit_mbps, pace.MAX_LIMIT_MBPS)),
                 "schedule_enabled": bool(schedule_enabled),
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,
@@ -613,8 +620,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             bench = c.execute("SELECT id, result FROM benchmarks ORDER BY id DESC LIMIT 1").fetchone()
             if not bench:
                 return RedirectResponse(f"/setup?error={_q('Run the benchmark first.')}#benchmark", status_code=303)
-            proposal = json.loads(bench["result"])["proposal"]
-            rows = benchmark.compare(db.get_settings(c), proposal)
+            settings = db.get_settings(c)
+            proposal = benchmark.for_pace(json.loads(bench["result"])["proposal"], settings)
+            rows = benchmark.compare(settings, proposal)
             db.set_settings(c, {**benchmark.proposal_settings(proposal), "bench_applied": {
                 "at": dt.datetime.now().timestamp(), "bench_id": bench["id"],
                 "changes": [[r["label"], r["current"], r["proposed"]] for r in rows if r["changed"]]}})

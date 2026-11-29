@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, scanners
+from . import db, pace, scanners
 from .archive_index import (
     archive_candidates,
     archive_disk,
@@ -47,7 +47,6 @@ from .similar import DEFAULT_THRESHOLD, MAX_DISTANCE, rebuild_pairs, rebuild_sim
 
 log = logging.getLogger("deedoop.engine")
 
-FLUSH_SECONDS = 2.0
 META_BATCH = 100
 # Phases whose progress is shown in bytes rather than files.
 BYTE_PHASES = {"hash_full", "hash_image", "hash_similar", "archives", "hash_stream"}
@@ -69,15 +68,22 @@ def _disks_in_order(rows: list[sqlite3.Row]) -> list[str]:
 
 
 def for_each_disk(disks: list[str], settings: dict, fn: Callable[[str], None]) -> None:
-    """Run ``fn(disk)`` for every disk, one at a time or in parallel."""
+    """Run ``fn(disk)`` for every disk, one at a time or in parallel. In gentle
+    mode each disk's reads are capped (see ``pace.py``)."""
+    rate = pace.limit_bytes(settings)
+
+    def one(disk: str) -> None:
+        with pace.limited(rate):
+            fn(disk)
+
     if settings["disk_mode"] == "parallel" and len(disks) > 1:
         workers = max(1, min(int(settings["parallel_disks"]), len(disks)))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="disk") as pool:
-            for f in [pool.submit(fn, d) for d in disks]:
+            for f in [pool.submit(one, d) for d in disks]:
                 f.result()
     else:
         for d in disks:
-            fn(d)
+            one(d)
 
 
 @dataclass
@@ -160,7 +166,8 @@ def run_scan(ctx: ScanContext) -> dict:
         st.set(phase="walk", disks_order=disks, mode=settings["disk_mode"], scanners=on,
                plan=scanners.plan(settings))
         st.log("info", f"{len(roots)} folders on {len(disks)} disks, "
-                       f"{'one disk at a time' if settings['disk_mode'] == 'single' else 'disks in parallel'}; "
+                       f"{'one disk at a time' if settings['disk_mode'] == 'single' else str(settings['parallel_disks']) + ' disks in parallel'}, "
+                       f"{pace.describe(settings)}; "
                        f"scanners: {', '.join(scanners.REGISTRY[k].label for k in on) or 'none (raw content only)'}")
         for d in disks:
             st.disk(d, state="waiting")
@@ -178,7 +185,8 @@ def run_scan(ctx: ScanContext) -> dict:
                         continue
                     if r["last_scan_job"] == ctx.job_id:
                         continue  # already walked before a restart
-                    res = walk_root(c, r, ctx.job_id, excluder, ctx.control, st)
+                    res = walk_root(c, r, ctx.job_id, excluder, ctx.control, st,
+                                    batch_seconds=pace.flush_seconds(settings))
                     files, new, changed = files + res.files, new + res.new, changed + res.changed
                 st.disk(disk, state="walked", current="")
                 st.log("info", f"{disk}: {files:,} files, {new:,} new, {changed:,} changed")
@@ -422,6 +430,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
     st, control = ctx.status, ctx.control
     conn = db.connect(ctx.db_path)
     threads = max(1, int(settings["hash_threads"]))
+    flush_every = pace.flush_seconds(settings)  # gentle: fewer, larger commits to the cache pool
     pending: list[tuple] = []
     errors: list[tuple] = []
     last_flush = time.monotonic()
@@ -497,7 +506,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
             pending.extend((row["id"], k, v) for k, v in values)
             last_phys, last_values = phys, values
             st.add(disk, "done_files", 1)
-            if time.monotonic() - last_flush > FLUSH_SECONDS:
+            if time.monotonic() - last_flush > flush_every:
                 flush()
         flush()
         st.disk(disk, state="hashed", current="")

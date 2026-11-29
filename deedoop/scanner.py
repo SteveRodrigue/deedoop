@@ -57,8 +57,9 @@ def ext_of(name: str) -> str:
 class _Writer:
     """Buffers per-directory changes and commits them in batches."""
 
-    def __init__(self, conn: sqlite3.Connection, root_id: int, run_id: int):
+    def __init__(self, conn: sqlite3.Connection, root_id: int, run_id: int, batch_seconds: float = BATCH_SECONDS):
         self.conn, self.root_id, self.run_id = conn, root_id, run_id
+        self.batch_seconds = batch_seconds
         self.inserts: list[tuple] = []
         self.updates: list[tuple] = []
         self.touches: list[tuple] = []
@@ -69,7 +70,7 @@ class _Writer:
         return len(self.inserts) + len(self.updates) + len(self.touches)
 
     def maybe_flush(self) -> None:
-        if self.pending() >= BATCH_ROWS or time.monotonic() - self.last > BATCH_SECONDS:
+        if self.pending() >= BATCH_ROWS or time.monotonic() - self.last > self.batch_seconds:
             self.flush()
 
     def flush(self) -> None:
@@ -120,10 +121,11 @@ def walk_root(
     excluder: Excluder,
     control: Control,
     status: Status,
+    batch_seconds: float = BATCH_SECONDS,
 ) -> WalkResult:
     disk = root["disk"]
     res = WalkResult()
-    w = _Writer(conn, root["id"], run_id)
+    w = _Writer(conn, root["id"], run_id, batch_seconds)
     stack = [""]
     base = root["path"]
     status.disk(disk, current=base)

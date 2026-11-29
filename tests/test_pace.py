@@ -1,0 +1,207 @@
+"""Sharing the server while a scan runs (v0.12.0): I/O priority, a read cap per
+disk, fewer index commits, and a benchmark proposal that leaves room for other
+containers."""
+
+import ctypes
+import os
+import platform
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from deedoop import benchmark, db, engine, hashing, pace, worker
+from deedoop.control import Control, Status
+from deedoop.engine import ScanContext, run_scan
+from tests.conftest import write
+from tests.test_benchmark_proposal import add_bench
+from tests.test_web import make_client
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept += s
+        self.now += s
+
+
+def test_bucket_averages_the_rate_after_a_short_burst():
+    clock = FakeClock()
+    b = pace.Bucket(10_000_000, burst=0.5, clock=clock, sleep=clock.sleep)
+    for _ in range(25):           # 100 MB at 10 MB/s
+        b.spend(4_000_000)
+    assert 9.4 <= clock.slept <= 10.0  # 10 s, less the half-second burst
+
+
+def test_gentle_caps_reads_and_full_speed_does_not():
+    assert pace.limit_bytes({"scan_pace": "gentle", "read_limit_mbps": 40}) == 40_000_000
+    assert pace.limit_bytes({"scan_pace": "gentle", "read_limit_mbps": 1}) == pace.MIN_LIMIT_MBPS * 1_000_000
+    assert pace.limit_bytes({"scan_pace": "full", "read_limit_mbps": 40}) == 0
+    assert pace.limit_bytes({}) == pace.DEFAULT_LIMIT_MBPS * 1_000_000  # missing or unknown: gentle
+    assert pace.flush_seconds({"scan_pace": "gentle"}) > pace.flush_seconds({"scan_pace": "full"})
+    assert db.DEFAULT_SETTINGS["scan_pace"] == "gentle"
+
+
+def test_full_hash_spends_from_the_thread_bucket(tmp_path, monkeypatch):
+    p = write(tmp_path / "big.bin", os.urandom(9 << 20))
+    spent = []
+
+    class Spy:
+        def __init__(self, rate):
+            pass
+
+        def spend(self, n):
+            spent.append(n)
+
+    monkeypatch.setattr(pace, "Bucket", Spy)
+    exp = hashing.Expected(p.stat().st_size, p.stat().st_mtime_ns)
+    hashing.full_hash(str(p), exp)
+    assert spent == []  # no cap outside a disk thread
+    with pace.limited(10_000_000):
+        hashing.full_hash(str(p), exp)
+        hashing.partial_hash(str(p), exp)
+    assert sum(spent) == (9 << 20) + 2 * hashing.EDGE
+
+
+def test_each_disk_thread_gets_its_own_cap():
+    seen = {}
+
+    def fn(disk):
+        seen[disk] = (threading.current_thread().name, getattr(pace._local, "bucket", None))
+
+    engine.for_each_disk(["disk1", "disk2"], {"disk_mode": "parallel", "parallel_disks": 2,
+                                               "scan_pace": "gentle", "read_limit_mbps": 30}, fn)
+    (_, b1), (_, b2) = seen["disk1"], seen["disk2"]
+    assert b1 is not b2 and b1.rate == b2.rate == 30_000_000
+    seen.clear()
+    engine.for_each_disk(["disk1"], {"disk_mode": "single", "scan_pace": "full"}, fn)
+    assert seen["disk1"][1] is None
+    assert getattr(pace._local, "bucket", None) is None  # nothing left behind on the caller
+
+
+def test_scan_log_says_how_the_scan_shares_the_server(unraid):
+    write(unraid.mnt / "disk1/Photos/a.bin", b"x" * 1000)
+    c = db.connect(unraid.db_path)
+    db.set_settings(c, {"shares": ["Photos"], "read_limit_mbps": 25})
+    jid = db.enqueue_job(c, "scan")
+    c.close()
+    st = Status()
+    run_scan(ScanContext(unraid.db_path, unraid.mnt, jid, Control(), st))
+    lines, _ = st.log_since(0)
+    assert any("gentle" in str(x) and "25 MB/s per disk" in str(x) for x in lines)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or platform.machine() != "x86_64",
+                    reason="ioprio syscalls checked on x86-64 Linux")
+def test_set_io_priority_lowers_the_calling_thread_only():
+    libc = ctypes.CDLL(None, use_errno=True)
+    got = {}
+
+    def run():
+        got["ok"] = pace.set_io_priority("gentle")
+        got["prio"] = libc.syscall(252, pace.IOPRIO_WHO_PROCESS, 0)  # ioprio_get
+        got["child"] = []
+        t = threading.Thread(target=lambda: got["child"].append(libc.syscall(252, pace.IOPRIO_WHO_PROCESS, 0)))
+        t.start()
+        t.join()
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join()
+    if not got["ok"]:
+        pytest.skip("this kernel or sandbox refused ioprio_set")
+    idle = pace.ioprio_value("gentle")
+    assert got["prio"] == idle and got["child"] == [idle]  # threads started later inherit it
+    assert pace.ioprio_value("full") == (pace.IOPRIO_CLASS_BE << pace.IOPRIO_CLASS_SHIFT) | 7
+
+
+def test_job_process_lowers_io_priority_from_the_saved_pace(unraid, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pace, "set_io_priority", calls.append)
+    worker._lower_io_priority(unraid)
+    c = db.connect(unraid.db_path)
+    db.set_settings(c, {"scan_pace": "full"})
+    c.close()
+    worker._lower_io_priority(unraid)
+    assert calls == ["gentle", "full"]
+
+
+# -- the benchmark proposal ---------------------------------------------------------------
+
+FOUR = {"disk_mode": "parallel", "parallel_disks": 4, "fastest_disks": 4, "hash_threads": 1}
+
+
+def test_gentle_proposal_reads_at_most_two_disks_and_full_speed_all():
+    assert benchmark.for_pace(FOUR, {"scan_pace": "gentle"})["parallel_disks"] == pace.SHARED_MAX_DISKS
+    assert benchmark.for_pace(FOUR, {"scan_pace": "full"})["parallel_disks"] == 4
+    old = {"disk_mode": "parallel", "parallel_disks": 4, "hash_threads": 1}  # saved before v0.12
+    assert benchmark.for_pace(old, {"scan_pace": "gentle"})["parallel_disks"] == 2
+    single = {"disk_mode": "single", "parallel_disks": 2, "fastest_disks": 1, "hash_threads": 1}
+    assert benchmark.for_pace(single, {"scan_pace": "gentle"}) == single
+
+
+def test_setup_proposes_two_disks_while_gentle_and_says_why(unraid):
+    add_bench(unraid.db_path, FOUR)
+    c = db.connect(unraid.db_path)
+    db.set_settings(c, {"disk_mode": "parallel", "parallel_disks": 4})
+    c.close()
+    with make_client(unraid) as client:
+        page = client.get("/setup").text
+        assert "Gentle scans read at most 2 disks at once" in page and "the benchmark proposes 4" in page
+        r = client.post("/setup/benchmark/apply", follow_redirects=True)
+        assert "Disks read at once: 4 → 2" in r.text
+        c = db.connect(unraid.db_path)
+        assert db.get_settings(c)["parallel_disks"] == 2
+        c.close()
+
+
+def test_setup_saves_the_scan_pace_and_read_cap(unraid):
+    with make_client(unraid) as client:
+        page = client.get("/setup").text
+        assert 'name="scan_pace" value="gentle" checked' in page and 'name="read_limit_mbps"' in page
+        form = {"disk_mode": "single", "schedule_start": "01:00", "schedule_end": "07:00", "min_size": "1"}
+        client.post("/setup/settings", data={**form, "scan_pace": "full", "read_limit_mbps": "99999"})
+        c = db.connect(unraid.db_path)
+        s = db.get_settings(c)
+        assert (s["scan_pace"], s["read_limit_mbps"]) == ("full", pace.MAX_LIMIT_MBPS)
+        r = client.post("/setup/settings", data={**form, "scan_pace": "turbo"}, follow_redirects=True)
+        assert "Unknown scan speed" in r.text
+        assert db.get_settings(c)["scan_pace"] == "full"
+        c.close()
+
+
+# -- where the index lives ----------------------------------------------------------------
+
+MOUNTINFO = """\
+22 27 0:21 / /proc rw,relatime - proc proc rw
+540 520 0:45 {root} /config rw,noatime - {fstype} {source} rw
+541 520 0:46 / /mnt ro,noatime - {fstype2} /dev/sdb1 ro
+"""
+
+
+def _mi(tmp_path, root, fstype, source):
+    p = tmp_path / "mountinfo"
+    p.write_text(MOUNTINFO.format(root=root, fstype=fstype, source=source, fstype2="xfs"))
+    return str(p)
+
+
+def test_index_on_the_array_through_mnt_user_gets_both_notes(tmp_path):
+    mnt = tmp_path / "mnt"
+    write(mnt / "disk3/appdata/deedoop/deedoop.db", b"")
+    notes = pace.index_notes(Path("/config"), mnt, mountinfo=_mi(tmp_path, "/appdata/deedoop", "fuse.shfs", "shfs"))
+    assert [n["level"] for n in notes] == ["err", "tip"]
+    assert "on the array (disk3)" in notes[0]["text"] and "/mnt/cache/appdata/deedoop" in notes[1]["text"]
+
+
+def test_index_on_the_cache_pool_needs_no_note(tmp_path):
+    mnt = tmp_path / "mnt"
+    write(mnt / "cache/appdata/deedoop/deedoop.db", b"")
+    assert pace.index_notes(Path("/config"), mnt, mountinfo=_mi(tmp_path, "/appdata/deedoop", "btrfs", "/dev/nvme0n1p1")) == []
+    assert pace.index_notes(Path("/config"), mnt, mountinfo=str(tmp_path / "missing")) == []

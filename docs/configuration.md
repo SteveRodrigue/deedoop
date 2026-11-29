@@ -15,6 +15,8 @@ The template maps:
 | `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
 | `8080` | `8080` | web UI |
 
+Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity. Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
+
 To let deedoop remove duplicates or apply plans, edit the container, set the `/mnt` path's access mode to **Read/Write - Slave**, then sign in and tick **Allow changes** on the Setup screen. Both are needed; until then deedoop cannot change a file.
 
 The container runs as `nobody:users` (99:100) with a read-only root filesystem, no Linux capabilities and `no-new-privileges`. Forgot the admin password? From the Unraid terminal: `docker exec -it deedoop deedoop reset-password`. For HTTPS on your network, set **HTTPS** to `on` in the template (see [Environment variables](#environment-variables)). For access from outside your home, use a VPN or a reverse proxy with HTTPS and set **Trusted proxies**; see [SECURITY.md](../SECURITY.md).

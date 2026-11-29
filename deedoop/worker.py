@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db
+from . import changes, db, pace
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .config import AppConfig
 from .control import Control, JobProblem, Status, Stopped, fmt_seconds
@@ -159,6 +159,19 @@ SEND_SECONDS = 0.5   # how often the job's process sends its progress to the web
 JOB_NICE = 10        # the job's process gives way to the web pages for CPU
 
 
+def _lower_io_priority(cfg: AppConfig) -> None:
+    """Before any thread starts, so the disk threads, ExifTool and ffmpeg inherit it."""
+    try:
+        c = db.connect(cfg.db_path)
+        try:
+            which = pace.pace_of(db.get_settings(c))
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 - no settings yet: be gentle
+        which = "gentle"
+    pace.set_io_priority(which)
+
+
 def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, control: Control,
                  start: dict, pipe) -> None:
     """The job's own process. A scan is mostly Python code walking folders and
@@ -170,6 +183,8 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
         os.nice(JOB_NICE)
     except OSError:
         pass
+    if job["type"] != "benchmark":  # the benchmark measures the disks as a scan at full speed would see them
+        _lower_io_priority(cfg)
     status = Status()
     status.mirror(start, [])
     logging.getLogger("deedoop").addHandler(JobLogHandler(status))
