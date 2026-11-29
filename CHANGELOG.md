@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.13.3] - 2026-11-29
 
-A resumed scan no longer sits on "waiting for a free slot" ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+A resumed scan no longer sits on "waiting for a free slot" ([#38](https://github.com/SteveRodrigue/deedoop/pull/38)).
 
 ### Fixed
 
