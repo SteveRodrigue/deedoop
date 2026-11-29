@@ -9,6 +9,26 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.13.1] - 2026-11-29
+
+Gentler on servers without a cache pool ([#35](https://github.com/SteveRodrigue/deedoop/pull/35)).
+
+### Added
+
+- `DEEDOOP_THUMBS` and `DEEDOOP_THUMB_CACHE_MB` move and cap the thumbnail
+  cache; `/tmp/deedoop-thumbs` keeps it in RAM. The Unraid template has it under
+  advanced settings.
+- The Unraid guide has a "No cache pool" section.
+
+### Changed
+
+- When the index is on an array disk, a scan keeps new files and hashes in
+  memory and writes them about once a minute, SQLite copies its log into the
+  database about once a minute instead of every 4 MB, and progress is saved
+  every 15 seconds instead of 5. The scan log's first line says so.
+- Setup's warning about an index on the array suggests an SSD outside the array
+  and a direct disk path, instead of a cache pool only.
+
 ## [0.13.0] - 2026-11-29
 
 Each disk starts its next scan phase as soon as it is done with the last one

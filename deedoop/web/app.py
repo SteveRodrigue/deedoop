@@ -785,7 +785,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return Response(status_code=404)
         if not queries.can_thumb(r):
             return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
-        folder = cfg.config_dir / "thumbs" / str(size) / f"{file_id % 256:02x}"
+        folder = cfg.thumbs_dir / str(size) / f"{file_id % 256:02x}"
         dest = folder / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
         if not dest.exists():
             for old in folder.glob(f"{file_id}-*.jpg"):  # the file changed since
@@ -889,7 +889,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             c.close()
         if r is None or r["container_id"] or r["state"] != "present":
             return Response(status_code=404)
-        folder = cfg.config_dir / "thumbs" / "poster" / f"{file_id % 256:02x}"
+        folder = cfg.thumbs_dir / "poster" / f"{file_id % 256:02x}"
         dest = folder / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
         if not dest.exists():
             path = Path(r["path"]) / r["dir"] / r["name"]

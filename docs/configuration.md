@@ -15,7 +15,7 @@ The template maps:
 | `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
 | `8080` | `8080` | web UI |
 
-Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity. Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
+Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity (no pool: see [No cache pool](install-unraid.md#no-cache-pool)). Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
 
 To let deedoop remove duplicates or apply plans, edit the container, set the `/mnt` path's access mode to **Read/Write - Slave**, then sign in and tick **Allow changes** on the Setup screen. Both are needed; until then deedoop cannot change a file.
 
@@ -45,6 +45,8 @@ See [`docker-compose.yml`](../docker-compose.yml) for a Compose example.
 | `DEEDOOP_TRUSTED_PROXIES` | (none) | Comma-separated reverse-proxy addresses or networks whose `X-Forwarded-For`/`-Proto` headers are believed |
 | `DEEDOOP_HTTPS` | `off` | `on` serves HTTPS on the web UI port instead of HTTP |
 | `DEEDOOP_TLS_CERT`, `DEEDOOP_TLS_KEY` | `/config/tls/cert.pem`, `/config/tls/key.pem` | Your certificate (with any intermediates) and its key. If missing or unusable, deedoop uses a self-signed certificate in `/config/tls/self-signed.*` |
+| `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and poster cache. `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
+| `DEEDOOP_THUMB_CACHE_MB` | `1024` | Size limit of the thumbnail cache; the oldest go first |
 | `DEEDOOP_TLS_NAMES` | (none) | Comma-separated extra host names and IP addresses for the self-signed certificate, for example `tower.local,192.168.1.10` |
 
 With HTTPS on, open deedoop with `https://`; plain `http://` on the same port does not answer. On Unraid, also change the template's **WebUI** link to `https://[IP]:[PORT:8080]/`. The self-signed certificate is valid for about 13 months and is renewed on a container restart within its last 30 days. deedoop does not send HSTS: with a self-signed certificate it would make the browser warning impossible to pass.

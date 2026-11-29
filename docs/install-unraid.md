@@ -136,7 +136,8 @@ deedoop scans:
    controller and the CPU with everyone else. While gentle, the benchmark
    proposes at most 2 disks; one disk at a time is the quietest.
 3. **Keep the index on a pool, not the array.** In **Shares > appdata**, the
-   primary storage should be your cache pool with no move to the array. An
+   primary storage should be your cache pool with no move to the array (no pool:
+   see [No cache pool](#no-cache-pool)). An
    index on an array disk makes every write update parity too. Setup warns when
    it finds deedoop's database on an array disk.
 4. **Optional: map `/config` to the pool directly**, for example
@@ -144,6 +145,33 @@ deedoop scans:
    `/mnt/user` path goes through Unraid's share layer (`shfs`), which every
    container goes through; the direct path takes deedoop's writes off it. Stop
    the container before you change the path; the files are the same.
+
+### No cache pool
+
+Without a pool, the index lives on an array disk, and each write there also
+reads and writes parity. From 0.13.1 deedoop notices this and, during a scan,
+keeps new files and hashes in memory and writes them **about once a minute** in
+one go; SQLite also copies its log into the database about once a minute
+instead of every 4 MB. A crash or power cut loses at most that minute of
+reading, which the next scan redoes. What you can do on top:
+
+1. **Best: give deedoop a small SSD outside the array.** Even an old 120 GB SSD
+   is plenty (the index of about 2 million files is under 1 GB). Add it as a
+   pool (**Main > Add Pool**), or mount it with the Unassigned Devices plugin
+   and map **Appdata** to its folder, for example
+   `/mnt/disks/ssd/appdata/deedoop`. No parity, no array disk kept busy.
+2. **Map Appdata to the array disk directly.** In **Shares > appdata**, press
+   **Compute** to see which disk holds it (say `disk1`), stop deedoop, and set
+   **Appdata** to `/mnt/disk1/appdata/deedoop`. Same files, but deedoop's writes
+   skip Unraid's share layer, which all containers go through.
+3. **Keep thumbnails in RAM.** Add a Variable `DEEDOOP_THUMBS` =
+   `/tmp/deedoop-thumbs` (the template has it under advanced settings). They
+   are rebuilt after a restart; `DEEDOOP_THUMB_CACHE_MB` caps them (default
+   1024).
+4. Keep **Gentle**, and scan one disk at a time or two.
+
+Keeping the whole index in RAM is not offered: a restart or update would lose
+it, and the first scan of a big array takes days.
 
 How much the I/O priority helps depends on each disk's I/O scheduler (on the
 Unraid terminal: `cat /sys/block/sdX/queue/scheduler`). `bfq` honours it fully,

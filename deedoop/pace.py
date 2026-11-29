@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import logging
 import platform
 import sys
@@ -38,6 +39,14 @@ DEFAULT_LIMIT_MBPS = 40
 MIN_LIMIT_MBPS, MAX_LIMIT_MBPS = 5, 2000
 FULL_FLUSH_SECONDS = 2.0
 GENTLE_FLUSH_SECONDS = 10.0
+# The index on an array disk: every write there also reads and writes parity,
+# so scan results wait in memory and are written about once a minute, and the
+# write-ahead log is copied into the database about once a minute too (by the
+# worker's regular WAL shrink) instead of every 4 MB. A crash loses at most a
+# minute of reading; the scan reads those files again when it resumes.
+ARRAY_FLUSH_SECONDS = 60.0
+ARRAY_BATCH_ROWS = 50_000
+ARRAY_AUTOCHECKPOINT_PAGES = 16_384  # 64 MB of 4 KB pages, the WAL size limit
 # The benchmark proposes at most this many disks at once while the scan shares
 # the server; full speed may use every disk the benchmark found worth it.
 SHARED_MAX_DISKS = 2
@@ -62,7 +71,9 @@ def limit_bytes(settings: dict) -> int:
     return max(MIN_LIMIT_MBPS, min(mbps, MAX_LIMIT_MBPS)) * 1_000_000
 
 
-def flush_seconds(settings: dict) -> float:
+def flush_seconds(settings: dict, on_array: bool = False) -> float:
+    if on_array:
+        return ARRAY_FLUSH_SECONDS
     return GENTLE_FLUSH_SECONDS if pace_of(settings) == "gentle" else FULL_FLUSH_SECONDS
 
 
@@ -163,26 +174,41 @@ def _mount_of(path: Path, mountinfo: str) -> tuple[str, str] | None:
     return (best[1], best[2]) if best else None
 
 
-def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
-                mountinfo: str = "/proc/self/mountinfo") -> list[dict[str, str]]:
-    """Where the index database lives on the server, when that slows other
-    containers down: on an array disk (every write also updates parity) or
-    through /mnt/user (Unraid's share layer, which every container goes
-    through). Empty when it is fine or cannot be told."""
+def index_place(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
+                mountinfo: str = "/proc/self/mountinfo") -> dict:
+    """Where the index database lives: the array disks holding it (every write
+    there also updates parity) and whether /config goes through /mnt/user
+    (``shfs``, Unraid's share layer, which every container goes through)."""
     m = _mount_of(config_dir, mountinfo)
     if m is None:
-        return []
+        return {"array": [], "shfs": False}
     root, fstype = m
-    notes = []
     rel = root.strip("/")
-    on_array = sorted(d.name for d in mnt.glob("disk[0-9]*") if rel and (d / rel / db_name).is_file())
-    if on_array:
+    return {"array": sorted(d.name for d in mnt.glob("disk[0-9]*") if rel and (d / rel / db_name).is_file()),
+            "shfs": fstype == "fuse.shfs"}
+
+
+@functools.cache
+def index_on_array(config_dir: Path, mnt: Path) -> bool:
+    """Checked once per process: moving /config needs a container restart."""
+    return bool(index_place(config_dir, mnt)["array"])
+
+
+def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
+                mountinfo: str = "/proc/self/mountinfo") -> list[dict[str, str]]:
+    """Setup notes when where the index lives slows other containers down.
+    Empty when it is fine or cannot be told."""
+    place = index_place(config_dir, mnt, db_name, mountinfo)
+    notes = []
+    if place["array"]:
         notes.append({"level": "err", "text": (
-            f"The index is on the array ({', '.join(on_array)}), so every write also updates parity and slows "
-            "the other containers' disks. Set the appdata share to stay on a pool (cache), then move "
-            "deedoop's appdata folder there.")})
-    if fstype == "fuse.shfs":
+            f"The index is on the array ({', '.join(place['array'])}), so every write also updates parity. "
+            "deedoop already saves scan results in memory and writes them about once a minute. Best: keep /config "
+            "on an SSD outside the array (a pool, or an unassigned disk), even a small one; the index needs a "
+            "few GB at most.")})
+    if place["shfs"]:
         notes.append({"level": "tip", "text": (
             "/config is mapped through /mnt/user, Unraid's share layer, which every container goes through. "
-            "Mapping it to the pool directly, for example /mnt/cache/appdata/deedoop, takes the index writes off it.")})
+            "Mapping it to the disk or pool that holds it, for example /mnt/disk1/appdata/deedoop or "
+            "/mnt/cache/appdata/deedoop, takes the index writes off it.")})
     return notes
