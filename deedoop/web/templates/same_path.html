@@ -1,11 +1,13 @@
 {% extends "base.html" %}
+{% from "_counting.html" import counting %}
 {% block title %}Checks · deedoop{% endblock %}
 {% block content %}
-<section class="card">
+<section class="card" id="checks-same">
   <h2>Same path on two disks</h2>
   <p class="muted">When a share spans disks, the same file path can exist on more than one disk. Unraid shows only one of
   them under <code>/mnt/user</code>, so the other copy is hidden. They may or may not have the same content.</p>
-  {% if rows %}
+  {% if not checks.ready %}<p>{{ counting(checks, "Looking through the index…") }}</p>
+  {% elif rows %}
   <table>
     <thead><tr><th>Share</th><th>Path</th><th>Disks</th><th class="num">Sizes</th></tr></thead>
     {% for r in rows %}
@@ -19,11 +21,14 @@
 
 <section class="card" id="errors">
   <h2>Files that could not be read</h2>
-  {% if errors %}
+  <div id="checks-errors">
+  {% if not checks.ready %}<p>{{ counting(checks, "Looking through the index…") }}</p>
+  {% elif errors %}
   <table>
     <thead><tr><th>File</th><th>Problem</th></tr></thead>
     {% for e in errors %}<tr><td class="path">{{ e.root_path }}/{{ (e.dir ~ "/" if e.dir) ~ e.name }}</td><td class="small">{{ e.error }}</td></tr>{% endfor %}
   </table>
   {% else %}<p class="muted">None.</p>{% endif %}
+  </div>
 </section>
 {% endblock %}

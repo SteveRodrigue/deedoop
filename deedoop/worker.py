@@ -225,6 +225,7 @@ class Worker:
         self.control = Control()
         self._log_handler = JobLogHandler(self.status)
         self.current_job: int | None = None
+        self.on_finished = None  # called after each job's outcome is recorded (the app refreshes its summaries)
         self._wake = threading.Event()
         self._quit = threading.Event()
         self._thread: threading.Thread | None = None
@@ -362,6 +363,11 @@ class Worker:
                 "UPDATE jobs SET state = ?, error = ?, progress = ?, finished_at = ? WHERE id = ?",
                 (state, error, json.dumps(snap), None if state == "queued" else time.time(), job["id"]),
             )
+            if self.on_finished is not None:
+                try:
+                    self.on_finished()  # the page summaries are worked out again (summaries.py)
+                except Exception:
+                    log.exception("refreshing the page summaries failed")
             return state != "queued"
         finally:
             self.current_job = None

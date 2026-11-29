@@ -1,0 +1,2 @@
+{# A count that is not worked out yet (summaries.py): the page fills it in. #}
+{% macro counting(snap, text="counting…") %}{% if snap and snap.failed %}<span class="muted">not available</span>{% else %}<span class="muted counting">{{ text }}</span>{% endif %}{% endmacro %}

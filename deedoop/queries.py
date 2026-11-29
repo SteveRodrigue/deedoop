@@ -18,7 +18,10 @@ from .imaging import THUMB_EXTS
 from .scanners import METHOD_LABELS
 
 
-def index_stats(conn: sqlite3.Connection, db_path: Path) -> dict:
+def index_stats(conn: sqlite3.Connection, db_path: Path, with_total: bool = True) -> dict:
+    """The dashboard's numbers. Seconds on a big index: pages read them through
+    summaries.py. ``with_total=False`` leaves out the reclaimable total (0), for
+    callers that add up wasted_by_category instead of reading the groups twice."""
     row = conn.execute(
         # files_root_state covers this: one pass over a narrow index, not the whole table (UI speed)
         """SELECT COUNT(*) AS files, COALESCE(SUM(f.size), 0) AS bytes
@@ -45,7 +48,8 @@ def index_stats(conn: sqlite3.Connection, db_path: Path) -> dict:
         "SELECT COUNT(*) AS groups, COALESCE(SUM(wasted), 0) AS wasted, COALESCE(SUM(pending), 0) AS pending "
         "FROM groups WHERE method = 'media_similar'"
     ).fetchone()
-    total = conn.execute(f"WITH eff AS ({EFFECTIVE_GROUPS}) SELECT COALESCE(SUM(wasted), 0) FROM eff").fetchone()[0]
+    total = conn.execute(f"WITH eff AS ({EFFECTIVE_GROUPS}) SELECT COALESCE(SUM(wasted), 0) FROM eff").fetchone()[0] \
+        if with_total else 0
     media = conn.execute("SELECT COUNT(*), COUNT(taken_at) FROM media").fetchone()
     hashed = conn.execute("SELECT COUNT(*) FROM hashes WHERE kind = 'blake3'").fetchone()[0]
     errors = conn.execute("SELECT COUNT(*) FROM files WHERE error IS NOT NULL AND state = 'present'").fetchone()[0]
@@ -191,6 +195,10 @@ class GroupFilter:
     page: int = 1
     per_page: int = 50
 
+    def unfiltered(self) -> bool:
+        """Every group of the method: its totals are the method's counts."""
+        return not (self.group or self.archives or self.category or self.min_size or self.q or self.disk)
+
     def where(self) -> tuple[str, list]:
         clauses, args = ["g.method = ?"], [self.method if self.method in METHODS else "exact"]
         if self.group:
@@ -225,9 +233,12 @@ def _like_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def list_groups(conn: sqlite3.Connection, flt: GroupFilter) -> tuple[list[sqlite3.Row], int, int]:
+def list_groups(conn: sqlite3.Connection, flt: GroupFilter,
+                known: tuple[int, int] | None = None) -> tuple[list[sqlite3.Row], int, int]:
+    """One page of groups, with the number of groups and the space they waste.
+    ``known``: those two totals already counted (a page summary), not read again."""
     where, args = flt.where()
-    total, wasted = conn.execute(
+    total, wasted = known or conn.execute(
         f"SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups g WHERE {where}", args
     ).fetchone()
     rows = conn.execute(
@@ -811,9 +822,11 @@ def archive_list(conn: sqlite3.Connection) -> list[dict]:
     """Archives on disk, with the parts of a multi-part Takeout folded into one entry."""
     rows = conn.execute(
         """SELECT a.*, f.dir, f.name, f.size, r.disk, r.user_path
-           FROM archives a JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
+           FROM archives a CROSS JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
            WHERE f.state = 'present' AND f.container_id = 0 AND r.enabled = 1
            ORDER BY r.user_path, f.dir, f.name"""
+        # CROSS JOIN: start from the few archives. Left to itself SQLite reads
+        # every file through files_size first (5 s on two million files).
     ).fetchall()
     out: dict[str, dict] = {}
     for r in rows:

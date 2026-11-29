@@ -23,6 +23,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
 from .. import __version__, auth, av, benchmark, changes, db, media_similar, pace, plans, queries, scanners, similar
+from .. import summaries as summaries_mod
 from ..archive_index import refresh_coverage
 from ..archives import read_member_bytes
 from ..buildinfo import REPO_URL, build_info, build_label
@@ -82,6 +83,11 @@ AfterRoot = Annotated[int, Query(ge=0, le=2**62)]
 Skip = Annotated[int, Query(ge=0, le=10_000_000)]
 
 
+def fmt_count(n) -> str:
+    """1,234, or "…" for a count that is still being worked out (summaries.py)."""
+    return f"{n:,}" if isinstance(n, int) else "…"
+
+
 def fmt_time(ts: float | None) -> str:
     if not ts:
         return "never"
@@ -104,6 +110,25 @@ def fmt_duration(seconds: float) -> str:
 
 def _lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+class ChangeCounter:
+    """Calls ``on_change`` after every POST (pure ASGI, no database): the web UI's
+    changes (marks, Review decisions, settings) outdate the page summaries."""
+
+    def __init__(self, app, on_change):
+        self.app, self.on_change = app, on_change
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") != "POST":
+            return await self.app(scope, receive, send)
+        # Before: the page after the redirect can never see the old numbers as
+        # fresh. After: a count that started during the change is outdated too.
+        self.on_change()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.on_change()
 
 
 def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start_worker: bool = True,
@@ -141,6 +166,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         security.inline_script_hashes(HERE / "templates" / "base.html")))
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
+    # Heavy totals and checks show at once and refresh in the background
+    # (summaries.py). Any POST can change what they count.
+    sums = summaries_mod.Summaries(cfg.db_path)
+    app.state.summaries = sums
+    app.add_middleware(ChangeCounter, on_change=sums.changed)
+
     def jobbar_view() -> dict | None:
         """The running job for the status bar at the bottom of every page: what,
         which phase, how far, how fast. No file names or paths, so it can show
@@ -169,6 +200,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     templates = Jinja2Templates(directory=HERE / "templates", context_processors=[auth_context])
     templates.env.filters["bytes"] = human_bytes
+    templates.env.filters["num"] = fmt_count
     templates.env.filters["time"] = fmt_time
     templates.env.filters["tail"] = tail_path
     templates.env.filters["change_text"] = lambda ch: f"{ch[0]}: {ch[1]} → {ch[2]}"
@@ -182,7 +214,56 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def conn():
         return db.connect(cfg.db_path)
 
-    def render(request: Request, name: str, **ctx) -> HTMLResponse:
+    # -- heavy parts of pages, worked out in the background (summaries.py) ----------
+
+    def dashboard_numbers(c) -> dict:
+        by_cat = summaries_mod.rows(queries.wasted_by_category(c))
+        stats = queries.index_stats(c, cfg.db_path, with_total=False)
+        stats["total_wasted"] = sum(r["wasted"] or 0 for r in by_cat)  # the same groups, read once
+        return {"stats": stats, "by_cat": by_cat}
+
+    def disk_numbers(c) -> dict:
+        return {"disks": summaries_mod.rows(queries.per_disk(c)),
+                "roots": [[k, v] for k, v in queries.root_counts(c).items()]}
+
+    def check_lists(c) -> dict:
+        return {"rows": summaries_mod.rows(queries.same_path_on_two_disks(c)),
+                "errors": summaries_mod.rows(queries.file_errors(c))}
+
+    def method_counts(c) -> dict:
+        return {m: list(c.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? "
+                                  "AND wasted > 0", (m,)).fetchone()) for m in queries.METHODS}
+
+    def review_counts(threshold: int):
+        return lambda c: {"photos": similar.counts(c, threshold), "media": media_similar.counts(c)}
+
+    def reviewed_removals(c) -> int:
+        s = db.get_settings(c)
+        return len(changes.all_review_removals(c, s, threshold_of(s)))
+
+    for key, compute in (("dashboard", dashboard_numbers), ("disks", disk_numbers), ("method_counts", method_counts),
+                         ("marks", changes.marks_summary), ("checks", check_lists),
+                         ("reviewed_removals", reviewed_removals)):
+        sums.register(key, compute)
+    worker.on_finished = sums.job_finished  # ready before anyone opens the page, and saved for a restart
+
+    def live_stats(c, snap: summaries_mod.Snap | None = None) -> tuple[summaries_mod.Snap, dict]:
+        """The dashboard numbers with the index sizes, which are cheap and always current."""
+        snap = snap or sums.get(c, "dashboard", dashboard_numbers)
+        stats = dict((snap.value or {}).get("stats") or {})
+        size = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                size += Path(str(cfg.db_path) + suffix).stat().st_size
+            except OSError:
+                pass
+        stats.update(index_bytes=size, appdata_bytes=queries.appdata_bytes(cfg.config_dir))
+        return snap, stats
+
+    def render(request: Request, name: str, heavy: tuple[list, list[str]] = ((), ()), **ctx) -> HTMLResponse:
+        """``heavy``: the summaries this page shows and the ids of the regions that
+        show them, refetched with htmx until every one is fresh (base.html)."""
+        ctx["heavy"] = summaries_mod.view(list(heavy[0]), list(heavy[1]))
         if "gate" not in ctx:
             c = conn()
             try:
@@ -245,7 +326,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                          "ORDER BY id LIMIT 1").fetchone()
         last = c.execute("SELECT finished_at, state FROM jobs WHERE type = 'scan' AND state NOT IN ('queued', 'running') "
                          "ORDER BY id DESC LIMIT 1").fetchone()
-        st = queries.index_stats(c, cfg.db_path)
+        # The last dashboard numbers, however old: this page must never wait for a count.
+        st = (sums.peek(c, "dashboard") or {}).get("stats", {})
         return {"scanning": scan is not None and scan["state"] == "running",
                 "scan_queued": scan is not None and scan["state"] == "queued", "busy": active is not None,
                 "last_scan": last["finished_at"] if last else None, "last_state": last["state"] if last else "",
@@ -444,11 +526,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def dashboard(request: Request, notice: Annotated[str, Query(max_length=16)] = ""):
         c = conn()
         try:
-            stats = queries.index_stats(c, cfg.db_path)
+            snap, dsnap = sums.get_many(c, [("dashboard", dashboard_numbers), ("disks", disk_numbers)])
+            snap, stats = live_stats(c, snap)
             roots = c.execute("SELECT COUNT(*) FROM roots WHERE enabled = 1").fetchone()[0]
             benchmarked = c.execute("SELECT 1 FROM benchmarks LIMIT 1").fetchone() is not None
             return render(request, "dashboard.html", stats=stats, roots=roots, benchmarked=benchmarked,
-                          by_cat=queries.wasted_by_category(c), disks=queries.per_disk(c),
+                          numbers=snap, by_cat=(snap.value or {}).get("by_cat", []), disk_snap=dsnap,
+                          disks=(dsnap.value or {}).get("disks", []),
+                          heavy=([snap, dsnap], ["dash-tiles", "dash-cols"]),
                           settings=(s := db.get_settings(c)), methods_on=scanners.methods(s),
                           raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice),
                           index_on_array=pace.index_on_array(cfg.config_dir, cfg.mnt), **job_view(c))
@@ -478,9 +563,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             bench_row = c.execute("SELECT * FROM benchmarks ORDER BY id DESC LIMIT 1").fetchone()
             bench = json.loads(bench_row["result"]) if bench_row else None
             applied = settings["bench_applied"]
-            disk_files = {r["disk"]: r["files"] for r in queries.per_disk(c)}
-            return render(request, "setup.html", disks=disks, shares=shares, settings=settings,
-                          roots=roots, root_counts=queries.root_counts(c), disk_files=disk_files,
+            dsnap = sums.get(c, "disks", disk_numbers)
+            counted = dsnap.value or {}
+            disk_files = {r["disk"]: r["files"] for r in counted.get("disks", [])}
+            return render(request, "setup.html", disks=disks, shares=shares, settings=settings, counted=dsnap.ready,
+                          roots=roots, root_counts={k: v for k, v in counted.get("roots", [])}, disk_files=disk_files,
+                          # Only the count cells are swapped in: a half-edited form keeps its ticks.
+                          heavy=([dsnap], [f"count-share-{i + 1}" for i in range(len(shares))]
+                                + [f"count-root-{r['id']}" for r in roots if r["source"] == "custom"]
+                                + [f"count-disk-{i + 1}" for i in range(len(disks))]),
                           bench=bench, bench_rows=benchmark.compare(settings, benchmark.for_pace(bench["proposal"], settings)) if bench else [],
                           bench_applied=applied if applied and bench_row and applied.get("bench_id") == bench_row["id"]
                           else None, error=error, saved=saved,
@@ -669,7 +760,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                                   group=group, archives=bool(archives), page=page)
         c = conn()
         try:
-            groups, total, wasted = queries.list_groups(c, flt)
+            # Marks change only through POSTs and removal jobs, which both outdate them.
+            msnap, mksnap = sums.get_many(c, [("method_counts", method_counts), ("marks", changes.marks_summary)])
+            all_counts = msnap.value or {}
+            # Unfiltered, the totals are the method's counts: no need to read every group again.
+            known = all_counts.get(method) if flt.unfiltered() else None
+            groups, total, wasted = queries.list_groups(c, flt, known=tuple(known) if known else None)
             members = queries.group_members(c, [g["id"] for g in groups])
             disks = [r[0] for r in c.execute("SELECT DISTINCT disk FROM roots WHERE enabled = 1 ORDER BY disk")]
             pages = max(1, -(-total // flt.per_page))
@@ -679,14 +775,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             shown = scanners.methods(settings)
             if method not in shown:
                 shown.append(method)  # turned off: still reachable from a link, with a note
-            counts = {m: c.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? "
-                                   "AND wasted > 0", (m,)).fetchone() for m in shown}
-            return render(request, "duplicates.html", groups=groups, members=members, total=total,
+            counts = {m: all_counts.get(m) for m in shown}
+            return render(request, "duplicates.html", groups=groups,
+                          heavy=([msnap, mksnap], ["method-tabs", "marks-callout"] + (["dup-summary"] if known else [])), members=members, total=total,
                           wasted=wasted, flt=flt, pages=pages, categories=CATEGORIES, disks=disks, qs=qs,
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
                           settings=settings, marked=changes.marked_in_groups(c, [g["id"] for g in groups]),
-                          marks=changes.marks_summary(c), keeper_rules=changes.KEEPER_RULES, msg=msg,
+                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg,
                           back=str(request.url.path) + ("?" + str(request.url.query) if request.url.query else ""))
         finally:
             c.close()
@@ -854,7 +950,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             s = db.get_settings(c)
             t = threshold_of(s)
             decided = view == "decided"
-            media_counts = media_similar.counts(c)
+            rsnap = sums.get(c, f"review_counts:{t}", review_counts(t))
+            rc = rsnap.value or {}
+            photo_counts, media_counts = rc.get("photos"), rc.get("media")
+            heavy = ([rsnap], ["review-tabs", "review-empty"])
             if kind == "media":
                 pairs = [p for p in (queries.media_pair_view(c, r) for r in media_similar.queue(
                     c, decided=decided, limit=100 if decided else 2)) if p]
@@ -862,13 +961,13 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                     for side in (p["a"], p["b"]):
                         side["play"] = side["ext"] in PLAYABLE
                 return render(request, "review_media.html", pairs=pairs, view="decided" if decided else "queue",
-                              counts=media_counts, photo_counts=similar.counts(c, t), settings=s,
+                              counts=media_counts, photo_counts=photo_counts, settings=s, heavy=heavy,
                               decisions=media_similar.DECISIONS, done=done, msg=msg,
                               media_on="media_similar" in scanners.methods(s))
             pairs = [p for p in (queries.pair_view(c, r) for r in similar.queue(c, t, decided=decided,
                                                                                   limit=100 if decided else 2)) if p]
             return render(request, "review.html", pairs=pairs, view="decided" if decided else "queue",
-                          counts=similar.counts(c, t), threshold=t, settings=s, decisions=similar.DECISIONS,
+                          counts=photo_counts, threshold=t, settings=s, decisions=similar.DECISIONS, heavy=heavy,
                           done=done, msg=msg, max_distance=similar.MAX_DISTANCE, media_counts=media_counts)
         finally:
             c.close()
@@ -1026,12 +1125,20 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         try:
             locs, flt, source = _plan_inputs(c, loc, dir, q, kind, year, camera, no_gps, no_date, dups)
             rule = plans.Rule(template.strip() or plans.DEFAULT_TEMPLATE, fallback, conflicts)
-            error, items, capped = "", [], False
-            if locs:
+
+            def build(c2) -> dict:
                 try:
-                    items, capped = _run_preview(c, flt, rule)
+                    items, capped = _run_preview(c2, flt, rule)
+                    return {"items": items, "capped": capped, "error": ""}
                 except plans.RuleError as e:
-                    error = str(e)
+                    return {"items": [], "capped": False, "error": str(e)}
+
+            # Up to 50,000 files: built in the background (kept in memory for the
+            # pages and status tabs of the same preview), the form shows at once.
+            key = "preview:" + _q_params(**source, template=rule.template, fallback=fallback, conflicts=conflicts)
+            preview = sums.get(c, key, build, persist=False) if locs else summaries_mod.Snap(key, None, 0.0, True)
+            built = preview.value or {"items": [], "capped": False, "error": ""}
+            items, capped, error = built["items"], built["capped"], built["error"]
             base = next((x["user_path"] for x in locs if x["key"] == flt.loc), "")
         finally:
             c.close()
@@ -1044,6 +1151,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         rule_qs = _q_params(template=rule.template, fallback=fallback if fallback != "undated" else "",
                             conflicts=conflicts if conflicts != "rename" else "")
         return render(request, "reorganize.html", locs=locs, flt=flt, source=source, rule=rule, error=error,
+                      preview=preview, heavy=([preview], ["plan-preview"]),
                       summ=summ, shown=shown[(page - 1) * per_page:page * per_page], total_shown=len(shown),
                       status=status, page=page, pages=pages, capped=capped, limit=PLAN_LIMIT, base=base,
                       statuses=plans.STATUS, presets=plans.PRESETS, tokens=plans.TOKENS,
@@ -1196,12 +1304,16 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         per_page = 200
         c = conn()
         try:
-            s = db.get_settings(c)
-            summ = changes.marks_summary(c)
+            # The remove button must show the true count: the saved one only while
+            # nothing changed since (marks change through POSTs and jobs, which
+            # both outdate it), else the count is worked out now.
+            msnap = sums.get(c, "marks", changes.marks_summary, wait=0)
+            summ = msnap.value if msnap.fresh else changes.marks_summary(c)
             rows = changes.marked(c, per_page, (max(page, 1) - 1) * per_page)
-            reviewed = len(changes.all_review_removals(c, s, threshold_of(s)))
+            rsnap = sums.get(c, "reviewed_removals", reviewed_removals)
             return render(request, "changes.html", gate=changes.gate(c, cfg.mnt), summ=summ, rows=rows,
-                          page=page, pages=max(1, -(-summ["files"] // per_page)), reviewed=reviewed,
+                          reviewed_snap=rsnap, heavy=([rsnap], ["changes-reviewed"]),
+                          page=page, pages=max(1, -(-summ["files"] // per_page)), reviewed=rsnap.value,
                           actions=changes.list_actions(c), modes=changes.MODES, msg=msg, error=error, **job_view(c))
         finally:
             c.close()
@@ -1290,8 +1402,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def same_path(request: Request):
         c = conn()
         try:
-            return render(request, "same_path.html", rows=queries.same_path_on_two_disks(c),
-                          errors=queries.file_errors(c))
+            snap = sums.get(c, "checks", check_lists)
+            return render(request, "same_path.html", checks=snap, rows=(snap.value or {}).get("rows", []),
+                          errors=(snap.value or {}).get("errors", []), heavy=([snap], ["checks-same", "checks-errors"]))
         finally:
             c.close()
 
@@ -1385,7 +1498,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         c = conn()
         try:
             v = job_view(c)
-            return JSONResponse({"version": __version__, "build": build_label(), "stats": queries.index_stats(c, cfg.db_path),
+            snap, stats = live_stats(c)
+            return JSONResponse({"version": __version__, "build": build_label(), "stats": stats, "fresh": snap.fresh,
                                  "active": v["active"], "live": v["live"], "paused": v["paused"]})
         finally:
             c.close()

@@ -3,13 +3,14 @@
 {% block title %}Duplicates · deedoop{% endblock %}
 {% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% endblock %}
 {% block content %}
-<nav class="tabs">
+<nav class="tabs" id="method-tabs">
   {% for key, label in methods.items() %}
   <a href="/duplicates{{ '?method=' ~ key if key != 'exact' }}" class="{{ 'on' if flt.method == key }}">{{ label }}
-    <span class="count">{{ "{:,}".format(counts[key][0]) }} · {{ counts[key][1] | bytes }}</span></a>
+    <span class="count">{% if counts[key] %}{{ "{:,}".format(counts[key][0]) }} · {{ counts[key][1] | bytes }}{% else %}…{% endif %}</span></a>
   {% endfor %}
 </nav>
 
+<div id="marks-callout">
 {% if marks.files %}
 <section class="card callout row between">
   <span><strong>{{ "{:,}".format(marks.files) }}</strong> {{ "copy" if marks.files == 1 else "copies" }} marked for removal, {{ marks.bytes | bytes }}.
@@ -17,6 +18,7 @@
   <a class="button" href="/changes">Review and confirm →</a>
 </section>
 {% endif %}
+</div>
 <section class="card">
   <form method="get" action="/duplicates" class="row filters">
     {% if flt.method != "exact" %}<input type="hidden" name="method" value="{{ flt.method }}">{% endif %}
@@ -39,6 +41,7 @@
     <a class="button secondary" href="/export/duplicates.csv{{ '?' ~ qs if qs }}">Export CSV</a>
     <a class="button secondary" href="/export/duplicates.json{{ '?' ~ qs if qs }}">Export JSON</a>
   </form>
+  <div id="dup-summary">
   {% if flt.method == "exact" %}
   <p><strong>{{ "{:,}".format(total) }}</strong> groups of byte-identical files, <strong>{{ wasted | bytes }}</strong> reclaimable.
     <span class="muted small">Sorted by reclaimable space. Hardlinked paths share one copy on disk, and copies inside archives can't be removed on their own, so neither counts as waste.</span></p>
@@ -64,6 +67,7 @@
     Highlighted fields differ between copies. Reclaimable space keeps the largest copy, which usually has the most metadata.</span></p>
   {% if not method_on %}<p class="flash err">Photo matching is turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% endif %}
+  </div>
   {% if total and flt.method not in ("similar", "media_similar") %}
   <form method="post" action="/marks/bulk" class="row bulk">{% include "_csrf.html" %}
     <input type="hidden" name="method" value="{{ flt.method }}"><input type="hidden" name="category" value="{{ flt.category }}">

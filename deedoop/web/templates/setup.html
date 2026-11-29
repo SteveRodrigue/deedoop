@@ -30,10 +30,10 @@
         <td><input type="checkbox" name="share" value="{{ s.name }}" id="share-{{ loop.index }}" {{ "checked" if s.name in settings.shares }}></td>
         <td><label for="share-{{ loop.index }}">{{ s.name }}</label> <span class="muted small">{{ s.user_path }}</span></td>
         <td class="small">{{ s.disks | join(", ") or "—" }}</td>
-        <td class="num">
+        <td class="num" id="count-share-{{ loop.index }}">
           {% set ns = namespace(n=0) %}
           {% for r in roots if r.share == s.name and r.enabled %}{% set ns.n = ns.n + root_counts.get(r.id, 0) %}{% endfor %}
-          {{ "{:,}".format(ns.n) if ns.n else "" }}
+          {{ "{:,}".format(ns.n) if ns.n else ("" if counted else "…") }}
         </td>
       </tr>
       {% endfor %}
@@ -57,7 +57,7 @@
   <table>
     <thead><tr><th>Folder</th><th>Disk</th><th class="num">Files indexed</th><th></th></tr></thead>
     {% for r in custom %}
-    <tr><td>{{ r.path }}</td><td>{{ r.disk }}</td><td class="num">{{ "{:,}".format(root_counts.get(r.id, 0)) }}</td>
+    <tr><td>{{ r.path }}</td><td>{{ r.disk }}</td><td class="num" id="count-root-{{ r.id }}">{{ "{:,}".format(root_counts.get(r.id, 0)) if counted else "…" }}</td>
       <td><form method="post" action="/setup/root/{{ r.id }}/remove">{% include "_csrf.html" %}<button class="secondary small">Remove</button></form></td></tr>
     {% endfor %}
   </table>
@@ -71,7 +71,7 @@
     {% for d in disks %}
     <tr><td>{{ d.name }}</td><td class="muted">{{ d.kind }}</td><td class="small">{{ d.path }}</td>
       <td class="num">{{ d.used | bytes }}</td><td class="num">{{ d.total | bytes }}</td>
-      <td class="num">{{ "{:,}".format(disk_files.get(d.name, 0)) if disk_files.get(d.name) else "" }}</td></tr>
+      <td class="num" id="count-disk-{{ loop.index }}">{{ "{:,}".format(disk_files.get(d.name, 0)) if disk_files.get(d.name) else ("" if counted else "…") }}</td></tr>
     {% endfor %}
   </table>
 </section>

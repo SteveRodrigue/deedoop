@@ -419,6 +419,20 @@ MIGRATIONS: list[str] = [
     CREATE INDEX files_root_state ON files(root_id, state, container_id, size);
     CREATE INDEX files_errors ON files(root_id) WHERE error IS NOT NULL;
     """,
+    # Tabs show at once: the heavy totals and checks behind them, as last worked
+    # out, so a page (even right after a restart) never waits for them (summaries.py).
+    """
+    CREATE TABLE summaries (
+        key    TEXT PRIMARY KEY,
+        sig    TEXT NOT NULL,     -- the data version it belongs to
+        at     REAL NOT NULL,     -- when it was worked out
+        took   REAL NOT NULL,     -- seconds it took
+        value  TEXT NOT NULL      -- JSON
+    );
+    -- Review's next pairs, closest first, read in order instead of sorting every pair.
+    CREATE INDEX similar_pairs_dist ON similar_pairs(pdist, ddist, a, b);
+    CREATE INDEX media_pairs_score ON media_pairs(score DESC, a, b);
+    """,
 ]
 
 DEFAULT_SETTINGS: dict[str, Any] = {

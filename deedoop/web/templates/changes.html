@@ -50,12 +50,14 @@
   {% else %}
   <p class="muted">Nothing is marked. Choose the copy to keep in <a href="/duplicates">Duplicates</a>, or decide pairs in <a href="/review">Review</a>.</p>
   {% endif %}
+  <div id="changes-reviewed">
   {% if reviewed %}
   <form method="post" action="/marks/reviewed" class="row">{% include "_csrf.html" %}
     <span class="small">{{ "{:,}".format(reviewed) }} {{ "copy" if reviewed == 1 else "copies" }} you chose not to keep in Review (similar photos, songs and videos).</span>
     <button class="secondary small">Mark them for removal</button>
   </form>
   {% endif %}
+  </div>
   {% if rows %}
   <table class="members changes-list" style="margin-top:10px">
     <thead><tr><th>Remove</th><th class="num">Size</th><th></th></tr></thead>

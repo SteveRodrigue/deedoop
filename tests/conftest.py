@@ -17,6 +17,16 @@ def write(p: Path, data: bytes, mtime: float | None = None) -> Path:
     return p
 
 
+@pytest.fixture(autouse=True)
+def _counts_wait_for_results(monkeypatch):
+    """Pages wait for their counts (summaries.py) a little longer than in the app,
+    so a slow test machine never sees a placeholder where a test expects a number.
+    tests/test_summaries.py turns the wait off to see the placeholders."""
+    from deedoop import summaries
+
+    monkeypatch.setattr(summaries, "WAIT", 10.0)
+
+
 @pytest.fixture
 def unraid(tmp_path):
     """A fake Unraid /mnt: disk1, disk2, a cache pool and /mnt/user."""

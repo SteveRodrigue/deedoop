@@ -1,0 +1,220 @@
+"""Every tab answers at once on a big index: heavy counts come from summaries.py
+(found live: on ~2M files Checks took 10 s, Changes 8 s, Archives 5 s, the
+Dashboard 3 s, and longer from an array disk while a scan wrote)."""
+
+import re
+import threading
+import time
+
+from deedoop import db, media_similar, queries, similar, summaries
+from tests.test_web import make_client
+
+
+def _root(c, disk="disk1", share="Photos") -> int:
+    return c.execute("INSERT INTO roots(path, disk, share, user_path, created_at) VALUES (?, ?, ?, ?, 0)",
+                     (f"/mnt/{disk}/{share}", disk, share, f"/mnt/user/{share}")).lastrowid
+
+
+def _file(c, root, name, d="2014", ext="jpg", size=1000) -> int:
+    return c.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+                     "VALUES (?, ?, ?, ?, 0, 1, abs(random()), 1, ?, 1)", (root, d, name, size, ext)).lastrowid
+
+
+# -- the cache ------------------------------------------------------------------------
+
+
+def test_outdated_result_shows_at_once_while_the_new_one_is_worked_out(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=0)
+    gate, calls = threading.Event(), []
+
+    def slow(c):
+        calls.append(1)
+        gate.wait(5)
+        return {"n": len(calls)}
+
+    first = s.get(conn, "k", slow)
+    assert not first.ready and not first.fresh  # nothing yet: the page shows a placeholder
+    for _ in range(100):
+        if calls:
+            break
+        time.sleep(0.01)
+    assert s.get(conn, "k", slow).value is None
+    time.sleep(0.05)
+    assert len(calls) == 1  # one count at a time per key
+    gate.set()
+    for _ in range(100):
+        if s.get(conn, "k", slow).fresh:
+            break
+        time.sleep(0.02)
+    snap = s.get(conn, "k", slow)
+    assert snap.fresh and snap.value == {"n": 1}
+    gate.clear()
+    s.changed()  # a POST from the web UI
+    stale = s.get(conn, "k", slow)
+    assert not stale.fresh and stale.value == {"n": 1} and stale.at is not None  # the old numbers, marked updating
+    gate.set()
+
+
+def test_a_job_outdates_results_and_a_running_one_refreshes_them_at_most_every_few_minutes(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=5, running_every=3600)
+    assert s.get(conn, "k", lambda c: 1).fresh
+    jid = db.enqueue_job(conn, "scan")
+    assert s.get(conn, "k", lambda c: 2).value == 2
+    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+    assert s.get(conn, "k", lambda c: 3).value == 3
+    assert s.get(conn, "k", lambda c: 4).fresh  # the scan's writes do not outdate it every time
+    conn.execute("UPDATE jobs SET state = 'done', finished_at = 1 WHERE id = ?", (jid,))
+    assert s.get(conn, "k", lambda c: 5).value == 5
+
+
+def test_a_failed_count_stops_asking_until_something_changes(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=5)
+
+    def broken(c):
+        raise RuntimeError("boom")
+
+    assert s.get(conn, "k", broken).failed
+    assert s.get(conn, "k", broken).failed  # no endless retries (or page refreshes)
+    s.changed()
+    assert s.get(conn, "k", lambda c: 7).value == 7
+
+
+def test_page_views_never_write_but_a_finished_job_saves_results_for_a_restart(unraid, conn):
+    """SC1: a GET never changes the index. The worker saves the summaries after a
+    job, so after a restart pages show the last numbers at once, as updating."""
+    s = summaries.Summaries(unraid.db_path, wait=5)
+    s.register("total", lambda c: {"files": 42})
+    assert s.get(conn, "total", lambda c: {"files": 42}).fresh
+    assert conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0] == 0
+    s.job_finished()
+    for _ in range(100):
+        if conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0]:
+            break
+        time.sleep(0.02)
+    restarted = summaries.Summaries(unraid.db_path, wait=0)
+    snap = restarted.get(conn, "total", lambda c: time.sleep(1) or {"files": 43})
+    assert snap.value == {"files": 42} and not snap.fresh  # the saved numbers, refreshed in the background
+
+
+# -- the pages --------------------------------------------------------------------------
+
+
+def test_a_slow_check_shows_a_placeholder_then_fills_in_with_htmx(unraid, monkeypatch):
+    gate = threading.Event()
+    real = queries.same_path_on_two_disks
+
+    def slow(c, limit=500):
+        gate.wait(10)
+        return real(c, limit)
+
+    monkeypatch.setattr(queries, "same_path_on_two_disks", slow)
+    c = db.connect(unraid.db_path)
+    r1, r2 = _root(c, "disk1"), _root(c, "disk2")
+    _file(c, r1, "IMG_1.jpg")
+    _file(c, r2, "IMG_1.jpg")
+    c.close()
+    with make_client(unraid) as client:
+        client.app.state.summaries.wait = 0
+        t0 = time.perf_counter()
+        r = client.get("/same-path")
+        assert time.perf_counter() - t0 < 2
+        assert "Looking through the index" in r.text and "IMG_1.jpg" not in r.text
+        poll = re.search(r'<p id="counts-status"[^>]*>', r.text).group(0)
+        assert 'hx-get="/same-path"' in poll and 'hx-select-oob="#checks-same,#checks-errors"' in poll
+        assert 'id="checks-same"' in r.text and 'id="checks-errors"' in r.text
+        gate.set()
+        for _ in range(200):
+            r = client.get("/same-path")
+            if "IMG_1.jpg" in r.text:
+                break
+            time.sleep(0.02)
+        assert "IMG_1.jpg" in r.text and "disk1, disk2" in r.text
+        assert '<p id="counts-status" hidden></p>' in r.text  # fresh: htmx stops asking
+
+
+def test_every_tab_answers_while_its_counts_are_worked_out(unraid, monkeypatch):
+    """With every heavy count stuck, each tab still answers, with placeholders."""
+    gate = threading.Event()
+    for mod, name in ((queries, "index_stats"), (queries, "wasted_by_category"), (queries, "per_disk"),
+                      (queries, "root_counts"), (queries, "same_path_on_two_disks"), (similar, "counts"),
+                      (media_similar, "counts")):
+        real = getattr(mod, name)
+        monkeypatch.setattr(mod, name, lambda *a, _real=real, **k: gate.wait(10) and _real(*a, **k))
+    c = db.connect(unraid.db_path)
+    _file(c, _root(c), "a.jpg")
+    c.close()
+    try:
+        with make_client(unraid) as client:
+            client.app.state.summaries.wait = 0
+            for path in ("/", "/duplicates", "/review", "/review?kind=media", "/same-path", "/setup", "/changes",
+                         "/archives", "/plans", "/reorganize", "/login"):
+                t0 = time.perf_counter()
+                r = client.get(path)
+                assert r.status_code == 200, path
+                assert time.perf_counter() - t0 < 2, path
+            assert "Counting in the background" in client.get("/").text
+            assert client.get("/api/status").json()["fresh"] is False
+    finally:
+        gate.set()
+
+
+def test_after_a_change_the_page_never_shows_the_old_numbers_as_current(unraid):
+    c = db.connect(unraid.db_path)
+    r = _root(c)
+    a, b = _file(c, r, "a.jpg"), _file(c, r, "b.jpg")
+    g = c.execute("INSERT INTO groups(method, key, size, file_count, copies, wasted, category, built_at) "
+                  "VALUES ('exact', 'k', 1000, 2, 2, 1000, 'photo', 0)").lastrowid
+    c.executemany("INSERT INTO group_members(group_id, file_id) VALUES (?, ?)", [(g, a), (g, b)])
+    c.close()
+    with make_client(unraid) as client:
+        assert "marked for removal" not in client.get("/duplicates").text
+        client.post("/marks/group", data={"group_id": g, "keep": a})
+        assert "marked for removal" in client.get("/duplicates").text
+        assert "Remove 1 copy" in client.get("/changes").text
+
+
+# -- the queries -------------------------------------------------------------------------
+
+
+def test_review_queue_is_undecided_first_then_later_each_closest_first(unraid, conn):
+    r = _root(conn)
+    f = [_file(conn, r, f"p{i}.jpg") for i in range(6)]
+    for i in f:
+        conn.execute("INSERT INTO hashes(file_id, kind, value) VALUES (?, 'img_exact', ?)", (i, bytes([i % 256]) * 8))
+    conn.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, ?)",
+                     [(f[0], f[1], 1, 1), (f[2], f[3], 3, 0), (f[4], f[5], 2, 9)])
+    assert similar.decide(conn, f[0], f[1], "later")
+    order = [(p["a"], p["b"]) for p in similar.queue(conn, 10, limit=3)]
+    assert order == [(f[4], f[5]), (f[2], f[3]), (f[0], f[1])]
+    assert [(p["a"], p["b"]) for p in similar.queue(conn, 10, limit=1)] == [(f[4], f[5])]
+    plan = " ".join(row[3] for row in conn.execute(
+        "EXPLAIN QUERY PLAN " + similar.PAIRS_WITH_DECISION + " AND rv.decision IS NULL "
+        "ORDER BY sp.pdist, sp.ddist, sp.a, sp.b LIMIT 2", {"t": 10}))
+    assert "similar_pairs_dist" in plan and "TEMP B-TREE" not in plan  # read in order, stops early
+
+
+def test_media_review_queue_is_undecided_first_then_later_best_first(unraid, conn):
+    r = _root(conn, share="Music")
+    f = [_file(conn, r, f"s{i}.mp3", ext="mp3") for i in range(6)]
+    for i in f:
+        conn.execute("INSERT INTO hashes(file_id, kind, value) VALUES (?, 'mkey', ?)", (i, bytes([i % 256]) * 8))
+    conn.executemany("INSERT INTO media_pairs(a, b, kind, score) VALUES (?, ?, 'audio', ?)",
+                     [(f[0], f[1], 0.99), (f[2], f[3], 0.9), (f[4], f[5], 0.95)])
+    assert media_similar.decide(conn, f[0], f[1], "later")
+    order = [(p["a"], p["b"]) for p in media_similar.queue(conn, limit=3)]
+    assert order == [(f[4], f[5]), (f[2], f[3]), (f[0], f[1])]
+
+
+def test_archive_list_starts_from_the_archives_not_every_file(unraid, conn):
+    r = _root(conn, share="Backups")
+    for i in range(20):
+        _file(conn, r, f"n{i}.jpg")
+    z = _file(conn, r, "takeout.zip", ext="zip")
+    conn.execute("INSERT INTO archives(file_id, kind, indexed_at) VALUES (?, 'zip', 0)", (z,))
+    sqls = []
+    conn.set_trace_callback(sqls.append)
+    assert [a["label"] for a in queries.archive_list(conn)] == ["takeout.zip"]
+    conn.set_trace_callback(None)
+    sql = next(s for s in sqls if "FROM archives a" in s)
+    plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+    assert plan.startswith("SCAN a") and "files_size" not in plan, plan
