@@ -31,6 +31,7 @@ from ..config import load as load_config
 from ..control import PHASE_NAMES, progress_view
 from ..control import fmt_bytes as human_bytes
 from ..discovery import RootError, add_custom_root, list_disks, list_shares, remove_root, sync_share_roots
+from ..engine import slots as engine_slots
 from ..imaging import THUMB_EXTS, NotAnImage, make_thumbnail
 from ..metadata import exiftool_available
 from ..tls import RENEW_DAYS, TlsInfo
@@ -424,6 +425,20 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         "queued": ("ok", "Scan queued: it starts as soon as the job that is running now finishes."),
     }
 
+    @app.get("/guide/array", response_class=HTMLResponse)
+    def guide_array(request: Request):
+        """What an index on an array disk means, and what to change (read-only)."""
+        c = conn()
+        try:
+            settings = db.get_settings(c)
+            place = pace.index_place(cfg.config_dir, cfg.mnt)
+            n_disks = len({r["disk"] for r in c.execute("SELECT disk FROM roots WHERE enabled = 1")}) or 1
+            return render(request, "guide_array.html", place=place, settings=settings,
+                          checks=pace.array_checklist(place, settings, cfg.thumbs_dir, cfg.config_dir,
+                                                      engine_slots(settings, n_disks)), **job_view(c))
+        finally:
+            c.close()
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request, notice: Annotated[str, Query(max_length=16)] = ""):
         c = conn()
@@ -434,7 +449,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return render(request, "dashboard.html", stats=stats, roots=roots, benchmarked=benchmarked,
                           by_cat=queries.wasted_by_category(c), disks=queries.per_disk(c),
                           settings=(s := db.get_settings(c)), methods_on=scanners.methods(s),
-                          raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice), **job_view(c))
+                          raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice),
+                          index_on_array=pace.index_on_array(cfg.config_dir, cfg.mnt), **job_view(c))
         finally:
             c.close()
 

@@ -18,6 +18,11 @@ Gentler on servers without a cache pool ([#35](https://github.com/SteveRodrigue/
 - `DEEDOOP_THUMBS` and `DEEDOOP_THUMB_CACHE_MB` move and cap the thumbnail
   cache; `/tmp/deedoop-thumbs` keeps it in RAM. The Unraid template has it under
   advanced settings.
+- **An in-app guide** (`/guide/array`) for an index on an array disk: what it
+  costs (parity writes, the shared parity disk, reads and writes on one disk),
+  what deedoop does on its own, this server's setup with what to change, and
+  the workarounds best first. Linked from a line on the Dashboard and from the
+  Setup warning, both shown only when the index is on the array.
 - The Unraid guide has a "No cache pool" section.
 
 ### Changed

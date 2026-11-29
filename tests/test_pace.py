@@ -260,3 +260,32 @@ def test_thumbnail_cache_can_move_to_ram_but_never_onto_mnt(tmp_path, monkeypatc
     monkeypatch.setenv("DEEDOOP_THUMB_CACHE_MB", "lots")
     cfg = config.load()
     assert cfg.thumbs_dir == tmp_path / "config/thumbs" and cfg.thumb_cache_bytes == 1024 << 20
+
+
+# -- the in-app guide ----------------------------------------------------------------------
+
+
+def test_checklist_marks_what_to_change_on_the_array(tmp_path):
+    cfg_dir = tmp_path / "config"
+    place = {"array": ["disk1"], "shfs": True}
+    rows = pace.array_checklist(place, {"scan_pace": "full"}, cfg_dir / "thumbs", cfg_dir, 4)
+    assert [r["ok"] for r in rows] == [False, False, False, False, False]
+    rows = pace.array_checklist({"array": ["disk1"], "shfs": False}, {"scan_pace": "gentle"},
+                                Path("/tmp/deedoop-thumbs"), cfg_dir, 2)
+    assert [r["label"] for r in rows if not r["ok"]] == ["Where the index is"]
+    rows = pace.array_checklist({"array": [], "shfs": False}, {}, cfg_dir / "thumbs", cfg_dir, 1)
+    assert all(r["ok"] for r in rows)  # thumbnails in /config are fine off the array
+
+
+def test_guide_and_hints_show_when_the_index_is_on_the_array(unraid, monkeypatch):
+    with make_client(unraid) as client:
+        assert "array-hint" not in client.get("/").text
+        page = client.get("/guide/array").text
+        assert "is not on an array disk right now" in page
+        monkeypatch.setattr(pace, "index_on_array", lambda config_dir, mnt: True)
+        monkeypatch.setattr(pace, "index_place", lambda config_dir, mnt, *a, **kw: {"array": ["disk2"], "shfs": True})
+        assert 'href="/guide/array"' in client.get("/").text
+        assert 'href="/guide/array"' in client.get("/setup").text
+        page = client.get("/guide/array").text
+        assert "deedoop's index is on <strong>disk2</strong>" in page
+        assert "/mnt/disk2/appdata/deedoop" in page and page.count('class="pill warn"') == 3  # index, shfs, thumbnails

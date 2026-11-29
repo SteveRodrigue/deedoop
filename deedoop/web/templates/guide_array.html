@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Index on the array · deedoop{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>When the index is on the array</h2>
+  {% if place.array %}
+  <p>deedoop's index is on <strong>{{ place.array | join(", ") }}</strong>, an array disk. That works, but it costs your other
+    containers more than it should. Here is why, what deedoop already does about it, and what you can change.</p>
+  {% else %}
+  <p class="muted">deedoop's index is not on an array disk right now{% if not place.shfs %}, so there is nothing to change here{% endif %}.
+    This guide explains what happens when it is, for example on a server without a cache pool.</p>
+  {% endif %}
+
+  <h3>What it means</h3>
+  <ul class="guide">
+    <li><strong>Every write costs four.</strong> To write one block on an array disk, Unraid reads the old block and the old
+      parity, then writes both again. The index is written all through a scan, so the disk that holds it and the
+      parity disk stay busy.</li>
+    <li><strong>The parity disk is shared.</strong> Every container that writes to the array waits for the same parity
+      disk, so deedoop's writes slow down theirs, not only its own.</li>
+    <li><strong>Reads and writes meet on one disk.</strong> When a scan reads the disk that holds the index, its own
+      reads and writes take turns on that disk.</li>
+    <li><strong>Through /mnt/user it costs a little more.</strong> That path goes through Unraid's share layer, which
+      every container uses too.</li>
+  </ul>
+
+  <h3>What deedoop does on its own</h3>
+  <ul class="guide">
+    <li>During a scan it keeps new files and hashes in memory and writes them <strong>about once a minute</strong> in
+      one go, instead of every few seconds.</li>
+    <li>It copies its log into the database about once a minute, instead of every 4 MB, and saves the scan's progress
+      every 15 seconds.</li>
+    <li>If the container stops suddenly, at most the last minute of reading is lost; the next scan reads those files
+      again.</li>
+  </ul>
+</section>
+
+<section class="card">
+  <h2>Your setup</h2>
+  <table class="compare checks">
+    <thead><tr><th>What</th><th>Now</th><th><span class="sr-only">State</span></th></tr></thead>
+    {% for c in checks %}
+    <tr><td>{{ c.label }}</td><td>{{ c.now }}{% if not c.ok %}<br><span class="muted small">{{ c.fix }}</span>{% endif %}</td>
+      <td>{% if c.ok %}<span class="pill ok">fine</span>{% else %}<span class="pill warn">change</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  <p class="muted small">Scan speed and disks at once are on <a href="/setup#scan-speed">Setup</a>. The paths are set in the
+    container's template on Unraid's <strong>Docker</strong> tab (stop deedoop first).</p>
+</section>
+
+<section class="card">
+  <h2>What you can do, best first</h2>
+  <ol class="steps">
+    <li><strong>Give deedoop a small SSD outside the array.</strong> Even an old 120 GB one is plenty: the index of about
+      2 million files is under 1 GB. Add it as a pool (<strong>Main &gt; Add Pool</strong>) or mount it with the
+      Unassigned Devices plugin, copy the appdata folder there, and point the template's <strong>Appdata</strong> at it,
+      for example <span class="mono">/mnt/disks/ssd/appdata/deedoop</span>. No parity, no array disk kept busy.</li>
+    <li><strong>Map Appdata to its disk.</strong> In <strong>Shares &gt; appdata</strong>, press <strong>Compute</strong> to see
+      which disk holds it{% if place.array %} (here: {{ place.array | join(", ") }}){% endif %}, then set
+      <strong>Appdata</strong> to <span class="mono">/mnt/{{ place.array[0] if place.array else "disk1" }}/appdata/deedoop</span>.
+      Same files, but the writes skip the share layer.</li>
+    <li><strong>Keep thumbnails in RAM.</strong> Set the template's <strong>Thumbnail cache</strong> (advanced) to
+      <span class="mono">/tmp/deedoop-thumbs</span>. They are rebuilt after a restart.</li>
+    <li><strong>Stay on Gentle and read one or two disks at once.</strong> Fewer disks at once means fewer reads
+      competing with the index writes.</li>
+    <li><strong>Scan at night.</strong> The <a href="/setup">Schedule</a> runs scans when your other containers are quiet;
+      each night carries on where the last one stopped.</li>
+  </ol>
+  <p class="muted small">Keeping the whole index in RAM is not offered: a restart or an update would lose it, and the first
+    scan of a big array takes days. More in the <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/install-unraid.md#no-cache-pool">install guide</a>.</p>
+</section>
+{% endblock %}

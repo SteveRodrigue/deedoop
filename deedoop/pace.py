@@ -205,10 +205,35 @@ def index_notes(config_dir: Path, mnt: Path, db_name: str = "deedoop.db",
             f"The index is on the array ({', '.join(place['array'])}), so every write also updates parity. "
             "deedoop already saves scan results in memory and writes them about once a minute. Best: keep /config "
             "on an SSD outside the array (a pool, or an unassigned disk), even a small one; the index needs a "
-            "few GB at most.")})
+            "few GB at most."), "guide": "/guide/array"})
     if place["shfs"]:
         notes.append({"level": "tip", "text": (
             "/config is mapped through /mnt/user, Unraid's share layer, which every container goes through. "
             "Mapping it to the disk or pool that holds it, for example /mnt/disk1/appdata/deedoop or "
             "/mnt/cache/appdata/deedoop, takes the index writes off it.")})
     return notes
+
+
+def array_checklist(place: dict, settings: dict, thumbs_dir: Path, config_dir: Path, slots: int) -> list[dict]:
+    """This server's setup as the in-app guide shows it (/guide/array): one row
+    per thing that matters while the index is on the array, ``ok`` when it is
+    already as good as it gets without an SSD."""
+    on_array = bool(place["array"])
+    thumbs_on_config = thumbs_dir == config_dir / "thumbs" or config_dir in thumbs_dir.parents
+    return [
+        {"label": "Where the index is", "ok": not on_array,
+         "now": f"on the array ({', '.join(place['array'])})" if on_array else "not on an array disk",
+         "fix": "An SSD outside the array (a pool or an unassigned disk) takes every index write off parity."},
+        {"label": "How /config is mapped", "ok": not place["shfs"],
+         "now": "through /mnt/user (Unraid's share layer)" if place["shfs"] else "directly",
+         "fix": "Map Appdata to the disk that holds it, for example /mnt/disk1/appdata/deedoop."},
+        {"label": "Thumbnails", "ok": not (on_array and thumbs_on_config),
+         "now": f"in {thumbs_dir}",
+         "fix": "Set the template's Thumbnail cache to /tmp/deedoop-thumbs to keep them in RAM."},
+        {"label": "Scan speed", "ok": pace_of(settings) == "gentle",
+         "now": "Gentle" if pace_of(settings) == "gentle" else "Full speed",
+         "fix": "Gentle reads only when other containers are not waiting on a disk, and caps each disk."},
+        {"label": "Disks read at once", "ok": slots <= SHARED_MAX_DISKS,
+         "now": str(slots),
+         "fix": f"{SHARED_MAX_DISKS} at most: each disk read also competes with the index writes for the controller."},
+    ]
