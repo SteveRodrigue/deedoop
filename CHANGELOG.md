@@ -9,6 +9,20 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.13.2] - 2026-11-29
+
+Steadier time left for each phase (#PR).
+
+### Changed
+
+- The time left for a phase now comes from how long the part already done
+  took: X% done in Y minutes leaves Y × (100 − X) / X. It used to follow the
+  speed of the last few seconds, which jumped about because files take very
+  different times to read. The same rule applies to each disk's phase in the
+  job queue and to the scan's total when the busy disks share a phase. Under
+  1% done the estimate is marked "(rough)"; under 0.1% there is none yet, and
+  the card shows how long the phase took in the last scan instead.
+
 ## [0.13.1] - 2026-11-29
 
 Gentler on servers without a cache pool ([#35](https://github.com/SteveRodrigue/deedoop/pull/35)).

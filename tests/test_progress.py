@@ -228,3 +228,39 @@ def test_setup_shows_the_certificate_fingerprint(unraid, tmp_path):
     with SignedInClient(create_app(unraid, start_worker=False, tls_info=info), unraid) as client:
         r = client.get("/setup")
         assert info.fingerprint in r.text and "self-signed certificate" in r.text
+
+
+def test_eta_comes_from_the_time_so_far_not_the_live_speed():
+    # 25% done in 60 s leaves 180 s, whatever the last few seconds' speed says:
+    # a burst of small files (or one huge one) must not swing the ETA.
+    live = {"plan": ["walk", "hash_full", "group"], "phase": "hash_full", "active": 100.0, "phase_active": 40.0,
+            "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 250}}}
+    for rate in (0.0, 1.0, 1e9):
+        v = progress_view({**live, "rate_bytes": rate}, 0)
+        assert (v["eta"], v["rough"]) == ("about 3 min left", False)
+    # Under 1% done the ETA is shown but marked rough; under 0.1% there is none.
+    v = progress_view({**live, "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 5}}}, 0)
+    assert v["rough"] and v["eta"] == "about " + fmt_seconds(60 * 995 / 5) + " left"
+    assert progress_view({**live, "disks": {"disk1": {"todo_bytes": 10000, "done_bytes": 5}}}, 0)["eta"] == ""
+    # Finished work leaves no ETA.
+    assert progress_view({**live, "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 1000}}}, 0)["eta"] == ""
+
+
+def test_per_disk_and_scan_etas_use_the_time_so_far(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "hash_full", "group"], phase="walk")
+    st.disk("disk1", pos=1)
+    st.disk_phase("disk1", "hash_full", todo_bytes=1000)
+    st.disk("disk2", pos=1)
+    st.disk_phase("disk2", "hash_full", todo_bytes=3000)
+    clock[0] += 120
+    st.add("disk1", "done_bytes", 500)   # half in 2 min: 2 min left
+    st.add("disk2", "done_bytes", 1000)  # a third in 2 min: 4 min left
+    v = progress_view({**st.snapshot(), "rate_bytes": 1e9}, clock[0])
+    assert v["disks"]["disk1"]["eta"] == "about 2 min left"
+    assert v["disks"]["disk2"]["eta"] == "about 4 min left"
+    # The scan's phase: 1500 of 4000 bytes in 2 min leaves 200 s.
+    assert v["eta"] == "about " + fmt_seconds(120 * 2500 / 1500) + " left"
