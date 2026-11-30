@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.15.1] - 2026-11-30
 
-Each disk moves on to its next phase on its own again ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+Each disk moves on to its next phase on its own again ([#44](https://github.com/SteveRodrigue/deedoop/pull/44)).
 
 ### Fixed
 
