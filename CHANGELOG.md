@@ -9,6 +9,23 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.26.0] - 2026-11-30
+
+A small resource monitor in the header: CPU, memory and disk I/O at a glance ([#51](https://github.com/SteveRodrigue/deedoop/pull/51)).
+
+### Added
+
+- Every page's header shows deedoop's CPU and memory use and its disk reads and
+  writes per second, with a small bar for the busiest disk. A click opens the
+  details: deedoop next to the whole server (CPU, memory, disk read and write)
+  and each busy disk with its read and write speed and how busy it is; on Unraid
+  the drives are named as in Unraid (parity, disk 1, ...).
+- The numbers come from the container's cgroup (v1 or v2) and `/proc`, are taken
+  at most once a second however many pages are open, refresh every 3 seconds
+  while a page is visible, and never read the index, so they stay quick while a
+  scan holds the database. On a narrower window the monitor becomes three small
+  upright bars.
+
 ## [0.24.0] - 2026-11-30
 
 Remove every copy of a file you don't want at all, such as an old podcast stored twice ([#50](https://github.com/SteveRodrigue/deedoop/pull/50)).
@@ -32,6 +49,7 @@ Remove every copy of a file you don't want at all, such as an old podcast stored
 - A mark can now have no kept copy (database upgrade, quick). Those files are
   still checked just before the change (unchanged since the scan) and skipped
   otherwise; "Replace with a hardlink" skips them, as there is nothing to link to.
+
 ## [0.22.0] - 2026-11-30
 
 deedoop offers to remove an archive once every file in it is already on your disks ([#49](https://github.com/SteveRodrigue/deedoop/pull/49)).
