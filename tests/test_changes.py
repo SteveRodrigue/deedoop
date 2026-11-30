@@ -248,3 +248,113 @@ def test_review_decisions_become_marks(unraid, conn, photos):  # noqa: F811
     # bulk marking leaves similar groups to Review
     gids = [g["id"] for g in conn.execute("SELECT id FROM groups WHERE method = 'similar'")]
     assert changes.mark_groups(conn, gids, "suggested")["files"] == 0
+
+
+# -- every copy: "Mark all for removal" and "Remove both" (v0.24.0) -----------------
+# Found live: an old podcast stored twice that Steve wants none of. Marking every
+# copy has no kept copy to check against, so the Changes screen says so plainly
+# and quarantine still lets it be undone.
+
+
+def test_mark_all_removes_every_copy_and_can_be_undone(unraid, conn, dups):
+    m = dups
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    assert changes.mark_group_all(conn, gid) == 2
+    s = changes.marks_summary(conn)
+    assert s["files"] == 2 and s["no_keep"] == 2 and s["no_keep_bytes"] == 2 * len(DATA)
+    assert all(r["keep_id"] is None and r["ok"] for r in changes.marked(conn))
+    aid = changes.create_removal(conn, m, "quarantine")
+    assert run(unraid, aid)["done"] == 2
+    assert not (m / "disk1/Photos/keep/a.bin").exists() and not (m / "disk2/Photos/old/a copy.bin").exists()
+    assert (m / f"disk1/Photos/.deedoop-quarantine/{aid}/keep/a.bin").read_bytes() == DATA
+    assert run(unraid, aid, changes.run_undo) == {"undone": 2, "failed": 0}
+    assert (m / "disk1/Photos/keep/a.bin").read_bytes() == DATA
+    assert (m / "disk2/Photos/old/a copy.bin").read_bytes() == DATA
+
+
+def test_mark_all_still_checks_each_file_and_never_hardlinks(unraid, conn, dups):
+    m = dups
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group_all(conn, gid)
+    aid = changes.create_removal(conn, m, "hardlink")
+    res = run(unraid, aid)
+    assert res.get("skipped") == 2 and not res.get("done")
+    items, _, _ = changes.action_items(conn, aid)
+    assert all("nothing to link to" in i["note"] for i in items)
+    assert (m / "disk1/Photos/keep/a.bin").exists() and (m / "disk2/Photos/old/a copy.bin").exists()
+    # a file that changed since the scan is left alone, even with no copy kept
+    changes.mark_group_all(conn, gid)
+    write(m / "disk2/Photos/old/a copy.bin", DATA + b"x")
+    res = run(unraid, changes.create_removal(conn, m, "quarantine"))
+    assert res["done"] == 1 and res["skipped"] == 1
+    assert (m / "disk2/Photos/old/a copy.bin").read_bytes() == DATA + b"x"
+
+
+def test_keeping_a_copy_replaces_mark_all(unraid, conn, dups):
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group_all(conn, gid)
+    keep = fid(conn, "a.bin")
+    assert changes.mark_group(conn, gid, keep) == 1
+    (r,) = changes.marked(conn)
+    assert r["keep_id"] == keep and changes.marks_summary(conn)["no_keep"] == 0
+
+
+def test_a_copy_another_mark_keeps_is_not_removed_with_it(unraid, conn, dups):
+    """X is marked with no copy kept; Z is marked keeping X. Removing both at
+    once would leave Z with no kept copy, so Z waits."""
+    allow(conn)
+    x, z = fid(conn, "a.bin"), fid(conn, "a copy.bin")
+    conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, NULL, 'exact', 0)", (x,))
+    conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, 'exact', 0)", (z, x))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    assert [i["file_id"] for i in changes.action_items(conn, aid)[0]] == [x]
+
+
+def test_mark_all_pages(unraid, conn, dups):
+    from tests.test_web import make_client
+
+    with make_client(unraid) as client:
+        assert "Mark all for removal" in client.get("/duplicates").text
+        gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+        r = client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates"})
+        assert "2 marked for removal; no copy will be kept" in r.text and "no copy kept" in r.text
+        r = client.get("/changes")
+        assert "No copy will be kept of 2 files" in r.text and r.text.count("every copy is marked") == 2
+
+
+def test_remove_both_in_review_marks_both_with_no_copy_kept(unraid, conn, photos):  # noqa: F811
+    from deedoop import similar
+
+    scan(unraid)
+    pair = similar.queue(conn, 8)[0]
+    assert similar.decide(conn, pair["a"], pair["b"], "remove_both")
+    assert sorted(changes.review_removals(conn, 8)) == sorted([(pair["a"], None), (pair["b"], None)])
+    assert changes.mark_reviewed(conn, 8) == 2
+    assert {(r["file_id"], r["keep_id"]) for r in changes.marked(conn)} == {(pair["a"], None), (pair["b"], None)}
+    assert changes.marks_summary(conn)["no_keep"] == 2
+
+
+def test_remove_both_never_removes_a_copy_kept_elsewhere(unraid, conn, dups, monkeypatch):
+    """"Remove both" on (x, y) while another decision keeps x over z: x stays."""
+    x, y = fid(conn, "a.bin"), fid(conn, "a copy.bin")
+    write(dups / "disk1/Photos/z.bin", DATA[:1000])
+    scan(unraid)
+    z = fid(conn, "z.bin")
+    monkeypatch.setattr(changes, "all_review_removals",
+                        lambda *a: [(x, None, "similar"), (y, None, "similar"), (z, x, "similar")])
+    assert changes.mark_reviewed(conn, 8) == 2
+    assert {(r["file_id"], r["keep_id"]) for r in changes.marked(conn)} == {(y, None), (z, x)}
+
+
+def test_old_marks_survive_the_upgrade(tmp_path):
+    path = tmp_path / "deedoop.db"
+    db.init(path)
+    c = db.connect(path)
+    try:
+        cols = {r["name"]: r for r in c.execute("PRAGMA table_info(marks)")}
+        assert cols["keep_id"]["notnull"] == 0
+        assert c.execute("SELECT 1 FROM sqlite_master WHERE name = 'marks_keep'").fetchone()
+    finally:
+        c.close()

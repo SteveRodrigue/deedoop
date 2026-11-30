@@ -360,7 +360,7 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
         snap("phone-dark.png", "/duplicates?method=similar", "dark", PHONE, scale=2, mobile=True,
              scroll_to="details.group")
         client.post("/scan/stop")
-        if extra:  # not in the README: the video stills, for a pull request
+        if extra:  # not in the README: screens for pull requests (video stills, archives, removing every copy)
             import sqlite3
             ids = dict(sqlite3.connect(work / "config/deedoop.db").execute(
                 "SELECT name, id FROM files WHERE dir = 'Home videos' AND root_id IN "
@@ -380,6 +380,20 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("monitor-light.png", "/duplicates", "light", scale=2, click="#res > summary", clip=top)
             snap("monitor-dark.png", "/duplicates", "dark", scale=2, click="#res > summary", clip=top)
             snap("monitor-phone.png", "/duplicates", "dark", PHONE, scale=2, mobile=True, click="#res > summary")
+            dbc = sqlite3.connect(work / "config/deedoop.db")
+            gid = dbc.execute("SELECT g.id FROM groups g WHERE g.method = 'exact' ORDER BY g.wasted DESC LIMIT 1"
+                              ).fetchone()[0]
+            snap("group-buttons-light.png", "/duplicates", "light", scroll_to=".group-actions")
+            snap("review-remove-both-dark.png", "/review", "dark", scroll_to="form.decide")
+            snap("review-remove-both-phone.png", "/review", "light", PHONE, scale=2, mobile=True,
+                 scroll_to="form.decide")
+            client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates"})
+            snap("group-no-copy-kept-dark.png", "/duplicates", "dark")
+            snap("changes-no-copy-kept-light.png", "/changes", "light")
+            snap("changes-no-copy-kept-dark.png", "/changes", "dark")
+            snap("changes-no-copy-kept-phone.png", "/changes", "dark", PHONE, scale=2, mobile=True,
+                 scroll_to="#no-copy-kept")
+            client.post("/marks/clear", data={"everything": "1"})
         browser.close()
 
 
