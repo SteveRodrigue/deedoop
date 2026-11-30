@@ -72,6 +72,7 @@ def test_init_folds_a_large_write_ahead_log_in_and_logs_each_step(tmp_path, capl
         c.execute("DROP TABLE summaries")  # one upgrade still to run
         c.execute("DROP INDEX similar_pairs_dist")
         c.execute("DROP INDEX media_pairs_score")
+        c.execute("DROP TABLE notices")
         c.execute("PRAGMA user_version=11")
         db.init(path)
     text = caplog.text

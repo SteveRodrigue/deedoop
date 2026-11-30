@@ -46,8 +46,10 @@ def serve() -> None:
         logging.getLogger("deedoop.startup").info("Ready")
         return app
 
+    # Docker kills the container 10 s after asking it to stop: pages still loading
+    # get 5 s, so the worker always gets to record a clean stop (restarts.py).
     uvicorn.run(StartupGate(prepare, shutdown=worker.shutdown), host=cfg.host, port=cfg.port, log_level="info",
-                access_log=False, server_header=False, **extra)
+                access_log=False, server_header=False, timeout_graceful_shutdown=5, **extra)
 
 
 def healthcheck() -> int:

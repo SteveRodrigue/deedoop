@@ -9,6 +9,29 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.15.0] - 2026-11-30
+
+A restart no longer starts a scan again by itself, and an unclean stop is reported.
+
+### Changed
+
+- A scan, benchmark or change that was running when deedoop stopped (an update, a
+  reboot, a container stop) now waits on the Dashboard with **Resume** and
+  **Dismiss** buttons, instead of carrying on by itself at the next start. The
+  status bar on the other pages points to it. **Resume after a restart** in Setup
+  (off by default) brings back the old behaviour. A scheduled scan interrupted
+  this way is not started again the same day. Regrouping and emptying the
+  quarantine still carry on.
+- Pages still loading when deedoop is asked to stop get 5 seconds, so the stop
+  is recorded before Docker's 10-second limit.
+
+### Added
+
+- deedoop notices when it did not shut down cleanly (a crash, a forced stop, a
+  power cut): the Dashboard says so, even when no job was running, and the
+  interrupted job's scan log gets a warning line. It uses a small marker file in
+  `/config`, written once when deedoop starts and removed when it stops.
+
 ## [0.14.3] - 2026-11-30
 
 The first count after an update no longer waits for a visit ([#42](https://github.com/SteveRodrigue/deedoop/pull/42)).

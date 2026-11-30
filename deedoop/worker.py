@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, pace
+from . import changes, db, pace, restarts
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .config import AppConfig
 from .control import Control, JobProblem, Status, Stopped, fmt_seconds
@@ -61,8 +61,8 @@ def _outcome(state: str, error: str | None, result: dict, snap: dict) -> tuple[s
         if snap.get("log_dropped"):
             bits.append(f"{snap['log_dropped']:,} more log lines not kept")
         return "info", f"Finished in {took}" + (": " + ", ".join(bits) if bits else "")
-    if state == "queued":
-        return "info", f"Interrupted by a restart after {took}; carries on when deedoop starts"
+    if state == "queued":  # told to stop for a shutdown; restarts.begin decides what happens next
+        return "info", f"Stopped by a restart of deedoop after {took}"
     if state == "stopped":
         return "warn", f"Stopped after {took}: {error}"
     return "error", f"Failed after {took}: {(error or '').splitlines()[0] if error else 'unknown error'}"
@@ -236,15 +236,19 @@ class Worker:
     def start(self) -> None:
         conn = db.connect(self.cfg.db_path)
         try:
-            # A job that was running when the container stopped resumes.
-            conn.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
+            # A job that was running when deedoop stopped waits for Resume on the
+            # Dashboard (or carries on, if Setup says so); an unclean stop is noticed.
+            began = restarts.begin(conn, self.cfg.config_dir)
         finally:
             conn.close()
+        if began["scheduled_today"]:
+            self._last_schedule_day = dt.date.today()  # today's scheduled scan was interrupted: no second one
         logging.getLogger("deedoop").addHandler(self._log_handler)
         self._thread = threading.Thread(target=self._loop, name="deedoop-worker", daemon=True)
         self._thread.start()
 
     def shutdown(self, timeout: float = 10) -> None:
+        restarts.end(self.cfg.config_dir)  # a clean stop, even if the job takes a while to wind down
         self._quit.set()
         if self.current_job is not None:
             self.control.stop("shutdown")
@@ -346,6 +350,7 @@ class Worker:
                 "WHERE id = ?",
                 (time.time(), job["id"]),
             )
+            restarts.supersede(conn, job)
             stop_persist = threading.Event()
             persister = threading.Thread(target=self._persist, args=(job["id"], stop_persist), daemon=True)
             persister.start()
