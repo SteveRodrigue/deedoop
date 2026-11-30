@@ -8,7 +8,8 @@
    hx-select="#counts-status" hx-swap="outerHTML"{% if heavy.ids %} hx-select-oob="{% for i in heavy.ids %}#{{ i }}{{ ',' if not loop.last }}{% endfor %}"{% endif %}>
   <span class="spinner" aria-hidden="true"></span>
   {% if heavy.since %}Updating in the background. Numbers below are from {{ heavy.since | clock }}.
-  {% else %}Counting in the background. This page fills in when it is done.{% endif %}</p>
+  {% else %}Counting in the background. This page fills in when it is done. The first count reads much of the index:
+  on a big one on an array disk it can take a few minutes. After that, pages show the last numbers at once.{% endif %}</p>
 {% elif heavy and heavy.failed %}
 <p id="counts-status" class="updating small err" role="status">Some numbers could not be worked out. The container log says why; they are tried again after the next change.</p>
 {% else %}<p id="counts-status" hidden></p>{% endif %}
