@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.19.0] - 2026-11-30
 
-A small resource monitor in the header: CPU, memory and disk I/O at a glance ([#PRNUM](https://github.com/SteveRodrigue/deedoop/pull/PRNUM)).
+A small resource monitor in the header: CPU, memory and disk I/O at a glance ([#51](https://github.com/SteveRodrigue/deedoop/pull/51)).
 
 ### Added
 
