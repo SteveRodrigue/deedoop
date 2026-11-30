@@ -7,7 +7,9 @@ import io
 import json
 import os
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -638,6 +640,38 @@ def _child_dirs(conn: sqlite3.Connection, root_id: int, prefix: str) -> set[str]
     return out
 
 
+_CHILD_DIRS: OrderedDict[tuple, tuple[tuple, float, frozenset[str]]] = OrderedDict()
+_CHILD_DIRS_LOCK = threading.Lock()
+CHILD_DIRS_KEEP = 256
+CHILD_DIRS_SECONDS = 300.0
+
+
+def child_dirs(conn: sqlite3.Connection, root_id: int, prefix: str) -> set[str]:
+    """:func:`_child_dirs`, kept in memory until a job starts or ends (only jobs
+    add, move or remove files), and for five minutes at most while one runs.
+
+    A folder with thousands of subfolders costs thousands of index lookups.
+    With the index on an array disk that a scan keeps busy, each lookup waits
+    for the disk, so opening the same folder again, or from a second browser,
+    took as long as the first time."""
+    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+    top, finished, running = conn.execute(
+        "SELECT MAX(id), MAX(finished_at), COALESCE(SUM(state = 'running'), 0) FROM jobs").fetchone()
+    key, version, now = (db_file, root_id, prefix), (top, finished), time.monotonic()
+    with _CHILD_DIRS_LOCK:
+        hit = _CHILD_DIRS.get(key)
+        if hit and hit[0] == version and not (running and now - hit[1] > CHILD_DIRS_SECONDS):
+            _CHILD_DIRS.move_to_end(key)
+            return set(hit[2])
+    names = _child_dirs(conn, root_id, prefix)
+    with _CHILD_DIRS_LOCK:
+        _CHILD_DIRS[key] = (version, now, frozenset(names))
+        _CHILD_DIRS.move_to_end(key)
+        while len(_CHILD_DIRS) > CHILD_DIRS_KEEP:
+            _CHILD_DIRS.popitem(last=False)
+    return names
+
+
 Cursor = tuple[str, str, int]   # (dir, name, root id) of the last file shown
 
 
@@ -673,7 +707,7 @@ def browse(conn: sqlite3.Connection, flt: BrowseFilter, after: Cursor | None = N
         prefix = flt.dir + "/" if flt.dir else ""
         names: set[str] = set()
         for rid in roots:
-            names |= _child_dirs(conn, rid, prefix)
+            names |= child_dirs(conn, rid, prefix)
         subdirs = sorted(names, key=str.lower)
     place, pargs = _place(flt)
     per = flt.per_page

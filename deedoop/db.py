@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -494,8 +495,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
-def connect(path: Path | str) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=60, isolation_level=None, check_same_thread=False)
+def connect(path: Path | str, factory: type[sqlite3.Connection] = sqlite3.Connection) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=60, isolation_level=None, check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -508,6 +509,67 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
     conn.execute(f"PRAGMA wal_autocheckpoint={int(AUTOCHECKPOINT_PAGES)}")
     return conn
+
+
+class _Pooled(sqlite3.Connection):
+    """A connection from a :class:`Pool`: ``close()`` hands it back instead."""
+
+    pool: Pool | None = None
+
+    def close(self) -> None:
+        if self.pool is None or not self.pool._give_back(self):
+            super().close()
+
+
+class Pool:
+    """Connections that the web pages keep and reuse, instead of opening one per
+    request and part of a page.
+
+    Opening a connection reads the file header, maps the shared WAL index and
+    parses the whole schema; a page with its status bar and its sign-in check
+    did that three or four times. That costs nothing on an idle SSD, but with
+    the index on a spinning array disk that a scan keeps busy, every one of
+    those reads waits its turn, and the status bar that each open browser polls
+    every second or two took seconds per poll. A kept connection also keeps its
+    page cache until another connection commits.
+
+    ``close()`` on a pooled connection gives it back. One still in a
+    transaction, or beyond ``size`` idle ones, is really closed, so a page that
+    failed half-way never hands its transaction to the next request."""
+
+    CACHE_KIB = 16 * 1024
+    """Page cache of each kept connection; the pages ask for little at a time."""
+
+    def __init__(self, path: Path | str, size: int = 8):
+        self.path, self.size = path, size
+        self._idle: list[_Pooled] = []
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def get(self) -> sqlite3.Connection:
+        with self._lock:
+            conn = self._idle.pop() if self._idle else None
+        if conn is None:
+            conn = connect(self.path, factory=_Pooled)
+            conn.execute(f"PRAGMA cache_size=-{self.CACHE_KIB}")
+            conn.pool = self
+        return conn
+
+    def _give_back(self, conn: _Pooled) -> bool:
+        if conn.in_transaction:
+            return False
+        with self._lock:
+            if self._closed or len(self._idle) >= self.size:
+                return False
+            self._idle.append(conn)
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for conn in idle:
+            sqlite3.Connection.close(conn)
 
 
 WAL_SIZE_LIMIT = 64 << 20

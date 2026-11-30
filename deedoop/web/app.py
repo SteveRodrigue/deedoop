@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import threading
 import warnings
 import zipfile
 from contextlib import asynccontextmanager
@@ -112,15 +113,24 @@ def _lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
+# POSTs that change who is signed in, never what the pages count.
+ACCOUNT_POSTS = frozenset({"/login", "/first-run", "/logout", "/account/password", "/account/username",
+                           "/account/signout-all"})
+
+
 class ChangeCounter:
     """Calls ``on_change`` after every POST (pure ASGI, no database): the web UI's
-    changes (marks, Review decisions, settings) outdate the page summaries."""
+    changes (marks, Review decisions, settings) outdate the page summaries.
+
+    Signing in is not a change: when a phone signed in during a scan, every
+    count was worked out again from a disk the scan kept busy, and the pages
+    of both browsers waited behind those reads."""
 
     def __init__(self, app, on_change):
         self.app, self.on_change = app, on_change
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("method") != "POST":
+        if scope["type"] != "http" or scope.get("method") != "POST" or scope.get("path") in ACCOUNT_POSTS:
             return await self.app(scope, receive, send)
         # Before: the page after the redirect can never see the old numbers as
         # fresh. After: a count that started during the change is outdated too.
@@ -147,8 +157,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         yield
         if start_worker:
             worker.shutdown()
+        pool.close()
 
+    # Pages reuse their database connections (db.Pool): opening one per request
+    # waited on the disk again and again while a scan kept it busy.
+    pool = db.Pool(cfg.db_path)
     network = security.Network(cfg.trusted_proxies)
+    # Which media tools work is asked once, now, in the background: the first
+    # page after a start ran ffmpeg itself, slow while a scan keeps the disk busy.
+    threading.Thread(target=av.chromaprint_available, name="probe-tools", daemon=True).start()
     setup_code = auth.SetupCode()
     c0 = db.connect(cfg.db_path)
     try:
@@ -158,9 +175,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # Every route runs the guard first: sign-in, CSRF, origin and host checks (SC1).
     app = FastAPI(title="deedoop", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
-                  openapi_url=None, dependencies=[Depends(security.Guard(cfg.db_path, network))])
+                  openapi_url=None, dependencies=[Depends(security.Guard(pool.get, network))])
     app.state.cfg = cfg
     app.state.worker = worker
+    app.state.pool = pool
     app.state.setup_code = setup_code
     app.add_middleware(security.SecurityHeaders, csp=security.content_security_policy(
         security.inline_script_hashes(HERE / "templates" / "base.html")))
@@ -212,7 +230,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     templates.env.filters["clock"] = lambda ts: dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
 
     def conn():
-        return db.connect(cfg.db_path)
+        return pool.get()
 
     # -- heavy parts of pages, worked out in the background (summaries.py) ----------
 

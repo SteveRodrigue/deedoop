@@ -21,6 +21,8 @@ import hashlib
 import ipaddress
 import re
 import secrets
+import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
 
@@ -127,8 +129,8 @@ def _to_login(request: Request) -> HTTPException:
 
 
 class Guard:
-    def __init__(self, db_path: Path, network: Network):
-        self.db_path = db_path
+    def __init__(self, connect: Callable[[], sqlite3.Connection], network: Network):
+        self.connect = connect  # the app's connection pool (db.Pool.get)
         self.network = network
 
     async def __call__(self, request: Request) -> None:
@@ -147,7 +149,7 @@ class Guard:
 
     def _before_token(self, request: Request) -> bool:
         """Session, host and origin checks. True when the request still needs its CSRF token checked."""
-        conn = db.connect(self.db_path)
+        conn = self.connect()
         try:
             sess = auth.load_session(conn, request.cookies.get(auth.COOKIE))
             settings = db.get_settings(conn)
@@ -180,7 +182,7 @@ class Guard:
 
     def _check_token(self, request: Request, token: object) -> None:
         sess, ip, path = request.state.session, request.state.client_ip, request.url.path
-        conn = db.connect(self.db_path)
+        conn = self.connect()
         try:
             if not isinstance(token, str) or not secrets.compare_digest(token, sess.csrf):
                 auth.event(conn, "csrf", sess.username, ip, f"{request.method} {path}: bad or missing token")
