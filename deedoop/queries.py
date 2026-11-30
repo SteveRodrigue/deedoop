@@ -1125,3 +1125,13 @@ def media_pair_view(conn: sqlite3.Connection, pair: sqlite3.Row) -> dict | None:
             "decision": pair["decision"], "decided_at": pair["decided_at"],
             "strength": "close" if score >= 95 else "likely" if score >= (90 if pair["kind"] == "audio" else 75)
             else "loose"}
+
+
+def takeout_found(conn: sqlite3.Connection) -> dict | None:
+    """Google Takeout downloads the archive scanner found and opened, for the
+    Setup card. The archives table holds one row per opened archive (a few
+    thousand at most), so this is cheap enough for a page."""
+    r = conn.execute("SELECT COUNT(DISTINCT a.takeout_set) AS sets, COUNT(*) AS files FROM archives a "
+                     "JOIN files f ON f.id = a.file_id WHERE a.takeout_set IS NOT NULL AND f.state = 'present'"
+                     ).fetchone()
+    return {"sets": r["sets"], "files": r["files"]} if r and r["files"] else None

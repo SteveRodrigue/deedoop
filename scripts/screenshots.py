@@ -257,7 +257,7 @@ def prepare(work: Path):
     c = db.connect(cfg.db_path)
     try:
         db.set_settings(c, {"shares": ["Photos", "Backups", "Takeout", "Documents", "Music", "Media"],
-                            "takeout_paths": [str(mnt / "user/Takeout")],
+                            # No Takeout folder listed: the takeout-….zip is found by itself.
                             # The demo does not benchmark; keep its suggestion out of the README shots.
                             "bench_hint_dismissed": True})
     finally:

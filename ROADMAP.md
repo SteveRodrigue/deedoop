@@ -6,9 +6,7 @@ can change after testing on a real array. What has shipped is in
 
 ## Next
 
-- **Takeout auto-detect.** Setup would list "Possible Takeout folders found"
-  (folders holding `takeout-*.zip` or `Takeout/` trees) with an **Add** button
-  each, instead of adding them by hand. An idea, not decided yet.
+- Nothing planned right now. Ideas from testing on a real array land here.
 
 ## Later
 
