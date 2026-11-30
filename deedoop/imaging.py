@@ -202,7 +202,7 @@ def upright(im):
     Not ``ImageOps.exif_transpose``: that also rewrites the EXIF block, and a
     tag of an unexpected type (a resolution stored as raw bytes, seen in a
     Google Takeout photo) made it raise ``TypeError: bad operand type for
-    abs(): 'bytes'``, which lost the whole archive the photo was in (v0.22.1).
+    abs(): 'bytes'``, which lost the whole archive the photo was in (v0.24.1).
     Only the pixels are needed here."""
     try:
         orientation = im.getexif().get(0x0112)

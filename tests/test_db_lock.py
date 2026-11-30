@@ -1,4 +1,4 @@
-"""The index waits for the write lock instead of failing a scan (v0.22.1).
+"""The index waits for the write lock instead of failing a scan (v0.24.1).
 
 Steve's scan failed after 12 hours with "database is locked": with the index
 on an array disk, another disk's batch of results or a write-ahead log copy

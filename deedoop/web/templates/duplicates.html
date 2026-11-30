@@ -100,10 +100,12 @@
     {% if flt.method == "similar" %}{% if g.pending %}<a class="pill warn" href="/review">{{ g.pending }} to review</a>{% else %}<span class="pill ok">reviewed</span>{% endif %}{% endif %}
     {% if flt.method == "media_similar" %}{% if g.pending %}<a class="pill warn" href="/review?kind=media">{{ g.pending }} to review</a>{% else %}<span class="pill ok">reviewed</span>{% endif %}{% endif %}
     {% if gm %}<span class="pill warn">{{ gm | length }} marked</span>{% endif %}
+    {% if gm and ms | rejectattr("in_archive") | rejectattr("file_id", "in", gm) | list | length == 0 %}<span class="pill warn">no copy kept</span>{% endif %}
     <span class="path muted" title="{{ ms[0].user_path }}">{{ ms[0].user_path }}</span>
   </summary>
   <form id="keep-{{ g.id }}" method="post" action="/marks/group">{% include "_csrf.html" %}<input type="hidden" name="group_id" value="{{ g.id }}">
     <input type="hidden" name="back" value="{{ back }}"></form>
+  <form id="all-{{ g.id }}" method="post" action="/marks/group/{{ g.id }}/all">{% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}"></form>
   <form id="clear-{{ g.id }}" method="post" action="/marks/group/{{ g.id }}/clear">{% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}"></form>
   {% if media_grid %}
   <div class="media-grid">
@@ -179,6 +181,7 @@
   {% if ns.keep is not none %}
   <div class="row group-actions">
     <button form="keep-{{ g.id }}" class="small">Keep the selected copy, mark the others for removal</button>
+    <button form="all-{{ g.id }}" class="danger small" title="For files you want no copy of: every copy{{ ' outside archives' if ms | selectattr('in_archive') | list }} is marked and none is kept">Mark all for removal</button>
     {% if gm %}<button form="clear-{{ g.id }}" class="secondary small">Clear marks</button>{% endif %}
   </div>
   {% endif %}

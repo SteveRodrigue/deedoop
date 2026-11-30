@@ -20,6 +20,12 @@ Before touching a file deedoop checks, for every file:
   are decoded and compared again,
 * a move's destination is still free.
 
+You can also mark every copy of a file for removal ("Mark all for removal" in
+Duplicates, "Remove both" in Review) when you want none of them. Those marks
+have no kept copy (``keep_id`` NULL), so only the first check applies; the
+Changes screen says plainly that no copy will be kept, and quarantine still
+lets you undo it.
+
 Anything that fails a check is skipped with the reason, never forced.
 """
 
@@ -173,6 +179,26 @@ def mark_group(conn: sqlite3.Connection, group_id: int, keep_id: int) -> int:
         return _mark(conn, members, keeper, members[0]["method"])
 
 
+def mark_group_all(conn: sqlite3.Connection, group_id: int) -> int:
+    """Mark every loose copy in a group for removal, keeping none. Copies inside
+    archives cannot be removed on their own, so they stay."""
+    members = _members(conn, [group_id]).get(group_id, [])
+    if not members:
+        return 0
+    now = time.time()
+    method = members[0]["method"]
+    with db.Tx(conn):
+        conn.execute(f"DELETE FROM marks WHERE file_id IN ({','.join(str(m['id']) for m in members)})")
+        n = 0
+        for m in members:
+            if m["container_id"]:
+                continue
+            conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at) VALUES (?, NULL, ?, ?)",
+                         (m["id"], method, now))
+            n += 1
+    return n
+
+
 def unmark_group(conn: sqlite3.Connection, group_id: int) -> None:
     with db.Tx(conn):
         conn.execute("DELETE FROM marks WHERE file_id IN (SELECT file_id FROM group_members WHERE group_id = ?)",
@@ -200,24 +226,27 @@ def mark_groups(conn: sqlite3.Connection, group_ids: list[int], rule: str, text:
     return {"files": marked, "groups": kept, "left": left}
 
 
-def review_removals(conn: sqlite3.Connection, threshold: int) -> list[tuple[int, int]]:
-    """(remove, keep) pairs from "Keep left" / "Keep right" decisions in Review."""
+def review_removals(conn: sqlite3.Connection, threshold: int) -> list[tuple[int, int | None]]:
+    """(remove, keep) pairs from "Keep left" / "Keep right" decisions in Review,
+    and (remove, None) for both photos of a "Remove both" decision."""
     from .similar import PAIRS_WITH_DECISION
 
-    out = []
-    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b') "
+    out: list[tuple[int, int | None]] = []
+    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b', 'remove_both') "
                           "AND fa.state = 'present' AND fb.state = 'present'", {"t": threshold}):
-        if r["keep"] == r["ka"] and r["keep"] != r["kb"]:
+        if r["decision"] == "remove_both":
+            out += [(r["a"], None), (r["b"], None)]
+        elif r["keep"] == r["ka"] and r["keep"] != r["kb"]:
             out.append((r["b"], r["a"]))
         elif r["keep"] == r["kb"] and r["keep"] != r["ka"]:
             out.append((r["a"], r["b"]))
     return out
 
 
-def all_review_removals(conn: sqlite3.Connection, settings: dict, threshold: int) -> list[tuple[int, int, str]]:
+def all_review_removals(conn: sqlite3.Connection, settings: dict, threshold: int) -> list[tuple[int, int | None, str]]:
     """(remove, keep, method) from Review: similar photos and, with milestone 8,
     re-encoded songs and videos, each while its matching is on."""
-    out: list[tuple[int, int, str]] = []
+    out: list[tuple[int, int | None, str]] = []
     if settings.get("similar_matching"):
         out += [(rm, keep, "similar") for rm, keep in review_removals(conn, threshold)]
     from . import scanners
@@ -232,16 +261,22 @@ def all_review_removals(conn: sqlite3.Connection, settings: dict, threshold: int
 def mark_reviewed(conn: sqlite3.Connection, threshold: int, settings: dict | None = None) -> int:
     settings = settings or {"similar_matching": True}
     pairs = all_review_removals(conn, settings, threshold)
-    keepers = {k for _, k, _ in pairs}
+    keepers = {k for _, k, _ in pairs if k is not None}
+    kept_by = {rm: k for rm, k, _ in pairs if k is not None}
     now = time.time()
     n = 0
+    done: set[int] = set()
     with db.Tx(conn):
         for rm, keep, method in pairs:
-            if rm in keepers:
+            if rm in keepers or rm in done:
                 continue  # kept in another decision: never remove a copy you chose to keep
-            conn.execute("DELETE FROM marks WHERE file_id = ?", (keep,))
+            if keep is None and rm in kept_by:
+                continue  # "Keep left/right" elsewhere names a copy to keep for it: that mark wins
+            if keep is not None:
+                conn.execute("DELETE FROM marks WHERE file_id = ?", (keep,))
             conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, ?, ?)",
                          (rm, keep, method, now))
+            done.add(rm)
             n += 1
     return n
 
@@ -260,7 +295,7 @@ MARKED_SQL = """
            k.size AS keep_size, k.mtime_ns AS keep_mtime, k.dir AS keep_dir, k.name AS keep_name, k.dev AS keep_dev,
            k.state AS keep_state, kr.path AS keep_root, kr.user_path AS keep_user, kr.disk AS keep_disk
     FROM marks mk JOIN files f ON f.id = mk.file_id JOIN roots r ON r.id = f.root_id
-    JOIN files k ON k.id = mk.keep_id JOIN roots kr ON kr.id = k.root_id
+    LEFT JOIN files k ON k.id = mk.keep_id LEFT JOIN roots kr ON kr.id = k.root_id
 """
 
 
@@ -276,10 +311,11 @@ def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0) -> list[di
             "file_id": r["file_id"], "keep_id": r["keep_id"], "method": r["method"], "size": r["size"],
             "ext": r["ext"], "disk": r["disk"], "keep_disk": r["keep_disk"],
             "path": _join(r["root_path"], r["dir"], r["name"]), "user": _join(r["user_path"], r["dir"], r["name"]),
-            "keep_path": _join(r["keep_root"], r["keep_dir"], r["keep_name"]),
-            "keep_user": _join(r["keep_user"], r["keep_dir"], r["keep_name"]),
+            "keep_path": _join(r["keep_root"], r["keep_dir"], r["keep_name"]) if r["keep_id"] else "",
+            "keep_user": _join(r["keep_user"], r["keep_dir"], r["keep_name"]) if r["keep_id"] else "",
             "same_disk": r["dev"] == r["keep_dev"],
-            "ok": r["state"] == "present" and r["keep_state"] == "present",
+            # no copy kept ("Mark all for removal", "Remove both"): only this file must still be there
+            "ok": r["state"] == "present" and (r["keep_id"] is None or r["keep_state"] == "present"),
         })
     return out
 
@@ -288,10 +324,13 @@ def marks_summary(conn: sqlite3.Connection) -> dict:
     r = conn.execute("""SELECT COUNT(*) AS n, COALESCE(SUM(f.size), 0) AS bytes,
                                SUM(mk.method = 'exact') AS exact, SUM(mk.method = 'image') AS image,
                                SUM(mk.method = 'similar') AS similar, SUM(mk.method = 'media') AS media,
-                               SUM(mk.method = 'media_similar') AS media_similar
+                               SUM(mk.method = 'media_similar') AS media_similar,
+                               SUM(mk.keep_id IS NULL) AS no_keep,
+                               COALESCE(SUM(CASE WHEN mk.keep_id IS NULL THEN f.size END), 0) AS no_keep_bytes
                         FROM marks mk JOIN files f ON f.id = mk.file_id""").fetchone()
     return {"files": r["n"], "bytes": r["bytes"], "exact": r["exact"] or 0, "image": r["image"] or 0,
-            "similar": r["similar"] or 0, "media": r["media"] or 0, "media_similar": r["media_similar"] or 0}
+            "similar": r["similar"] or 0, "media": r["media"] or 0, "media_similar": r["media_similar"] or 0,
+            "no_keep": r["no_keep"] or 0, "no_keep_bytes": r["no_keep_bytes"] or 0}
 
 
 def marked_in_groups(conn: sqlite3.Connection, group_ids: list[int]) -> dict[int, set[int]]:
@@ -325,8 +364,9 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
         raise ChangeError("Unknown mode")
     if mode == "delete" and not db.get_settings(conn)["allow_direct_delete"]:
         raise ChangeError("Direct delete is turned off on the Setup screen.")
-    rows = conn.execute(MARKED_SQL + " WHERE f.state = 'present' AND k.state = 'present' "
-                        "AND f.container_id = 0 AND k.container_id = 0 ORDER BY f.size DESC, mk.file_id").fetchall()
+    rows = conn.execute(MARKED_SQL + " WHERE f.state = 'present' AND f.container_id = 0 "
+                        "AND (mk.keep_id IS NULL OR (k.state = 'present' AND k.container_id = 0)) "
+                        "ORDER BY f.size DESC, mk.file_id").fetchall()
     if file_ids is not None:
         wanted = set(file_ids)
         rows = [r for r in rows if r["file_id"] in wanted]
@@ -343,7 +383,8 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
             [(aid, i, r["file_id"], r["keep_id"], r["method"], _join(r["root_path"], r["dir"], r["name"]),
               _join(r["user_path"], r["dir"], r["name"]),
               "" if mode == "delete" else _qpath(r["root_path"], aid, r["dir"], r["name"]),
-              _join(r["keep_root"], r["keep_dir"], r["keep_name"]), r["size"], r["mtime_ns"], r["keep_size"],
+              _join(r["keep_root"], r["keep_dir"], r["keep_name"]) if r["keep_id"] else "", r["size"], r["mtime_ns"],
+              r["keep_size"],
               r["keep_mtime"]) for i, r in enumerate(rows)])
         conn.executemany("DELETE FROM marks WHERE file_id = ?", [(r["file_id"],) for r in rows])
         _enqueue(conn, aid, "action")
@@ -697,6 +738,20 @@ def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
     src, keep = item["src_path"], item["keep_path"]
     _inside(src, mnt)
     st = _matches(src, item["size"], item["mtime_ns"])
+    if item["keep_id"] is None:
+        # "Mark all for removal" / "Remove both": you chose to keep no copy, so
+        # there is nothing to compare with and nothing to link to.
+        if mode == "hardlink":
+            raise Skip("no copy is kept, so there is nothing to link to")
+        ctl.checkpoint()
+        if mode == "delete":
+            _unlink(src)
+            return {"note": "deleted; no copy kept"}
+        q = item["dst_path"]
+        _inside(q, mnt)
+        made = _makedirs(q)
+        _rename_noclobber(src, q)
+        return {"note": "no copy kept", "made_dirs": made}
     try:
         ks = _matches(keep, item["keep_size"], item["keep_mtime"])
     except Skip as e:

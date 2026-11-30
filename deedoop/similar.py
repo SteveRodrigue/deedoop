@@ -57,6 +57,7 @@ DECISIONS = {
     "keep_a": "Same photo, keep left",
     "keep_b": "Same photo, keep right",
     "both": "Same photo, keep both",
+    "remove_both": "Remove both photos",
     "not_dup": "Not the same photo",
     "later": "Decide later",
 }
