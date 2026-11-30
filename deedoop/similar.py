@@ -31,6 +31,7 @@ import itertools
 import sqlite3
 import time
 from collections import defaultdict
+from collections.abc import Callable
 
 import numpy as np
 
@@ -130,7 +131,8 @@ def _masks16(radius: int) -> list[int]:
     return out
 
 
-def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE,
+               on_round: Callable[[int, int], None] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """All index pairs ``i < j`` with Hamming distance at most ``max_distance``.
 
     ``hashes`` is a uint64 array. Returns (i, j, distance).
@@ -142,6 +144,7 @@ def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE) -> tuple[np
     radius = max_distance // _PARTS
     masks = _masks16(radius)
     found_i, found_j = [], []
+    rounds, done = _PARTS * len(masks), 0
     for part in range(_PARTS):
         seg = ((hashes >> np.uint64(16 * part)) & np.uint64(0xFFFF)).astype(np.int64)
         order = np.argsort(seg, kind="stable")
@@ -150,6 +153,9 @@ def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE) -> tuple[np
         bucket_start = np.cumsum(bucket_n) - bucket_n
         bucket_n[bucket_n > _MAX_BUCKET] = 0
         for m in masks:
+            done += 1
+            if on_round:
+                on_round(done, rounds)
             keys = seg ^ m
             left = bucket_start[keys]
             counts = bucket_n[keys]
@@ -179,14 +185,17 @@ def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE) -> tuple[np
     return pi, pj, _popcount64(hashes[pi] ^ hashes[pj])
 
 
-def rebuild_pairs(conn: sqlite3.Connection) -> int:
+def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None = None) -> int:
     """Recompute ``similar_pairs`` from the stored perceptual hashes.
 
     Pairs between two loose photos go to the review queue; pairs between a
     loose photo and an archive member feed the archive coverage report.
     Copies with the same image data are already exact or same-photo
-    duplicates and are left out.
+    duplicates and are left out. ``progress(step=, done=, todo=, unit=)``
+    hears how far it is, for the scan's status.
     """
+    say = progress or (lambda **kw: None)
+    say(step="loading the photos' fingerprints")
     rows = conn.execute(
         """SELECT f.id, f.container_id, f.dev, f.inode, p.value AS ph, d.value AS dh,
                   COALESCE(ie.value, b3.value) AS ident
@@ -209,7 +218,9 @@ def rebuild_pairs(conn: sqlite3.Connection) -> int:
         dh.append(int.from_bytes(r["dh"], "big"))
         ident.append(r["ident"])
     hashes = np.array(ph, dtype=np.uint64)
-    pi, pj, pd = near_pairs(hashes)
+    say(step=f"comparing {len(ids):,} photos", unit="steps", done=0, todo=1)
+    pi, pj, pd = near_pairs(hashes, on_round=lambda done, todo: say(done=done, todo=todo))
+    say(step="saving the pairs to review", todo=0, done=0)
     out = []
     for i, j, d in zip(pi.tolist(), pj.tolist(), pd.tolist(), strict=True):
         if not (loose[i] or loose[j]):

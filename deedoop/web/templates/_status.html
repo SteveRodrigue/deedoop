@@ -7,7 +7,7 @@
       <strong>{{ job_names.get(active.type, "Scan") }} #{{ active.id }}</strong>
       {% if active.state == "queued" and not live %}<span class="pill">queued</span>
       {% elif paused %}<span class="pill warn">paused</span>
-      {% else %}<span class="pill ok">running</span>{% endif %}
+      {% else %}<span class="pill ok"><span class="spinner" aria-hidden="true"></span>running</span>{% endif %}
       {% if pv.per_disk and pv.phase_hi != pv.phase_no %}· Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}
       {% elif pv.phase_no %}· Phase {{ pv.phase_no }} of {{ pv.phase_count }}: {{ pv.phase_name }}
       {% elif live.phase %}· {{ pv.phase_name }}{% endif %}
@@ -38,6 +38,8 @@
       · {{ pv.walked_bytes | bytes }} in {{ "{:,}".format(pv.walked_dirs) }} folders
     {% elif pv.unit == "bytes" %}
       {{ pv.pct }}% · {{ pv.done | bytes }} of {{ pv.todo | bytes }}
+    {% elif pv.unit == "steps" %}
+      {% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ pv.pct }}%{% if pv.elapsed %} · for {{ pv.elapsed }}{% endif %}
     {% else %}
       {{ pv.pct }}% · {{ "{:,}".format(pv.done) }} of {{ "{:,}".format(pv.todo) }} files
     {% endif %}
@@ -48,6 +50,10 @@
     {% if pv.last_took %}<span class="muted">· last scan: {{ pv.last_took }}</span>{% endif %}
     <span class="muted">this phase</span>
   </p>
+  {% elif live.disks and pv.elapsed %}
+  {# A phase with nothing to count, such as building the groups: a clock that moves, so it never looks stuck. #}
+  <p class="phase-progress small">{% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}
+    Working on it for {{ pv.elapsed }}{% if pv.last_took %} <span class="muted">· last scan: {{ pv.last_took }}</span>{% endif %}</p>
   {% endif %}
   {% if live.todo and not live.disks %}
   {% set pct = (100 * (live.done or 0) / live.todo) | round(1) %}
@@ -63,15 +69,19 @@
     {% for name in live.get("disks_order", live.disks.keys()) %}{% set d = live.disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}
       <tr>
         <td>{{ name }}</td>
-        <td><span class="pill {{ 'ok' if (dv and dv.busy) or d.state in ('walking','hashing','reading') }}">{{ d.state or "waiting" }}</span>
-          {% if dv and dv.busy and dv.phase_no %}<div class="muted small">Phase {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.catch_up %}, catch-up{% endif %}</div>{% endif %}</td>
+        <td><span class="pill {{ 'ok' if (dv and (dv.busy or dv.finding)) or d.state in ('walking','hashing','reading') }}">{% if dv and (dv.busy or dv.finding) and not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ d.state or "waiting" }}</span>
+          {% if dv and (dv.busy or dv.finding) and dv.phase_no %}<div class="muted small">Phase {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.finding %}: {{ dv.phase_name }}{% endif %}{% if dv.catch_up and not dv.finding %}, catch-up{% endif %}</div>{% endif %}</td>
         <td class="num hide-phone">{{ "{:,}".format(d.walked or 0) }}{% if d.walked_bytes %}<div class="muted small">{{ d.walked_bytes | bytes }}</div>{% endif %}</td>
         <td class="num hide-phone">{{ "{:,}".format(d.new or 0) }} / {{ "{:,}".format(d.changed or 0) }}</td>
         <td>
-          {% if dv and dv.busy and dv.phase == "walk" and dv.todo %}
+          {% if dv and dv.finding %}
+            <span class="muted small">Looking through the index{% if dv.finding_for %} for {{ dv.finding_for }}{% endif %}</span>
+          {% elif dv and dv.busy and dv.phase == "walk" and dv.todo %}
             <progress max="100" value="{{ dv.pct }}"></progress> {{ dv.pct }}% <span class="muted small">of the last scan's count</span>
           {% elif dv and dv.busy and dv.phase == "walk" %}
             {{ "{:,}".format(d.walked or 0) }} files so far
+          {% elif dv and dv.busy and not d.todo_files %}
+            <span class="muted small">Working</span>
           {% elif d.todo_files and (not dv or dv.busy) %}
             {% if d.todo_bytes %}
               {% set pct = (100 * (d.done_bytes or 0) / d.todo_bytes) | round(1) %}
@@ -83,6 +93,7 @@
           {% endif %}
           {% if dv and dv.busy and dv.eta %}<div class="muted small">{{ dv.eta }}{% if dv.rough %} (rough){% endif %}</div>
           {% elif dv and dv.busy and dv.last_took %}<div class="muted small">last scan: {{ dv.last_took }}</div>{% endif %}
+          {% if dv and dv.busy and dv.elapsed %}<div class="muted small">{{ dv.elapsed }} in this phase{% if dv.on_file %} · this file for {{ dv.on_file }}{% endif %}</div>{% endif %}
         </td>
         <td class="path tail hide-phone" title="{{ d.current }}"><bdi>{{ d.current | tail }}</bdi></td>
       </tr>

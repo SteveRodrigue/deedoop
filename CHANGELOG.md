@@ -33,6 +33,48 @@ Google Takeout downloads are found by themselves, and archives have one clear se
   for other folders of zip backups. Folders already listed there still work.
 - The Archives screen no longer asks for Takeout folders when nothing has been
   opened yet; it says that the next scan looks for them.
+## [0.15.1] - 2026-11-30
+
+Each disk moves on to its next phase on its own again ([#44](https://github.com/SteveRodrigue/deedoop/pull/44)).
+
+### Fixed
+
+- Before a phase, a disk looks through the index for the files that phase
+  reads. Since 0.13.4 one search served every disk, so a disk that had just
+  walked waited for the search another disk had started, then searched again,
+  while the other disks waited for a slot: it looked like every disk waited for
+  the last one. Now each disk searches for its own files and never waits for
+  another disk. Only the three hashes that compare files across disks (quick,
+  full and stream) still share one search, and a disk's own phase finishing no
+  longer makes the other disks search again.
+- The searches read the index in the order it is stored instead of hopping
+  around it by file size. On an index on an array disk, that turns minutes of
+  random reads into one pass; here they ran 2 to 8 times faster on a
+  1.9-million-file test index.
+- The dashboard counts (exact copies, same photo, reclaimable space) are worked
+  out again as soon as the scan has rebuilt the groups. They used to wait for
+  the end of the scan, so they showed 0 or old numbers while the scan was still
+  finding similar photos.
+
+### Changed
+
+- Every phase and every disk shows that it is working, so nothing looks
+  frozen:
+  - A disk looking through the index shows as working: a spinner, the phase
+    it is getting ready for, and how long it has been looking. It counts among
+    the disks working in the scan header and the status bar.
+  - The running pill and every working disk have a spinner (none while
+    paused).
+  - A working disk shows how long it has been in its phase and, once one file
+    takes more than 10 seconds (a big Takeout zip, a long video), how long it
+    has been on that file.
+  - Big archives fill the progress bar as they are read, not only when each one
+    ends.
+  - The phases that run once for the whole scan show their step and a clock:
+    building the groups (exact copies, photos, videos, music, archives),
+    finding similar photos (loading the fingerprints, then a percentage while
+    comparing them) and finding re-encoded songs and videos. The last scan's
+    time for the phase shows next to it.
 
 ## [0.15.0] - 2026-11-30
 

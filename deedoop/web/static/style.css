@@ -444,6 +444,7 @@ table.checks td:last-child { width: 1%; white-space: nowrap; }
 .spinner { flex: none; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent);
   border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.pill .spinner { display: inline-block; width: 8px; height: 8px; border-width: 2px; margin-right: 5px; vertical-align: -1px; }
 .counting { font-style: italic; }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-top-color: var(--accent); } }
 

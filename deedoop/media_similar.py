@@ -32,6 +32,7 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
+from collections.abc import Callable
 
 import numpy as np
 
@@ -102,8 +103,9 @@ def group(scan) -> dict:
         drop(conn)
         return {}
     if scan.pairs:
-        scan.ctx.status.set(phase="media_pairs")
-        rebuild_pairs(conn, on)
+        st = scan.ctx.status
+        st.set(phase="media_pairs")
+        rebuild_pairs(conn, on, progress=lambda **kw: st.set(**kw))
     res = rebuild_groups(conn)
     return {"media_similar_groups": res["groups"], "media_similar_wasted": res["wasted"]}
 
@@ -118,7 +120,7 @@ def drop(conn: sqlite3.Connection) -> None:
 # -- fingerprints ------------------------------------------------------------------------
 
 _LOOSE = """
-    FROM files f JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id
+    FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id
     WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND av.error IS NULL
 """
 
@@ -344,10 +346,14 @@ def video_pairs(items: list) -> list[tuple[int, int, float, float]]:
     return out
 
 
-def rebuild_pairs(conn: sqlite3.Connection, kinds: list[str]) -> int:
+def rebuild_pairs(conn: sqlite3.Connection, kinds: list[str], progress: Callable[..., None] | None = None) -> int:
+    say = progress or (lambda **kw: None)  # the step, for the scan's status
     rows: list[tuple] = []
     for kind in kinds:
+        noun = "songs" if kind == "audio" else "videos"
+        say(step=f"loading the {noun}' fingerprints")
         items = _items(conn, kind)
+        say(step=f"comparing {len(items):,} {noun}")
         found = audio_pairs(items) if kind == "audio" else video_pairs(items)
         rows += [(min(a, b), max(a, b), kind, s, o) for a, b, s, o in found]
     with db.Tx(conn):

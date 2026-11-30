@@ -139,11 +139,24 @@ class Status:
                 for d in self._data.get("disks", {}).values():  # the last phase's counts are not this one's
                     for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
                         d.pop(k, None)
+                # nor its step and count (a phase run for the whole scan, such as finding similar photos)
+                kw = {"step": "", "todo": 0, "done": 0, "unit": "", **kw}
             self._data.update(kw)
 
     def disk(self, name: str, **kw: Any) -> None:
         with self._lock:
-            self._data.setdefault("disks", {}).setdefault(name, {}).update(kw)
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            if kw.get("current") and kw["current"] != d.get("current") and self._data.get("started"):
+                d["current_since"] = self._active(time.time())  # "this file for 2 min" on a long one
+            d.update(kw)
+
+    def disk_finding(self, name: str, phase: str, phase_no: int) -> None:
+        """A disk looks through the index for the files its next phase reads.
+        On a big index that can take minutes, so it shows as work, with a clock."""
+        with self._lock:
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            d.update(state="finding files to read", finding=phase, finding_no=phase_no,
+                     finding_since=self._active(time.time()), busy=False, current="")
 
     def disk_phase(self, name: str, phase: str, **kw: Any) -> None:
         """A disk starts a phase of its own (the scan's job queue, see
@@ -153,7 +166,7 @@ class Status:
             d = self._data.setdefault("disks", {}).setdefault(name, {})
             for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
                 d.pop(k, None)
-            d.update(phase=phase, phase_active=self._active(now), busy=True, current="", **kw)
+            d.update(phase=phase, phase_active=self._active(now), busy=True, current="", finding="", **kw)
             self._disk_samples.pop(name, None)
 
     def disk_phase_done(self, name: str) -> float:
@@ -190,6 +203,11 @@ class Status:
                 self._data["paused_since"] = None
 
     # -- a job in its own process (worker.py) ---------------------------------------
+
+    def value(self, key: str) -> Any:
+        """One top-level value, without copying the whole tree."""
+        with self._lock:
+            return self._data.get(key)
 
     def raw(self) -> dict[str, Any]:
         """The progress tree as it is, for the web process's copy."""
@@ -360,6 +378,9 @@ def _eta(done: float, todo: float, spent: float, paused: bool) -> tuple[str, boo
     return "about " + fmt_seconds(spent * (1 - frac) / frac) + " left", frac < ETA_FIRM_FRACTION
 
 
+FILE_CLOCK_SECONDS = 10  # show how long the current file has taken from then on
+
+
 def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked: int = 0,
               last_took: float | None = None) -> dict:
     """One disk's own phase x of y, progress and ETA, in the scan's job queue."""
@@ -369,8 +390,20 @@ def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked
                            "catch_up": bool(d.get("catch_up")), "pct": None, "eta": "", "unit": "files",
                            "done": 0, "todo": 0, "rough": False,
                            "last_took": fmt_seconds(last_took) if last_took and last_took >= 1 else ""}
+    if d.get("finding") and not out["busy"]:
+        # Looking through the index for this phase's files: work too, with a clock.
+        f = d["finding"]
+        out.update(finding=True, phase=f, phase_name=phase_name(f), phase_no=d.get("finding_no") or 0,
+                   finding_for=fmt_seconds(active - d.get("finding_since", active)))
+        return out
     if not out["busy"]:
         return out
+    # Time in this phase, and on the current file once it takes a while: a disk
+    # that works on one big file (a 50 GB Takeout zip, a long video) still shows
+    # a clock that moves.
+    out["elapsed"] = fmt_seconds(active - d.get("phase_active", active))
+    if d.get("current") and (on := active - d.get("current_since", active)) >= FILE_CLOCK_SECONDS:
+        out["on_file"] = fmt_seconds(on)
     if phase == "walk":
         done, todo, out["rough"] = d.get("walked", 0), last_walked, True
         todo = todo if todo > done else 0
@@ -408,12 +441,13 @@ def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
     busy = [v for v in views.values() if v["busy"]]
     # From the earliest phase a disk still has to do to the furthest one a disk is in now.
     lo = min([p for p in pos if p < end] or [end])
-    hi = max([lo, *(v["phase_no"] - 1 for v in busy if v["phase_no"])])
+    working = [v for v in views.values() if v["busy"] or v.get("finding")]
+    hi = max([lo, *(v["phase_no"] - 1 for v in working if v["phase_no"])])
     phases = {v["phase"] for v in busy}
     out: dict[str, Any] = {"plan": [{"key": p, "name": phase_name(p)} for p in plan], "per_disk": True,
                            "phase_no": lo + 1, "phase_hi": hi + 1, "phase_count": len(plan),
                            "phase_name": "", "pct": None, "eta": "", "rough": False, "unit": "files",
-                           "done": 0, "todo": 0, "busy": len(busy), "disks": views, "last_took": "",
+                           "done": 0, "todo": 0, "busy": len(working), "disks": views, "last_took": "",
                            "walk": phases == {"walk"},
                            "rate_files": live.get("rate_files", 0.0), "rate_bytes": live.get("rate_bytes", 0.0)}
     if len(phases) == 1:
@@ -483,7 +517,10 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
         done, todo = sum(d.get("done_files", 0) for d in disks), sum(d.get("todo_files", 0) for d in disks)
     else:
         done, todo = live.get("done") or 0, live.get("todo") or 0
+        out["unit"] = live.get("unit") or "files"  # "steps": a share of the work, not files
     out["done"], out["todo"] = done, todo
+    if phase and phase != "done":
+        out["elapsed"] = fmt_seconds(live.get("active", 0.0) - live.get("phase_active", 0.0))
     if todo:
         frac = min(1.0, done / todo)
         out["pct"] = round(100 * frac, 1)

@@ -84,8 +84,11 @@ class _Entry:
 
 class Summaries:
     def __init__(self, db_path: Path | str, wait: float | None = None, running_every: float = RUNNING_EVERY,
-                 workers: int = WORKERS):
+                 workers: int = WORKERS, running_rev: Callable[[], Any] | None = None):
         self.db_path = db_path
+        # Changes when the running job rebuilt the groups: the counts are
+        # worked out again then, not up to an hour later at the end of the scan.
+        self.running_rev = running_rev
         self.wait = wait
         self.running_every = running_every
         self._boot = uuid.uuid4().hex[:8]  # a restart forgets which web changes were counted
@@ -115,6 +118,8 @@ class Summaries:
             took = self._mem.get(key).took if key in self._mem else 0.0
             every = max(self.running_every, 4 * took)
             sig += f":{int(time.time() // every)}"
+            if self.running_rev is not None:
+                sig += f":{self.running_rev()}"
         return sig
 
     def register(self, key: str, compute: Callable[[sqlite3.Connection], Any]) -> None:

@@ -316,3 +316,18 @@ def test_archive_pages(unraid, conn, takeout):
         # Browse lists loose files only
         r = client.get("/browse?loc=share:Backups&dir=Takeout")
         assert "laptop.tar.gz" in r.text and "IMG_0003" not in r.text
+
+
+def test_a_big_archive_reports_how_far_in_it_is(tmp_path):
+    # A 50 GB Takeout zip is one file for hours: the progress moves while it is read.
+    from deedoop.archives import read_archive
+    from deedoop.hashing import Expected
+
+    p = tmp_path / "takeout-001.zip"
+    p.write_bytes(make_zip({f"Takeout/f{i}.bin": os.urandom(1 << 20) for i in range(4)}))
+    st = p.stat()
+    seen: list[int] = []
+    members = read_archive(str(p), Expected(st.st_size, st.st_mtime_ns), on_position=seen.append)
+    assert len(members) == 4
+    assert len(seen) > 4 and seen == sorted(seen)  # moves forward, several times per member
+    assert 0 < seen[-1] <= st.st_size
