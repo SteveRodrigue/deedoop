@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.14.2] - 2026-11-30
 
-A second browser stays quick while a scan runs (#PR).
+A second browser stays quick while a scan runs ([#41](https://github.com/SteveRodrigue/deedoop/pull/41)).
 
 ### Fixed
 
