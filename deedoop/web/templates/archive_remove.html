@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% from "_toast.html" import toast %}
+{% block title %}Remove archives · deedoop{% endblock %}
+{% block toasts %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
+{% block content %}
+<section class="card">
+  <p class="small"><a href="/archives">← All archives</a></p>
+  <h2>Remove archives already on your disks</h2>
+  {% if not one %}
+  <nav class="tabs status-tabs">
+    {% for k, lbl in levels.items() if k == "exact" or similar_on %}
+    <a href="/archives/remove?level={{ k }}" class="{{ 'on' if level == k }}">{{ lbl }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  {% if level == "exact" %}
+  <p><span class="pill ok">100% exact</span> Every file inside has a byte-for-byte copy on your disks, outside any archive,
+    for example the folder you unzipped it into. Removing the archive loses nothing but the zip itself.</p>
+  {% if more_similar %}<p class="small muted">{{ more_similar }} more {{ "archive is" if more_similar == 1 else "archives are" }} on disk only
+    when similar photos count: see <a href="/archives/remove?level=similar">100% exact or similar</a>.</p>{% endif %}
+  {% else %}
+  <p><span class="pill dup">100% exact or similar</span> Every file inside is on your disks, but some only as the same photo with
+    other metadata or as a similar photo (recompressed or resized). Removing the archive removes those originals: the copy on
+    disk is the one you keep. Check them first on the archive's page under “Same photo on disk” and “Similar photo on disk”.</p>
+  {% endif %}
+  <p class="muted small">Google's JSON files inside a Takeout (dates, places, descriptions) are not counted. They go with
+    the archive. A Takeout is removed with all its parts, or not at all.</p>
+</section>
+
+{% if not gate.open %}
+<section class="card callout">
+  <h2>Changes are off</h2>
+  <p>deedoop only reads your disks right now.
+    {% if not gate.allowed %}Turn on <strong>Allow changes</strong> on the <a href="/setup#changes">Setup</a> screen.{% endif %}
+    {% if not gate.writable %}The container sees <span class="mono">/mnt</span> read-only: edit the container and set the
+      <span class="mono">/mnt</span> path to read/write.{% endif %}</p>
+</section>
+{% endif %}
+
+{% if active %}<section class="card">{% include "_status.html" %}</section>{% endif %}
+
+<section class="card {{ 'callout' if gate.open and sets }}">
+  {% if sets %}
+  <form method="post" action="/archives/remove">{% include "_csrf.html" %}
+    <input type="hidden" name="level" value="{{ level }}">
+    <input type="hidden" name="one" value="{{ one or 0 }}">
+    <table class="members">
+      <thead><tr><th>Archive</th><th class="num">Files</th><th class="num">Size</th></tr></thead>
+      {% for e in sets %}
+      <tr>
+        <td><a href="/archives/{{ e.id }}">{{ e.label }}</a>
+          {% if e.level == "exact" %}<span class="pill ok">100% exact</span>{% else %}<span class="pill dup">100% exact or similar</span>{% endif %}
+          {% if e.parts | length > 1 %}<span class="pill">{{ e.parts | length }} parts</span>{% endif %}
+          {% for p in e.parts %}<input type="hidden" name="file_id" value="{{ p.file_id }}">
+          <div class="path muted small" title="{{ p.path }}">{{ p.user }} · {{ p.disk }}</div>{% endfor %}
+          <div class="muted small">{% if e.image %}{{ "{:,}".format(e.image) }} same photo with other metadata. {% endif %}{% if e.similar %}{{ "{:,}".format(e.similar) }} similar photo. {% endif %}{% if e.json_files %}{{ "{:,}".format(e.json_files) }} JSON {{ "file goes" if e.json_files == 1 else "files go" }} with it.{% endif %}</div></td>
+        <td class="num">{{ "{:,}".format(e.members) }}</td>
+        <td class="num">{{ e.size | bytes }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div class="modes" style="margin-top:12px">
+      {% for k, v in modes.items() if k == "quarantine" or (k == "delete" and gate.direct_delete) %}
+      <label class="radio"><input type="radio" name="mode" value="{{ k }}" {{ "checked" if k == "quarantine" }}
+        data-change="confirm-delete"> {{ v }}</label>
+      {% endfor %}
+    </div>
+    <p id="confirm-delete" hidden><label>Type <strong>DELETE</strong> to confirm <input type="text" name="confirm" autocomplete="off" size="10"></label>
+      {% if needs_confirm %}<label>and your password <input type="password" name="password" autocomplete="current-password" maxlength="1024" size="16"></label>{% endif %}</p>
+    <p class="muted small">Just before each archive, deedoop checks again that it is unchanged since the scan and that every
+      file inside still has a copy on disk at this level, with the size and date of the scan. If one does not, that archive is
+      skipped and stays where it is.
+      {% if gate.quarantine_days %}Quarantined archives are deleted after {{ gate.quarantine_days }} days, and you can undo until then.{% else %}Quarantined archives stay until you empty the quarantine.{% endif %}</p>
+    <button {{ "disabled" if not gate.open or active }}>Remove {{ sets | length }} {{ "archive" if sets | length == 1 else "archives" }} ({{ total | bytes }})</button>
+    {% if active %}<span class="muted small">Wait for the current job to finish.</span>{% endif %}
+  </form>
+  {% else %}
+  <p class="muted">{% if one %}This archive is not fully on your disks at this level.{% else %}No archive is fully on your disks at this level.{% endif %}
+    {% if not similar_on and level == "exact" %}Similar photo matching is off, so only exact copies count.{% endif %}</p>
+  {% endif %}
+</section>
+{% endblock %}
