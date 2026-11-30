@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.17.0] - 2026-11-30
 
-Every video gets a thumbnail, even one the browser can't play ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+Every video gets a thumbnail, even one the browser can't play ([#46](https://github.com/SteveRodrigue/deedoop/pull/46)).
 
 ### Added
 
