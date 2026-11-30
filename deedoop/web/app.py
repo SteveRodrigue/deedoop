@@ -142,7 +142,7 @@ class ChangeCounter:
 
 
 def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start_worker: bool = True,
-               tls_info: TlsInfo | None = None) -> FastAPI:
+               tls_info: TlsInfo | None = None, warm_summaries: bool = True) -> FastAPI:
     cfg = cfg or load_config()
     db.init(cfg.db_path)
     # Thumbnails of photos with damaged EXIF made Pillow print warnings with no file
@@ -264,6 +264,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                          ("reviewed_removals", reviewed_removals)):
         sums.register(key, compute)
     worker.on_finished = sums.job_finished  # ready before anyone opens the page, and saved for a restart
+    if warm_summaries:
+        sums.warm()  # never saved yet (no job finished since 0.14.0): work them out now, not on the first visit
 
     def live_stats(c, snap: summaries_mod.Snap | None = None) -> tuple[summaries_mod.Snap, dict]:
         """The dashboard numbers with the index sizes, which are cheap and always current."""

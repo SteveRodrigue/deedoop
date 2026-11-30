@@ -149,3 +149,49 @@ def test_browse_lists_a_folder_once_until_a_job_changes_the_files(unraid, conn, 
     monkeypatch.setattr(queries, "CHILD_DIRS_SECONDS", 0.0)
     queries.child_dirs(conn, rid, "2014/")  # while it runs, read again every few minutes
     assert len(walks) == 3
+
+
+# -- the first count after an update --------------------------------------------------
+
+
+def test_summaries_never_saved_are_worked_out_and_saved_at_start(unraid, conn):
+    """Found live: after updating to 0.14.2 the Dashboard said "Counting" for
+    minutes, because no job had finished since summaries were kept (0.14.0),
+    so there was nothing saved to show. A start now works out and saves the
+    missing ones, in order, without waiting for a page or a job."""
+    _file(conn, _root(conn), "a.jpg")
+    s = summaries.Summaries(unraid.db_path, wait=0)
+    order = []
+    s.register("dashboard", lambda c: order.append("dashboard") or {"n": 1})
+    s.register("disks", lambda c: order.append("disks") or {"n": 2})
+    conn.execute("INSERT INTO summaries(key, sig, at, took, value) VALUES ('disks', 'x', 1, 0, '{}')")
+    s._save_all(only_missing=True).join(10)
+    assert order == ["dashboard"]  # only what was never saved
+    assert {r[0] for r in conn.execute("SELECT key FROM summaries")} == {"dashboard", "disks"}
+
+
+def test_nothing_to_warm_on_an_empty_index(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=0)
+    s.register("dashboard", lambda c: {"n": 1})
+    s._save_all(only_missing=True).join(10)
+    assert conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0] == 0
+
+
+def test_after_a_job_the_counts_are_saved_one_after_the_other_dashboard_first(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=0)
+    running, overlap, order = [], [], []
+
+    def compute(name):
+        def f(c):
+            overlap.append(len(running))
+            running.append(name)
+            time.sleep(0.05)
+            running.remove(name)
+            order.append(name)
+            return {}
+        return f
+
+    for k in ("dashboard", "disks", "checks"):
+        s.register(k, compute(k))
+    s._save_all(only_missing=False).join(10)
+    assert order == ["dashboard", "disks", "checks"] and max(overlap) == 0
