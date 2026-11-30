@@ -130,17 +130,48 @@ class Summaries:
     def job_finished(self) -> None:
         """A job ended (called by the worker after it recorded the outcome):
         work out every summary again now and save it for the next start."""
-        c = db.connect(self.db_path)
-        try:
-            with self._lock:
-                todo = list(self._computes.items())
-            for key, compute in todo:
-                sig = self.signature(c, key)
+        self._save_all(only_missing=False)
+
+    def warm(self) -> None:
+        """At start: work out and save the summaries that were never saved (an
+        index from before they were kept, or no job finished since), so this
+        is the only start that shows "Counting" for minutes."""
+        self._save_all(only_missing=True)
+
+    def _save_all(self, only_missing: bool) -> threading.Thread:
+        """In a thread of its own, one summary after the other in the order they
+        were registered (the Dashboard's first), each waiting for the last: the
+        one slot is free in between, so a page that needs another count is not
+        stuck behind all of them, and the worker can start its next job."""
+
+        def run() -> None:
+            c = db.connect(self.db_path)
+            try:
                 with self._lock:
-                    self._save.add(key)
-                self._refresh(key, compute, sig, True)
-        finally:
-            c.close()
+                    todo = list(self._computes.items())
+                saved: set[str] = set()
+                if only_missing:
+                    if c.execute("SELECT 1 FROM files LIMIT 1").fetchone() is None:
+                        return  # nothing indexed yet: every count is instant, nothing to keep
+                    try:
+                        saved = {r[0] for r in c.execute("SELECT key FROM summaries")}
+                    except sqlite3.OperationalError:
+                        pass
+                for key, compute in todo:
+                    if key in saved:
+                        continue
+                    sig = self.signature(c, key)
+                    with self._lock:
+                        self._save.add(key)
+                    self._refresh(key, compute, sig, True).wait()
+            except Exception:
+                log.exception("Could not work out the page summaries")
+            finally:
+                c.close()
+
+        t = threading.Thread(target=run, daemon=True, name="summaries-save")
+        t.start()
+        return t
 
     # -- reading ----------------------------------------------------------------------
 

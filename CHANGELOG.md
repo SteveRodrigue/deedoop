@@ -52,6 +52,27 @@ Each disk moves on to its next phase on its own again ([#44](https://github.com/
     comparing them) and finding re-encoded songs and videos. The last scan's
     time for the phase shows next to it.
 
+## [0.14.3] - 2026-11-30
+
+The first count after an update no longer waits for a visit ([#42](https://github.com/SteveRodrigue/deedoop/pull/42)).
+
+### Fixed
+
+- After updating to 0.14.2 the Dashboard said "Counting in the background" for
+  several minutes with every tile empty: no job had finished since 0.14.0, so
+  no counts had been saved to show while new ones were worked out. At start,
+  deedoop now works out and saves any count it has never saved, Dashboard
+  first, without waiting for a page or a scan. This happens once. After that,
+  every start shows the last numbers at once and refreshes them.
+- After a job, the counts are worked out one after the other in a fixed order
+  (Dashboard first), so a page that needs another count is never stuck behind
+  all of them.
+
+### Changed
+
+- While a page has no numbers at all yet, it says that the first count can
+  take a few minutes on a big index on an array disk.
+
 ## [0.14.2] - 2026-11-30
 
 A second browser stays quick while a scan runs ([#41](https://github.com/SteveRodrigue/deedoop/pull/41)).
