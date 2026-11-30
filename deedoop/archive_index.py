@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import time
 from collections import defaultdict
 
@@ -334,3 +335,120 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> 
                 (sum(counts.values()), counts["exact"], counts["image"], counts["similar"], counts["archive"],
                  counts["new"] + counts["unreadable"], new_bytes, aid),
             )
+
+
+# -- fully covered archives ------------------------------------------------------
+#
+# An archive whose every file is already on disk can be removed through the
+# Changes screen. Two levels, so you always know which one an archive reaches:
+#
+#   exact    every file has a byte-for-byte copy outside any archive
+#            (for example the folder you extracted the zip into);
+#   similar  every file is on disk as an exact copy, the same photo with other
+#            metadata, or a similar photo (recompressed or resized).
+#
+# Takeout JSON sidecars and small JSON files are not counted (as in the
+# coverage report); the removal screen says how many go with the archive.
+
+LEVELS = {
+    "exact": "100% exact",
+    "similar": "100% exact or similar",
+}
+LEVEL_STATUSES = {"exact": {"exact"}, "similar": {"exact", "image", "similar"}}
+
+
+def level_of(counts: dict, members: int, errors: int = 0) -> str | None:
+    """The best level an archive reaches from its member counts, or None."""
+    if not members or errors:
+        return None
+    if counts.get("exact", 0) == members:
+        return "exact"
+    if sum(counts.get(k, 0) for k in LEVEL_STATUSES["similar"]) == members:
+        return "similar"
+    return None
+
+
+def reaches(level: str | None, wanted: str) -> bool:
+    return level == "exact" or (level == "similar" and wanted == "similar")
+
+
+_LIVE_MEMBERS = """
+    SELECT m.id, m.dir, m.name, m.size, m.ext, hb.value AS hb, hi.value AS hi,
+           sj.file_id IS NOT NULL AS is_sidecar, {status} AS status
+    FROM files m
+    LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
+    LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
+    LEFT JOIN sidecar_json sj ON sj.file_id = m.id
+    WHERE (m.container_id = :top OR m.container_id IN (SELECT id FROM files WHERE container_id = :top))
+      AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id)
+"""
+
+
+def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None) -> dict:
+    """One archive file's coverage worked out from the index now (not the
+    saved counts): member statuses, its level, and the JSON files that are
+    not counted."""
+    a = conn.execute("SELECT error FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    counts: dict[str, int] = defaultdict(int)
+    members: list[sqlite3.Row] = []
+    json_files = 0
+    for r in conn.execute(_LIVE_MEMBERS.format(status=member_status_sql(":top", threshold)), {"top": file_id}):
+        if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
+            json_files += 1
+            continue
+        counts[r["status"]] += 1
+        members.append(r)
+    n = len(members)
+    errors = 1 if a is None or a["error"] else 0
+    return {"counts": dict(counts), "members": n, "rows": members, "json_files": json_files,
+            "level": level_of(counts, n, errors), "error": bool(errors)}
+
+
+def _loose_copies(conn: sqlite3.Connection, member: sqlite3.Row, status: str, threshold: int | None) -> list:
+    """Loose files that make ``member`` count as on disk, with their paths."""
+    base = """SELECT f.size, f.mtime_ns, f.dir, f.name, r.path AS root_path FROM files f JOIN roots r ON r.id = f.root_id
+              WHERE f.container_id = 0 AND f.state = 'present' AND r.enabled = 1 AND """
+    if status == "exact":
+        return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'blake3' AND value = ?)",
+                            (member["hb"],)).fetchall()
+    if status == "image":
+        return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'img_exact' AND value = ?)",
+                            (member["hi"],)).fetchall()
+    if status == "similar" and threshold is not None:
+        return conn.execute(base + """f.id IN (SELECT CASE WHEN sp.a = ? THEN sp.b ELSE sp.a END FROM similar_pairs sp
+                                               WHERE (sp.a = ? OR sp.b = ?) AND sp.pdist <= ?)""",
+                            (member["id"], member["id"], member["id"], int(threshold))).fetchall()
+    return []
+
+
+def _unchanged(r) -> bool:
+    path = f"{r['root_path']}/{r['dir']}/{r['name']}" if r["dir"] else f"{r['root_path']}/{r['name']}"
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == r["size"] and st.st_mtime_ns == r["mtime_ns"]
+
+
+def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, threshold: int | None,
+                     checkpoint=lambda: None, json_only_ok: bool = False) -> str | None:
+    """Checked again just before an archive is removed: the first member that
+    has no unchanged copy on disk at ``level``, as a reason, or None when
+    every member has one. Each copy is looked at on disk, not only in the
+    index: it must still be a regular file with the size and modified time
+    of the scan."""
+    cov = live_coverage(conn, file_id, threshold if level == "similar" else None)
+    if cov["error"]:
+        return "the archive could not be read completely"
+    if not cov["members"]:
+        # A Takeout part with only Google's JSON files goes with its set.
+        return None if json_only_ok and cov["json_files"] else "no files inside to compare"
+    allowed = LEVEL_STATUSES[level]
+    for m in cov["rows"]:
+        checkpoint()
+        where = f"{m['dir']}/{m['name']}" if m["dir"] else m["name"]
+        if m["status"] not in allowed:
+            return f"{where} is not on disk any more"
+        if not any(_unchanged(r) for r in _loose_copies(conn, m, m["status"], threshold)):
+            return f"{where}: its copy on disk changed or is gone"
+    return None

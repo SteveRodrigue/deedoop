@@ -39,7 +39,7 @@ from .. import (
     similar,
 )
 from .. import summaries as summaries_mod
-from ..archive_index import refresh_coverage
+from ..archive_index import LEVELS, level_of, refresh_coverage
 from ..archives import read_member_bytes
 from ..buildinfo import REPO_URL, build_info, build_label
 from ..categories import CATEGORIES
@@ -1165,6 +1165,78 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         finally:
             c.close()
 
+    def _archive_threshold(s: dict) -> int | None:
+        return threshold_of(s) if s["similar_matching"] and scanners.active(s, "photo") else None
+
+    def _archive_sets(rows: list[dict]) -> list[dict]:
+        """Parts of the same Takeout shown together on the removal screen."""
+        out: dict[str, dict] = {}
+        for r in rows:
+            key = r["takeout_set"] or f"file:{r['file_id']}"
+            e = out.setdefault(key, {"label": queries._set_label(r) if r["takeout_set"] else r["name"],
+                                     "id": r["file_id"], "parts": [], "size": 0, "members": 0, "json_files": 0,
+                                     "image": 0, "similar": 0, "level": "exact"})
+            e["parts"].append(r)
+            e["size"] += r["size"]
+            e["members"] += r["members"]
+            e["json_files"] += r["json_files"]
+            e["image"] += r["counts"].get("image", 0)
+            e["similar"] += r["counts"].get("similar", 0)
+            if r["members"] and r["level"] != "exact":
+                e["level"] = "similar"
+        return list(out.values())
+
+    @app.get("/archives/remove", response_class=HTMLResponse)
+    def archives_remove_page(request: Request, level: str = "", id: int = 0, error: str = ""):
+        """Confirm removing archives that are already fully on disk. Coverage is
+        worked out from the index now, not from the saved counts."""
+        c = conn()
+        try:
+            s = db.get_settings(c)
+            t = _archive_threshold(s)
+            ids = [p["file_id"] for p in queries.archive_parts(c, id)] if id else None
+            if level not in ("exact", "similar"):
+                level = "exact"
+                if ids and not changes.covered_archives(c, "exact", t, ids):
+                    level = "similar"
+            if level == "similar" and t is None:
+                level = "exact"
+            rows = changes.covered_archives(c, level, t, ids)
+            others = [] if level == "similar" or t is None else \
+                [r for r in changes.covered_archives(c, "similar", t, ids) if r["level"] != "exact"]
+            sets = _archive_sets(rows)
+            return render(request, "archive_remove.html", sets=sets, level=level, levels=LEVELS, one=id,
+                          similar_on=t is not None, more_similar=len(_archive_sets(others)) if others else 0,
+                          total=sum(e["size"] for e in sets), gate=changes.gate(c, cfg.mnt), modes=changes.MODES,
+                          error=error, **job_view(c))
+        finally:
+            c.close()
+
+    @app.post("/archives/remove")
+    def archives_remove(request: Request, level: str = Form("exact"),
+                        file_id: Annotated[list[int] | None, Form()] = None, one: int = Form(0),
+                        mode: str = Form("quarantine"), confirm: str = Form(""),
+                        password: Annotated[str, Form(max_length=auth.MAX_PASSWORD)] = ""):
+        back = f"/archives/remove?level={_q(level)}" + (f"&id={int(one)}" if one else "")
+        if mode == "delete" and confirm.strip().lower() != "delete":
+            return RedirectResponse(_with_msg(back, "Type DELETE to confirm a permanent delete", "error"),
+                                    status_code=303)
+        if not file_id:
+            return RedirectResponse(_with_msg(back, "Nothing to remove", "error"), status_code=303)
+        c = conn()
+        try:
+            if mode == "delete" and (err := _confirm(request, c, password)):
+                return RedirectResponse(_with_msg(back, err, "error"), status_code=303)
+            aid = changes.create_archive_removal(c, cfg.mnt, mode, level, _archive_threshold(db.get_settings(c)),
+                                                 file_id)
+            _who(request, c, aid)
+        except changes.ChangeError as e:
+            return RedirectResponse(_with_msg(back, str(e), "error"), status_code=303)
+        finally:
+            c.close()
+        worker.wake()
+        return RedirectResponse(f"/changes/{aid}", status_code=303)
+
     @app.get("/archives/{file_id}", response_class=HTMLResponse)
     def archive_page(request: Request, file_id: int, status: str = "new", album: str = "", page: Page = 1):
         c = conn()
@@ -1186,7 +1258,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         counts = {k: sum(1 for m in members if m["status"] == k) for k in queries.STATUSES}
         first = parts[0]
         label = queries._set_label(first) if first["takeout_set"] else first["name"]
-        return render(request, "archive.html", parts=parts, label=label, albums=queries.albums(members),
+        n = len(members)
+        on_disk = counts["exact"] + counts["image"] + counts["similar"]
+        level = level_of(counts, n, sum(1 for p in parts if p["error"]))
+        return render(request, "archive.html", parts=parts, level=level,
+                      exact_pct=100 * counts["exact"] // n if n else 0, any_pct=100 * on_disk // n if n else 0, label=label, albums=queries.albums(members),
                       shown=shown[(page - 1) * per_page:page * per_page], total_shown=len(shown), status=status,
                       album=album, counts=counts, statuses=queries.STATUSES, page=page, pages=pages,
                       file_id=file_id, total=len(members),
