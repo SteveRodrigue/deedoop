@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from deedoop import db
+from deedoop import db, writable
 from deedoop.config import AppConfig
 from deedoop.control import Control, Status
 from deedoop.engine import ScanContext, run_scan
@@ -82,3 +82,20 @@ def sign_in(client, cfg: AppConfig, password: str = TEST_PASSWORD) -> None:
     finally:
         c.close()
     client.headers["X-CSRF-Token"] = csrf
+
+
+def mountinfo(m, *rows):
+    """A fake /proc/self/mountinfo: ``rows`` are (path under m, "rw"/"ro", fstype)."""
+    lines = [f"{i} 1 0:{i} / {m}/{p}".rstrip("/") + f" {mode},relatime - {fs} src {mode}"
+             for i, (p, mode, fs) in enumerate(rows, 10)]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.fixture
+def mounts(monkeypatch):
+    """Set the mount table the app sees; cleared after the test."""
+    def use(text):
+        monkeypatch.setattr(writable, "read_mountinfo", lambda: text)
+        writable.forget()
+    yield use
+    writable.forget()

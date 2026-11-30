@@ -32,7 +32,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import db
+from . import db, writable
 from .queries import can_thumb
 
 TOKENS = {
@@ -199,7 +199,7 @@ def _numbered(name: str, n: int) -> str:
 
 def preview(conn: sqlite3.Connection, mnt: Path, rows: list[sqlite3.Row], rule: Rule) -> list[Item]:
     """Where every selected file would go, and what stands in the way."""
-    from .discovery import list_disks, list_shares
+    from .discovery import is_unraid, list_disks, list_shares
 
     disks = {d.name: d for d in list_disks(mnt)}
     shares = {s.name: s for s in list_shares(mnt, list(disks.values()))}
@@ -216,6 +216,29 @@ def preview(conn: sqlite3.Connection, mnt: Path, rows: list[sqlite3.Row], rule: 
                LIMIT 1""",
             (share, d, n),
         ).fetchone()
+
+    # A copy from another device goes to a disk path, never through /mnt/user:
+    # deedoop only changes files in its writable folders, and those are disk
+    # paths (writable.py). It picks the disk with the most free space among the
+    # writable ones that already hold the share, then any writable one.
+    wm = writable.current(mnt)
+    unraid = is_unraid(mnt)
+    copy_roots: dict[str, str] = {}
+
+    def copy_root(share: str) -> str:
+        if share not in copy_roots:
+            user_root = str(shares[share].user_path)
+            best = None
+            if unraid:
+                held = set(shares[share].disks)
+                for d in disks.values():
+                    if d.kind not in ("array", "pool") or not wm.writable(str(d.path / share)):
+                        continue
+                    key = (d.name in held, d.free)
+                    if best is None or key > best[0]:
+                        best = (key, str(d.path / share))
+            copy_roots[share] = best[1] if best else user_root
+        return copy_roots[share]
 
     b3 = {}
     if rows:
@@ -248,7 +271,7 @@ def preview(conn: sqlite3.Connection, mnt: Path, rows: list[sqlite3.Row], rule: 
         user_root = str(shares[share].user_path)
         same_disk = r["share"] is not None and r["disk"] in disks
         op = "move" if same_disk else "copy"
-        disk_root = str(disks[r["disk"]].path / share) if same_disk else user_root
+        disk_root = str(disks[r["disk"]].path / share) if same_disk else copy_root(share)
 
         if r["share"] == share and rel == rel_src:
             it.status, it.dst_user, it.dst_path = "in_place", it.src_user, it.src_path

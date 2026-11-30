@@ -101,7 +101,25 @@ def test_files_outside_the_shares_are_copied(conn, library):
     rid = conn.execute("SELECT id FROM roots WHERE share IS NULL").fetchone()[0]
     got = run(conn, m, "Photos/{year}/{name}", loc=f"root:{rid}")
     (e,) = got.values()
-    assert e.status == "copy" and e.dst_path == f"{m}/user/Photos/2021/e.jpg"
+    # Copied onto a writable disk that already holds the share, never through /mnt/user.
+    assert e.status == "copy" and e.dst_path == f"{m}/disk1/Photos/2021/e.jpg"
+    assert e.dst_user == f"{m}/user/Photos/2021/e.jpg"
+
+
+def test_copies_go_to_the_writable_disk(conn, library, monkeypatch):
+    from deedoop import writable
+
+    m = library
+    info = (f"1 0 0:1 / {m} ro,relatime - ext4 x ro\n"
+            f"2 1 0:2 / {m}/disk1 ro,relatime - xfs x ro\n"
+            f"3 1 0:3 / {m}/disk2 rw,relatime - xfs x rw\n"
+            f"4 1 0:4 / {m}/user rw,relatime - fuse.shfs shfs rw\n")
+    monkeypatch.setattr(writable, "read_mountinfo", lambda: info)
+    writable.forget()
+    rid = conn.execute("SELECT id FROM roots WHERE share IS NULL").fetchone()[0]
+    (e,) = run(conn, m, "Photos/{year}/{name}", loc=f"root:{rid}").values()
+    assert e.dst_path == f"{m}/disk2/Photos/2021/e.jpg"
+    writable.forget()
 
 
 def test_save_and_recheck(unraid, conn, library):

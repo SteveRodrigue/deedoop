@@ -1,13 +1,16 @@
 """Changes to your files (milestone 6): remove duplicates, apply plans, undo.
 
 Nothing here runs until you turn on "Allow changes" in Setup *and* the
-container sees ``/mnt`` read-write. Every change is confirmed on a screen
+container has at least one writable folder under ``/mnt`` (see
+``writable.py``: ``/mnt`` stays read-only and the admin adds read/write paths
+for chosen folders). Only files inside a writable folder are changed. Every change is confirmed on a screen
 first, runs as a job, and is written to a journal (``action_items``) so it
 can be checked and undone.
 
 Removals go to a quarantine by default: the file is renamed into
-``<root>/.deedoop-quarantine/<action>/…`` inside the same share folder on the
-same disk. That is a rename, so it is instant, copies nothing, and on Unraid it
+``<base>/.deedoop-quarantine/<action>/…``, where ``<base>`` is the share folder
+on the file's disk, or the writable folder when that is deeper, so the
+quarantine is always on the same disk and in the same mount. That is a rename, so it is instant, copies nothing, and on Unraid it
 creates no new share. Quarantined files are deleted after ``quarantine_days``
 or when you empty the quarantine. Direct delete is opt-in and cannot be undone.
 
@@ -37,7 +40,7 @@ from pathlib import Path
 
 import blake3
 
-from . import db, safepath
+from . import config, db, safepath, writable
 from .control import Control, Status, Stopped
 from .hashing import Expected, FileChanged, full_hash
 from .scanner import QUARANTINE_DIR
@@ -74,18 +77,17 @@ class ChangeError(RuntimeError):
 
 
 def mnt_writable(mnt: Path) -> bool:
-    """True when the container sees ``mnt`` read-write."""
-    try:
-        return not (os.statvfs(mnt).f_flag & os.ST_RDONLY) and os.access(mnt, os.W_OK)
-    except OSError:
-        return False
+    """True when the container has at least one writable folder under ``mnt``."""
+    return writable.current(mnt).any
 
 
 def gate(conn: sqlite3.Connection, mnt: Path) -> dict:
     s = db.get_settings(conn)
     rw = mnt_writable(mnt)
+    wm = writable.current(mnt)
     return {"allowed": bool(s["allow_changes"]), "writable": rw, "open": bool(s["allow_changes"]) and rw,
-            "direct_delete": bool(s["allow_direct_delete"]), "quarantine_days": int(s["quarantine_days"] or 0)}
+            "direct_delete": bool(s["allow_direct_delete"]), "quarantine_days": int(s["quarantine_days"] or 0),
+            "folders": wm.folders, "broad": rw and wm.broad, "where": wm}
 
 
 def require_open(conn: sqlite3.Connection, mnt: Path) -> None:
@@ -93,8 +95,8 @@ def require_open(conn: sqlite3.Connection, mnt: Path) -> None:
     if not g["allowed"]:
         raise ChangeError("Changes are turned off. Turn on “Allow changes” on the Setup screen.")
     if not g["writable"]:
-        raise ChangeError("/mnt is mounted read-only in the container. Change the /mnt path to read-write "
-                          "in the container settings, then try again.")
+        raise ChangeError("deedoop has no writable folder: /mnt is read-only in the container. Add a read/write "
+                          "path for the folders to clean (see Setup, Changes to your files), then try again.")
 
 
 # -- marks: what you chose to remove ------------------------------------------------
@@ -268,7 +270,10 @@ def _join(base: str, d: str, n: str) -> str:
     return f"{base}/{d}/{n}" if d else f"{base}/{n}"
 
 
-def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0) -> list[dict]:
+def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0,
+           wm: writable.WritableMap | None = None) -> list[dict]:
+    """The marked copies; with ``wm``, each says why it would be skipped ("" if not)."""
+    cache: dict = {}
     q = MARKED_SQL + " ORDER BY f.size DESC, mk.file_id" + (f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else "")
     out = []
     for r in conn.execute(q):
@@ -281,6 +286,8 @@ def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0) -> list[di
             "same_disk": r["dev"] == r["keep_dev"],
             "ok": r["state"] == "present" and r["keep_state"] == "present",
         })
+        if wm is not None:
+            out[-1]["why"] = removal_skip(wm, "quarantine", out[-1]["path"], out[-1]["keep_path"], cache)
     return out
 
 
@@ -309,8 +316,56 @@ def marked_in_groups(conn: sqlite3.Connection, group_ids: list[int]) -> dict[int
 # -- actions ------------------------------------------------------------------------
 
 
-def _qpath(root_path: str, action_id: int, d: str, n: str) -> str:
-    return _join(f"{root_path}/{QUARANTINE_DIR}/{action_id}", d, n)
+def _qpath(root_path: str, action_id: int, d: str, n: str, wm: writable.WritableMap | None = None) -> str:
+    """Where a file goes in the quarantine: under the share folder on its disk,
+    or under the writable folder when that is deeper (a subfolder was made
+    writable), so the move is always a rename inside one mount (SC2)."""
+    base = root_path
+    if wm is not None:
+        folder = wm.folder_of(_join(root_path, d, n))
+        if folder and len(folder) > len(root_path) and folder.startswith(root_path.rstrip("/") + "/"):
+            base = folder
+            d = _join(root_path, d, n)[len(folder) + 1:].rpartition("/")[0]
+    return _join(f"{base}/{QUARANTINE_DIR}/{action_id}", d, n)
+
+
+def _parent_writable(path: str, cache: dict) -> bool:
+    d = os.path.dirname(path)
+    if d not in cache:
+        cache[d] = os.access(d, os.W_OK | os.X_OK)
+    return cache[d]
+
+
+SKIP_OUTSIDE = "outside the writable folders"
+SKIP_HARDLINK = "a hardlink needs the kept copy in the same writable folder"
+SKIP_PERMS = "its folder is not writable by deedoop's user (nobody, 99:100)"
+
+
+def removal_skip(wm: writable.WritableMap, mode: str, src: str, keep: str, cache: dict | None = None) -> str:
+    """Why a marked copy cannot be removed in ``mode``, or "" when it can."""
+    if not wm.writable(src):
+        return SKIP_OUTSIDE
+    if mode == "hardlink" and not wm.same_folder(src, keep):
+        return SKIP_HARDLINK
+    if not _parent_writable(src, {} if cache is None else cache):
+        return SKIP_PERMS
+    return ""
+
+
+def removal_preview(conn: sqlite3.Connection, mnt: Path, mode: str = "quarantine") -> dict:
+    """What a removal in ``mode`` would skip before it starts, by reason."""
+    wm = writable.current(mnt)
+    cache: dict = {}
+    skips: dict[str, list] = {}
+    n = 0
+    for r in conn.execute(MARKED_SQL + " WHERE f.state = 'present' AND f.container_id = 0"):
+        n += 1
+        why = removal_skip(wm, mode, _join(r["root_path"], r["dir"], r["name"]),
+                           _join(r["keep_root"], r["keep_dir"], r["keep_name"]), cache)
+        if why:
+            skips.setdefault(why, []).append(r["size"])
+    return {"files": n, "skips": {k: {"files": len(v), "bytes": sum(v)} for k, v in skips.items()},
+            "skipped": sum(len(v) for v in skips.values())}
 
 
 def _new_action(conn, kind: str, mode: str, label: str, plan_id: int | None = None) -> int:
@@ -334,6 +389,20 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
     rows = [r for r in rows if r["keep_id"] not in removing]  # never remove a kept copy
     if not rows:
         raise ChangeError("Nothing is marked for removal.")
+    # Only copies inside a writable folder; the rest stay marked (SC2).
+    wm, cache, left = writable.current(mnt), {}, {}
+    ok = []
+    for r in rows:
+        why = removal_skip(wm, mode, _join(r["root_path"], r["dir"], r["name"]),
+                           _join(r["keep_root"], r["keep_dir"], r["keep_name"]), cache)
+        if why:
+            left[why] = left.get(why, 0) + 1
+        else:
+            ok.append(r)
+    if not ok:
+        raise ChangeError("None of the marked copies can be changed: " +
+                          "; ".join(f"{n:,} {why}" for why, n in left.items()) + ".")
+    rows = ok
     n = len(rows)
     with db.Tx(conn):
         aid = _new_action(conn, "remove", mode, f"Remove {n:,} {'copy' if n == 1 else 'copies'}")
@@ -342,7 +411,7 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
                    keep_path, size, mtime_ns, keep_size, keep_mtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [(aid, i, r["file_id"], r["keep_id"], r["method"], _join(r["root_path"], r["dir"], r["name"]),
               _join(r["user_path"], r["dir"], r["name"]),
-              "" if mode == "delete" else _qpath(r["root_path"], aid, r["dir"], r["name"]),
+              "" if mode == "delete" else _qpath(r["root_path"], aid, r["dir"], r["name"], wm),
               _join(r["keep_root"], r["keep_dir"], r["keep_name"]), r["size"], r["mtime_ns"], r["keep_size"],
               r["keep_mtime"]) for i, r in enumerate(rows)])
         conn.executemany("DELETE FROM marks WHERE file_id = ?", [(r["file_id"],) for r in rows])
@@ -366,13 +435,23 @@ def create_move(conn: sqlite3.Connection, mnt: Path, plan_id: int) -> int:
            ORDER BY pi.src_user""", (plan_id,)).fetchall()
     if not rows:
         raise ChangeError("Nothing in this plan can be moved: no file would move, or all of them changed.")
+    # Both ends must be in a writable folder; between two folders (two mounts,
+    # even on one disk) a rename is impossible, so the file is copied (SC2).
+    wm = writable.current(mnt)
+    rows = [dict(r) for r in rows if wm.writable(r["src_path"]) and wm.writable(r["dst_path"])]
+    if not rows:
+        raise ChangeError("Nothing in this plan can be moved: the files or their destinations are outside the "
+                          "writable folders.")
+    for r in rows:
+        if r["status"] != "copy" and not wm.same_folder(r["src_path"], r["dst_path"]):
+            r["status"] = "copy"
     with db.Tx(conn):
         aid = _new_action(conn, "move", "move", f"Apply plan “{p['name']}”", plan_id)
         conn.executemany(
             """INSERT INTO action_items(action_id, seq, file_id, src_path, src_user, dst_path, dst_user, quarantine,
                    size, mtime_ns, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [(aid, i, r["file_id"], r["src_path"], r["src_user"], r["dst_path"], r["dst_user"],
-              _qpath(r["root_path"], aid, r["dir"], r["name"]) if r["status"] == "copy" else "",
+              _qpath(r["root_path"], aid, r["dir"], r["name"], wm) if r["status"] == "copy" else "",
               r["size"], r["mtime_ns"], "copy" if r["status"] == "copy" else "") for i, r in enumerate(rows)])
         _enqueue(conn, aid, "action")
     return aid
@@ -523,7 +602,7 @@ def _makedirs(path: str) -> list[str]:
         missing.append(d)
         d = os.path.dirname(d)
     for m in reversed(missing):
-        _fs(safepath.mkdir, m)
+        _fs(safepath.mkdir, m, config.folder_mode())
         made.append(m)
     return made
 
@@ -587,9 +666,15 @@ def _verify_same(item: sqlite3.Row, ctl: Control) -> None:
     # the checks above (unchanged, kept copy present) still apply.
 
 
+def _writable(path: str, mnt: Path) -> None:
+    if not writable.current(mnt).writable(path):
+        raise Skip(SKIP_OUTSIDE)
+
+
 def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
     src, keep = item["src_path"], item["keep_path"]
     _inside(src, mnt)
+    _writable(src, mnt)
     st = _matches(src, item["size"], item["mtime_ns"])
     try:
         ks = _matches(keep, item["keep_size"], item["keep_mtime"])
@@ -602,6 +687,8 @@ def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
             raise Skip("only exact copies can become hardlinks")
         if st.st_dev != ks.st_dev:
             raise Skip("on another disk: a hardlink needs both copies on the same disk")
+        if not writable.current(mnt).same_folder(src, keep):
+            raise Skip(SKIP_HARDLINK)
     _verify_same(item, ctl)
     ctl.checkpoint()
     if mode == "delete":
@@ -609,6 +696,8 @@ def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
         return {"note": "deleted"}
     q = item["dst_path"]
     _inside(q, mnt)
+    if not writable.current(mnt).same_folder(src, q):
+        raise Skip("the quarantine is not in the same writable folder")
     made = _makedirs(q)
     _rename_noclobber(src, q)
     if mode == "hardlink":
@@ -654,6 +743,8 @@ def _move(item: sqlite3.Row, mnt: Path, ctl: Control) -> dict:
     src, dst = item["src_path"], item["dst_path"]
     _inside(src, mnt)
     _inside(dst, mnt)
+    _writable(src, mnt)
+    _writable(dst, mnt)
     _matches(src, item["size"], item["mtime_ns"])
     if os.path.lexists(dst) or (item["dst_user"] and os.path.lexists(item["dst_user"])):
         raise Skip("something is already at the destination")
@@ -841,6 +932,7 @@ def run_undo(ctx: RunContext) -> dict:
 def _undo_item(a, it, mnt: Path) -> None:
     src = it["src_path"]
     _inside(src, mnt)
+    _writable(src, mnt)
     if a["kind"] == "move":
         dst = it["dst_path"]
         _matches(dst, it["size"], it["mtime_ns"])
@@ -889,6 +981,8 @@ def run_purge(ctx: RunContext) -> dict:
             if not q or f"/{QUARANTINE_DIR}/{a['id']}/" not in q:
                 continue
             _inside(q, ctx.mnt)
+            if not writable.current(ctx.mnt).writable(q):
+                continue  # its folder is no longer writable: left for a later purge
             try:
                 _unlink(q, missing_ok=True)
             except Skip:

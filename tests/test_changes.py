@@ -177,11 +177,13 @@ def test_apply_plan_and_undo(unraid, conn):
 
     aid = changes.create_move(conn, m, pids[1])  # another device: copied, checked, original quarantined
     assert run(unraid, aid)["done"] == 1
-    assert (m / f"user/Photos/{year}/e.jpg").read_bytes() == b"e" * 3000
+    # Onto a writable disk that holds the share, never through /mnt/user (writable.py).
+    assert (m / f"disk1/Photos/{year}/e.jpg").read_bytes() == b"e" * 3000
+    assert not (m / f"user/Photos/{year}/e.jpg").exists()
     assert not (m / "disks/usb/Backup/e.jpg").exists()
     assert (m / f"disks/usb/Backup/.deedoop-quarantine/{aid}/e.jpg").exists()
     run(unraid, aid, changes.run_undo)
-    assert (m / "disks/usb/Backup/e.jpg").exists() and not (m / f"user/Photos/{year}/e.jpg").exists()
+    assert (m / "disks/usb/Backup/e.jpg").exists() and not (m / f"disk1/Photos/{year}/e.jpg").exists()
 
 
 def test_destination_taken_at_apply_time(unraid, conn):
@@ -216,7 +218,7 @@ def test_pages(unraid, conn, dups):
         r = client.post("/changes/remove", data={"mode": "quarantine"})
         assert "turned off" in r.text
         r = client.post("/setup/changes", data={"allow_changes": "1", "quarantine_days": "7"})
-        assert "read-write" in r.text and "changes allowed" in r.text
+        assert "writable</span>" in r.text and "changes allowed" in r.text
         r = client.post("/changes/remove", data={"mode": "delete"})
         assert "Type DELETE" in r.text
         r = client.post("/changes/remove", data={"mode": "quarantine"})
