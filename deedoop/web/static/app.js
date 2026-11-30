@@ -150,3 +150,14 @@ document.addEventListener("submit", function (ev) { deedoopRememberScroll(ev.tar
     region.querySelectorAll("[data-toast]").forEach(close);
   });
 })();
+
+// A video the browser refuses (an unsupported codec in a known container):
+// hide the broken player and show the still frame and note kept beside it.
+document.addEventListener("error", function (ev) {
+  var v = ev.target;
+  if (!v || v.tagName !== "VIDEO" || !v.getAttribute("data-fallback")) return;
+  var still = document.getElementById(v.getAttribute("data-fallback"));
+  if (!still) return;
+  v.hidden = true;
+  still.hidden = false;
+}, true);

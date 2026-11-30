@@ -41,6 +41,26 @@ log = logging.getLogger("deedoop.av")
 VIDEO_EXTS = frozenset(exts_for("video"))
 AUDIO_EXTS = frozenset(exts_for("audio"))
 
+# What a browser can play: the type sent with the file, by extension. AVI, WMV,
+# FLV, MPEG-2 and the like are not listed, so they get a still frame instead.
+PLAYABLE = {
+    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "flac": "audio/flac", "wav": "audio/wav",
+    "ogg": "audio/ogg", "opus": "audio/ogg", "oga": "audio/ogg", "webm": "video/webm", "mp4": "video/mp4",
+    "m4v": "video/mp4", "mov": "video/quicktime", "mkv": "video/x-matroska",
+}
+# Video codecs browsers decode (ffprobe names). An .mp4 or .mov holding DivX or
+# Xvid (mpeg4), MJPEG, ProRes or MPEG-2 does not play, even though its type does.
+BROWSER_VIDEO_CODECS = frozenset({"h264", "hevc", "vp8", "vp9", "av1", "theora"})
+
+
+def plays_in_browser(ext: str | None, vcodec: str | None = None) -> bool:
+    """Whether a browser can likely play this file: its type is one browsers
+    know and, for a video whose codec is known, the codec too. The page still
+    falls back to the still frame when the browser refuses it."""
+    if not ext or ext.lower() not in PLAYABLE:
+        return False
+    return not (vcodec and ext.lower() in VIDEO_EXTS and vcodec.lower() not in BROWSER_VIDEO_CODECS)
+
 # Demuxers allowed to open a file. Ordinary media only: no hls, concat, image2,
 # subtitles or other formats that refer to further files or URLs.
 FORMATS = ",".join([
@@ -266,7 +286,8 @@ def video_frame(path: str, t: float) -> bytes:
 
 
 def poster(path: str, t: float, width: int = 640) -> bytes:
-    """A JPEG of the frame near ``t`` seconds, ``width`` pixels wide."""
+    """A JPEG of the frame near ``t`` seconds, ``width`` pixels wide. Works for
+    any video ffmpeg can decode, including ones a browser cannot play."""
     args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *_seek(t), *_input_args(path),
             "-map", "0:V:0", "-frames:v", "1", "-vf", f"scale={int(width)}:-2", "-q:v", "4",
             "-f", "image2pipe", "-c:v", "mjpeg", "-"]

@@ -6,7 +6,13 @@
   <p class="muted small" style="overflow-wrap:anywhere">{{ f.user_path }}</p>
   <div class="cols">
     <div>
-      {% if f.thumb %}<img class="thumb l" src="/thumb/{{ f.id }}?s=640" alt="Preview of {{ f.name }}">
+      {% if f.video and f.thumb %}
+        {% if f.plays %}<video class="player" controls preload="metadata" poster="/poster/{{ f.id }}" src="/media/{{ f.id }}" data-fallback="still-{{ f.id }}"></video>
+        <div id="still-{{ f.id }}" hidden>{% endif %}
+        <img class="thumb l poster" src="/poster/{{ f.id }}" alt="A frame from {{ f.name }}"{{ " loading=lazy" if f.plays }}>
+        <p class="muted small">Can't play in the browser{% if f.av and f.av.vcodec %} ({{ f.av.vcodec }} video){% endif %}. This is a frame from the video.</p>
+        {% if f.plays %}</div>{% endif %}
+      {% elif f.thumb %}<img class="thumb l" src="/thumb/{{ f.id }}?s=640" alt="Preview of {{ f.name }}">
       {% elif f.playable and f.av and not f.av.error %}
         {% if f.av.kind == "video" %}<video class="player" controls preload="metadata" src="/media/{{ f.id }}"></video>
         {% else %}<audio class="player" controls preload="none" src="/media/{{ f.id }}"></audio>{% endif %}

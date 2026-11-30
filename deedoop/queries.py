@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archives import archive_kind
+from .av import VIDEO_EXTS, plays_in_browser
 from .categories import category
 from .imaging import THUMB_EXTS
 from .scanners import METHOD_LABELS
@@ -177,6 +178,11 @@ def rel_path(r) -> str:
 
 
 def can_thumb(r) -> bool:
+    """Whether /thumb can show this file: photos (loose or in a top-level zip)
+    and loose videos, from a frame ffmpeg takes, whether or not a browser can
+    play them. Videos inside archives are never extracted (SC4)."""
+    if r["ext"] in VIDEO_EXTS:
+        return not r["container_id"]
     if r["ext"] not in THUMB_EXTS:
         return False
     if not r["container_id"]:
@@ -768,6 +774,8 @@ def _file_view(r: sqlite3.Row) -> dict:
         "in_group": bool(r["in_group"]), "artist": r["artist"], "album": r["album"], "title": r["title"],
         "track": r["track"], "codecs": " + ".join(c for c in (r["vcodec"], r["acodec"]) if c) or None,
         "av_kind": r["av_kind"], "playable": r["container_id"] == 0 and category(r["ext"]) in ("audio", "video"),
+        "video": r["ext"] in VIDEO_EXTS,
+        "plays": r["container_id"] == 0 and plays_in_browser(r["ext"], r["vcodec"]),
     }
 
 
