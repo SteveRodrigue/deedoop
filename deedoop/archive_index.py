@@ -81,16 +81,23 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
     st, control = ctx.status, ctx.control
     conn = db.connect(ctx.db_path)
     st.disk(disk, state="opening archives")
+    base = 0  # bytes of the archives already read
     try:
         for row in rows:
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             st.disk(disk, current=path)
             error = None
+            size = row["size"]
+
+            def at(pos: int, base: int = base, size: int = size) -> None:  # a 50 GB Takeout zip moves too
+                st.disk(disk, done_bytes=base + min(max(pos, 0), size))
+
             try:
-                members = read_archive(path, Expected(row["size"], row["mtime_ns"]), control.checkpoint)
+                members = read_archive(path, Expected(row["size"], row["mtime_ns"]), control.checkpoint, at)
             except FileChanged:
-                st.add(disk, "done_bytes", row["size"])
+                base += size
+                st.disk(disk, done_bytes=base)
                 continue  # the next scan will see the change
             except ArchiveTooLarge as e:
                 members, error = [], str(e)
@@ -99,7 +106,8 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             if error:
                 st.log("warn", f"{path}: {error}")
             store_archive(conn, row, members, ctx.job_id, error)
-            st.add(disk, "done_bytes", row["size"])
+            base += size
+            st.disk(disk, done_bytes=base)
             st.add(disk, "done_files", 1)
         st.disk(disk, state="done", current="")
     finally:

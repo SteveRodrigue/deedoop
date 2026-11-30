@@ -305,8 +305,11 @@ def iter_members(fileobj, kind: str, depth: int = 0, checkpoint: Callable | None
         raise ValueError(kind)
 
 
-def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None) -> list[Member]:
-    """Index every member of the archive at ``path`` (read-only)."""
+def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
+                 on_position: Callable[[int], None] | None = None) -> list[Member]:
+    """Index every member of the archive at ``path`` (read-only).
+    ``on_position(bytes)`` hears how far into the file the reading is, for the
+    progress of a big archive."""
     kind = archive_kind(os.path.basename(path))
     if kind is None:
         raise ValueError(f"not an archive: {path}")
@@ -315,7 +318,13 @@ def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None) -
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns or not stat.S_ISREG(st.st_mode):
             raise FileChanged()
-        members = list(iter_members(f, kind, 0, checkpoint, Budget(st.st_size)))
+        step = checkpoint
+        if on_position is not None:
+            def step() -> None:  # called between chunks: say where in the file we are
+                if checkpoint:
+                    checkpoint()
+                on_position(f.tell())
+        members = list(iter_members(f, kind, 0, step, Budget(st.st_size)))
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
             raise FileChanged()

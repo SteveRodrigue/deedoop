@@ -256,3 +256,55 @@ def test_stop_interrupts_a_long_candidate_query(tmp_path):
     with pytest.raises(Stopped):
         engine.run_queue(scan, steps)
     assert time.monotonic() - t0 < 10
+
+
+def test_a_busy_disk_shows_a_clock_that_moves(monkeypatch):
+    # One long file (a big zip, a long video) must not look frozen: time in the
+    # phase, and on the current file once it takes a while.
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "archives", "group"])
+    st.set(phase="walk")
+    st.disk("disk1", pos=1)
+    st.disk_phase("disk1", "archives", todo_files=1, todo_bytes=10)
+    st.disk("disk1", current="/mnt/disk1/takeout-001.zip")
+    clock[0] += 5
+    d1 = progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+    assert d1["elapsed"] == "5 s" and "on_file" not in d1  # a quick file shows no file clock
+    clock[0] += 120
+    st.disk("disk1", current="/mnt/disk1/takeout-001.zip")  # the same file again keeps its clock
+    d1 = progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+    assert d1["elapsed"] == "2 min" and d1["on_file"] == "2 min"
+    st.disk("disk1", current="/mnt/disk1/takeout-002.zip")
+    assert "on_file" not in progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+
+
+def test_a_phase_with_nothing_to_count_shows_its_time(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(plan=["walk", "group"])
+    st.set(phase="group")
+    clock[0] += 90
+    v = progress_view(st.snapshot(), clock[0], last_times={"group": 600})
+    assert v["pct"] is None and v["elapsed"] == "1 min" and v["last_took"] == "10 min"
+
+
+def test_finding_similar_photos_shows_its_step_and_progress(monkeypatch):
+    # The last phase runs for the whole scan: its step and share of the work
+    # show, and a new phase starts with neither.
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(plan=["walk", "group"])
+    st.set(phase="similar")
+    st.set(step="comparing 678,400 photos", unit="steps", done=3, todo=12)
+    v = progress_view(st.snapshot(), clock[0])
+    assert (v["phase_no"], v["unit"], v["pct"]) == (2, "steps", 25.0)
+    st.set(phase="media_pairs")
+    live = st.snapshot()
+    assert (live["step"], live["todo"], live["unit"]) == ("", 0, "")

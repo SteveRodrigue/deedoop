@@ -405,14 +405,21 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
     scan = scan or Scan(ScanContext(Path(), Path(), 0, Control(), Status()), conn, settings, [],
                         max(1, int(settings["min_size"])))
     scan.pairs = pairs
+    st = scan.ctx.status
+    st.set(step="exact copies")
     summary = rebuild_exact_groups(conn, scan.min_size, members=scanners.active(settings, "archive"))
+    # The pages count the groups again now, not when the whole scan ends: the
+    # later steps (similar photos, re-encoded songs) can take a while (summaries.py).
+    st.set(groups_built=time.time())
     on = scanners.active_keys(settings)
     for key, s in scanners.REGISTRY.items():
         if key not in on and s.drop:
             scanners.hook(s.drop)(scan)
     for key in on:
         if scanners.REGISTRY[key].group:
+            st.set(step=scanners.REGISTRY[key].label.lower())
             summary.update(scanners.hook(scanners.REGISTRY[key].group)(scan) or {})
+            st.set(groups_built=time.time())
     methods = scanners.methods(settings)
     with db.Tx(conn):
         conn.execute(f"DELETE FROM marks WHERE method NOT IN ({','.join('?' * len(methods))})", methods)
@@ -451,8 +458,9 @@ def photo_group(scan: Scan) -> dict:
     summary.update({"image_groups": img["groups"], "image_wasted": img["wasted"]})
     if settings["similar_matching"]:
         if scan.pairs:
-            scan.ctx.status.set(phase="similar")
-            summary["similar_pairs"] = rebuild_pairs(conn)
+            st = scan.ctx.status
+            st.set(phase="similar")
+            summary["similar_pairs"] = rebuild_pairs(conn, progress=lambda **kw: st.set(**kw))
         sim = rebuild_similar_groups(conn, similar_threshold(settings))
         summary.update({"similar_groups": sim["groups"], "similar_wasted": sim["wasted"]})
     else:

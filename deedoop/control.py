@@ -139,11 +139,16 @@ class Status:
                 for d in self._data.get("disks", {}).values():  # the last phase's counts are not this one's
                     for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
                         d.pop(k, None)
+                # nor its step and count (a phase run for the whole scan, such as finding similar photos)
+                kw = {"step": "", "todo": 0, "done": 0, "unit": "", **kw}
             self._data.update(kw)
 
     def disk(self, name: str, **kw: Any) -> None:
         with self._lock:
-            self._data.setdefault("disks", {}).setdefault(name, {}).update(kw)
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            if kw.get("current") and kw["current"] != d.get("current") and self._data.get("started"):
+                d["current_since"] = self._active(time.time())  # "this file for 2 min" on a long one
+            d.update(kw)
 
     def disk_finding(self, name: str, phase: str, phase_no: int) -> None:
         """A disk looks through the index for the files its next phase reads.
@@ -198,6 +203,11 @@ class Status:
                 self._data["paused_since"] = None
 
     # -- a job in its own process (worker.py) ---------------------------------------
+
+    def value(self, key: str) -> Any:
+        """One top-level value, without copying the whole tree."""
+        with self._lock:
+            return self._data.get(key)
 
     def raw(self) -> dict[str, Any]:
         """The progress tree as it is, for the web process's copy."""
@@ -368,6 +378,9 @@ def _eta(done: float, todo: float, spent: float, paused: bool) -> tuple[str, boo
     return "about " + fmt_seconds(spent * (1 - frac) / frac) + " left", frac < ETA_FIRM_FRACTION
 
 
+FILE_CLOCK_SECONDS = 10  # show how long the current file has taken from then on
+
+
 def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked: int = 0,
               last_took: float | None = None) -> dict:
     """One disk's own phase x of y, progress and ETA, in the scan's job queue."""
@@ -385,6 +398,12 @@ def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked
         return out
     if not out["busy"]:
         return out
+    # Time in this phase, and on the current file once it takes a while: a disk
+    # that works on one big file (a 50 GB Takeout zip, a long video) still shows
+    # a clock that moves.
+    out["elapsed"] = fmt_seconds(active - d.get("phase_active", active))
+    if d.get("current") and (on := active - d.get("current_since", active)) >= FILE_CLOCK_SECONDS:
+        out["on_file"] = fmt_seconds(on)
     if phase == "walk":
         done, todo, out["rough"] = d.get("walked", 0), last_walked, True
         todo = todo if todo > done else 0
@@ -498,7 +517,10 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
         done, todo = sum(d.get("done_files", 0) for d in disks), sum(d.get("todo_files", 0) for d in disks)
     else:
         done, todo = live.get("done") or 0, live.get("todo") or 0
+        out["unit"] = live.get("unit") or "files"  # "steps": a share of the work, not files
     out["done"], out["todo"] = done, todo
+    if phase and phase != "done":
+        out["elapsed"] = fmt_seconds(live.get("active", 0.0) - live.get("phase_active", 0.0))
     if todo:
         frac = min(1.0, done / todo)
         out["pct"] = round(100 * frac, 1)

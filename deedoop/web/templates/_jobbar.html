@@ -2,13 +2,14 @@
 <div id="jobbar" class="jobbar{% if not jobbar %} idle{% endif %}" role="status" aria-live="polite"
      {% if jobbar %}hx-get="/partials/jobbar" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
 {% if jobbar %}{% set pv = jobbar.pv %}
-  <span class="pill {{ 'warn' if jobbar.paused else 'ok' }}">{{ "paused" if jobbar.paused else "running" if jobbar.running else "queued" }}</span>
+  <span class="pill {{ 'warn' if jobbar.paused else 'ok' }}">{% if jobbar.running and not jobbar.paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ "paused" if jobbar.paused else "running" if jobbar.running else "queued" }}</span>
   <strong>{{ jobbar.name }} #{{ jobbar.id }}</strong>
   {% if pv.per_disk and pv.phase_hi != pv.phase_no %}<span>Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}</span>
   {% elif pv.phase_no %}<span>Phase {{ pv.phase_no }} of {{ pv.phase_count }}: {{ pv.phase_name }}</span>{% elif pv.phase_name %}<span>{{ pv.phase_name }}</span>{% endif %}
   {% if pv.per_disk and pv.busy > 1 %}<span class="muted">{{ pv.busy }} disks working</span>{% endif %}
   {% if pv.pct is not none and pv.pct is defined %}<progress max="100" value="{{ pv.pct }}" aria-label="This phase"></progress><span>{{ pv.pct }}%</span>
-  {% elif pv.done %}<span>{{ "{:,}".format(pv.done) }} files</span>{% endif %}
+  {% elif pv.done %}<span>{{ "{:,}".format(pv.done) }} files</span>
+  {% elif pv.elapsed %}<span>for {{ pv.elapsed }}</span>{% endif %}
   {% if pv.unit == "bytes" and pv.rate_bytes >= 1024 %}<span class="muted">{{ pv.rate_bytes | bytes }}/s</span>
   {% elif pv.rate_files and pv.rate_files >= 1 %}<span class="muted">{{ "{:,}".format(pv.rate_files | round | int) }} files/s</span>{% endif %}
   {% if pv.eta %}<span class="muted">{{ pv.eta }}</span>{% endif %}
