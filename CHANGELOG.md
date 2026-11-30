@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.18.0] - 2026-11-30
 
-deedoop offers to remove an archive once every file in it is already on your disks (#PR).
+deedoop offers to remove an archive once every file in it is already on your disks ([#49](https://github.com/SteveRodrigue/deedoop/pull/49)).
 
 ### Added
 
