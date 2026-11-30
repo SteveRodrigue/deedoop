@@ -17,11 +17,12 @@ from deedoop.archive_index import store_archive
 from deedoop.archives import Member, parse_sidecar
 from deedoop.control import Control, Status
 from deedoop.engine import ScanContext, run_scan
-from deedoop.names import is_clean, readable
+from deedoop.names import escaped, is_clean, readable
 from tests.conftest import write
 
 LATIN1 = b"caf\xe9 cr\xe8me.txt"  # "café crème.txt" in Latin-1: not UTF-8
-SHOWN = "caf\\xe9 cr\\xe8me.txt"
+SHOWN = "caf\\xe9 cr\\xe8me.txt"  # in a log line about a file on disk
+NAME = "café crème.txt"  # an archive member's stored name
 
 
 def scan_logged(cfg) -> tuple[dict, list[str]]:
@@ -55,22 +56,23 @@ def member_names(conn) -> set[str]:
 
 def test_readable_names():
     odd = os.fsdecode(LATIN1)
-    assert not is_clean(odd) and readable(odd) == SHOWN
+    assert not is_clean(odd) and readable(odd) == NAME and escaped(odd) == SHOWN
+    assert readable(os.fsdecode(b"\x92s \x81")) == "\u2019s \x81"  # Windows-1252, Latin-1 where it has no meaning
     assert readable("café.txt") == "café.txt" and is_clean("café.txt")
     assert readable("a\ud800b") == "a\\ud800b"  # a lone surrogate from a JSON escape
-    assert is_clean(readable(odd + "\udfff"))
+    assert is_clean(readable(odd + "\udfff")) and is_clean(escaped(odd + "\udfff"))
 
 
 def test_member_named_keeps_odd_names_readable():
     m = Member.named("dir/" + os.fsdecode(LATIN1), 3, 0)
-    assert m.odd_name and m.path == "dir/" + SHOWN and m.name == SHOWN
+    assert m.odd_name and m.path == "dir/" + NAME and m.name == NAME
     assert not Member.named("dir/café.txt", 3, 0).odd_name
 
 
 def test_sidecar_with_a_lone_surrogate_is_storable():
     side = parse_sidecar(b'{"title": "IMG\\ud800.jpg", "photoTakenTime": {"timestamp": "1"},'
                          b' "description": "x\\udce9"}')
-    assert side["title"] == "IMG\\ud800.jpg" and side["description"] == "x\\xe9"
+    assert side["title"] == "IMG\\ud800.jpg" and side["description"] == "xé"
 
 
 # -- scans ------------------------------------------------------------------------
@@ -86,9 +88,9 @@ def test_tar_member_with_a_latin1_name_is_indexed(unraid, conn):
     db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
     out, warns = scan_logged(unraid)
     assert out["archives"] == 1
-    assert {SHOWN, "ok.txt"} <= member_names(conn)
+    assert {NAME, "ok.txt"} <= member_names(conn)
     assert conn.execute("SELECT cov_exact FROM archives").fetchone()[0] == 1
-    assert any("old.tar" in w and "not valid UTF-8" in w and SHOWN in w for w in warns)
+    assert any("old.tar" in w and "not valid UTF-8" in w and NAME in w for w in warns)
 
 
 def test_nested_zip_in_tar_with_odd_names(unraid, conn):
@@ -96,7 +98,7 @@ def test_nested_zip_in_tar_with_odd_names(unraid, conn):
     write(unraid.mnt / "disk2/Photos/outer.tar", raw_tar({b"inner.tar": inner, LATIN1: b"x"}))
     db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
     scan_logged(unraid)
-    assert {SHOWN, "\\x82t\\x82.txt", "inner.tar"} <= member_names(conn)
+    assert {NAME, "‚t‚.txt", "inner.tar"} <= member_names(conn)
 
 
 def _bad_utf8_zip(both: bool) -> bytes:
@@ -150,7 +152,7 @@ def test_7z_member_with_an_odd_name(unraid, conn, tmp_path, monkeypatch):
                         lambda f: real(f).replace("QQ", os.fsdecode(b"caf\xe9")))
     db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
     out, warns = scan_logged(unraid)
-    assert {"caf\\xe9.txt", "ok.txt"} <= member_names(conn)
+    assert {"café.txt", "ok.txt"} <= member_names(conn)
     assert any("pack.7z" in w and "not valid UTF-8" in w for w in warns)
 
 

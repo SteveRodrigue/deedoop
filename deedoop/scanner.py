@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from .control import Control, Status
 from .db import Tx
-from .names import is_clean, readable
+from .names import escaped, is_clean
 
 BATCH_SECONDS = 2.0
 BATCH_ROWS = 5000
@@ -31,7 +31,6 @@ class WalkResult:
     new: int = 0
     changed: int = 0
     unreadable_dirs: int = 0
-    odd_names: int = 0  # files and folders skipped: their names are not valid UTF-8
     complete: bool = False
 
 
@@ -157,16 +156,15 @@ def walk_root(
             }
             subdirs = []
             for e in entries:
+                if not is_clean(e.name):
+                    # SC7/SC2: a name in an old encoding (Latin-1 from a Windows backup) cannot be
+                    # stored as it is, and a readable copy would not lead back to this file, so it
+                    # is left out (a folder with all it holds) rather than stopping the disk.
+                    shown = escaped(os.path.join(abs_dir, e.name))
+                    status.log("warn", f"{shown}: skipped, its name is not valid UTF-8 (rename it to include it)")
+                    continue
                 rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
                 if excluder(e.name, rel):
-                    continue
-                if not is_clean(e.name):
-                    # SC7/SC2: the name cannot be stored, and a readable copy of it
-                    # would not lead back to this file, so it is left out (a folder
-                    # with all it holds) rather than failing the whole scan.
-                    res.odd_names += 1
-                    status.log("warn", f"{readable(os.path.join(abs_dir, e.name))}: skipped, its name is not "
-                                       "valid UTF-8 (rename it to include it in scans)")
                     continue
                 try:
                     st = e.stat(follow_symlinks=False)

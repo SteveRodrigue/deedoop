@@ -122,11 +122,17 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             odd = [m.path for top in members for m in top.walk() if m.odd_name]
             if odd:
                 st.log("warn", f"{path}: {len(odd):,} name{'s' if len(odd) > 1 else ''} inside "
-                               f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, listed with \\x escapes "
+                               f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
                                f"(first: {odd[0]})")
-            skipped = store_archive(conn, row, members, ctx.job_id, error)
-            for name in skipped[:20]:
-                st.log("warn", f"{path}: skipped {name}: it cannot be stored")
+            try:
+                skipped = store_archive(conn, row, members, ctx.job_id, error)
+                for name in skipped[:20]:
+                    st.log("warn", f"{path}: skipped {name}: it cannot be saved in the index")
+            except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
+                # contents the index cannot hold: note the archive as unreadable, go on with the next
+                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+                st.log("warn", f"{path}: {error}")
+                store_archive(conn, row, [], ctx.job_id, error)
             base += size
             st.disk(disk, done_bytes=base)
             st.add(disk, "done_files", 1)

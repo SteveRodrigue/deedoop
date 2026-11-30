@@ -118,12 +118,12 @@ class Member:
     error: str | None = None
     children: list[Member] = field(default_factory=list)
     nested_kind: str | None = None
-    odd_name: bool = False  # the name in the archive was not valid UTF-8; ``path`` is readable()
+    odd_name: bool = False  # the name in the archive was not valid UTF-8; ``path`` is names.readable()
 
     @classmethod
     def named(cls, raw: str, size: int, mtime_ns: int) -> Member:
         """A member called ``raw`` in the archive. A name that is not valid UTF-8
-        is kept as readable() text so one odd name never stops the scan (SC7)."""
+        is read as Windows-1252 text (names.readable) so one odd name never stops the scan (SC7)."""
         if is_clean(raw):
             return cls(raw, size, mtime_ns)
         return cls(readable(raw), size, mtime_ns, odd_name=True)
