@@ -77,6 +77,26 @@ def _int(value: str | None, default: int) -> int:
         return default
 
 
+DEFAULT_UMASK = 0o000
+"""Unraid's convention for shares: folders 777, files 666 (its New Permissions tool)."""
+
+
+def umask() -> int:
+    """``DEEDOOP_UMASK`` (octal, like ``000`` or ``002``) for folders deedoop makes on /mnt.
+    Read from the environment each time, so the job process sees it too."""
+    raw = (env("UMASK") or "").strip()
+    try:
+        v = int(raw, 8) if raw else DEFAULT_UMASK
+    except ValueError:
+        return DEFAULT_UMASK
+    return v & 0o777 if 0 <= v <= 0o777 else DEFAULT_UMASK
+
+
+def folder_mode() -> int:
+    """The mode of folders deedoop makes on /mnt (plan destinations, quarantine)."""
+    return 0o777 & ~umask()
+
+
 def load() -> AppConfig:
     config_dir = Path(env("CONFIG", "/config"))
     legacy = env("PASSWORD") or None

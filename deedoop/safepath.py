@@ -101,9 +101,18 @@ def unlink(path: str, missing_ok: bool = False) -> None:
                 raise
 
 
-def mkdir(path: str) -> None:
+def mkdir(path: str, mode: int | None = None) -> None:
+    """Make a folder. ``mode`` is set exactly, whatever the process umask, so
+    folders deedoop makes on a share follow the UMASK setting (Unraid's 777 by
+    default) and other users of the share can keep using them."""
     with parent(path) as (fd, name):
-        os.mkdir(name, dir_fd=fd)
+        os.mkdir(name, 0o777 if mode is None else mode, dir_fd=fd)
+        if mode is not None:
+            dfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            try:
+                os.fchmod(dfd, mode)
+            finally:
+                os.close(dfd)
 
 
 def rmdir(path: str) -> None:

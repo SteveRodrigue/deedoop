@@ -11,13 +11,14 @@ The template maps:
 
 | Container | Host | Mode |
 |---|---|---|
-| `/mnt` | `/mnt` | **read-only** (set it to read/write to allow changes; see below) |
+| `/mnt` | `/mnt` | **read-only**, always |
+| `/mnt/diskN/<folder>` (optional, one per folder) | the same path | read-write: the folders deedoop may change (see below) |
 | `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
 | `8080` | `8080` | web UI |
 
 Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity (no pool: see [No cache pool](install-unraid.md#no-cache-pool)). Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
 
-To let deedoop remove duplicates or apply plans, edit the container, set the `/mnt` path's access mode to **Read/Write - Slave**, then sign in and tick **Allow changes** on the Setup screen. Both are needed; until then deedoop cannot change a file.
+To let deedoop remove duplicates or apply plans, keep `/mnt` read-only and add a **Read/Write - Slave** path for each folder to clean, with the same host and container path, on a disk path (`/mnt/disk1/Photos`, never `/mnt/user/...`); then sign in and tick **Allow changes** on the Setup screen. Both are needed; until then deedoop cannot change a file, and it only ever changes files inside those folders. deedoop reads the container's mount table to find them; Setup lists them. Step by step, and why: [Let deedoop change files](install-unraid.md#let-deedoop-change-files). A read/write `/mnt` still works but Setup warns that it is broader than needed.
 
 The container runs as `nobody:users` (99:100) with a read-only root filesystem, no Linux capabilities and `no-new-privileges`. Forgot the admin password? From the Unraid terminal: `docker exec -it deedoop deedoop reset-password`. For HTTPS on your network, set **HTTPS** to `on` in the template (see [Environment variables](#environment-variables)). For access from outside your home, use a VPN or a reverse proxy with HTTPS and set **Trusted proxies**; see [SECURITY.md](../SECURITY.md).
 
@@ -47,6 +48,7 @@ See [`docker-compose.yml`](../docker-compose.yml) for a Compose example.
 | `DEEDOOP_TLS_CERT`, `DEEDOOP_TLS_KEY` | `/config/tls/cert.pem`, `/config/tls/key.pem` | Your certificate (with any intermediates) and its key. If missing or unusable, deedoop uses a self-signed certificate in `/config/tls/self-signed.*` |
 | `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and video frame cache (one frame per video, made with ffmpeg the first time it is shown). `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
 | `DEEDOOP_THUMB_CACHE_MB` | `1024` | Size limit of the thumbnail cache; the oldest go first |
+| `DEEDOOP_UMASK` | `000` | Octal umask for folders deedoop creates in writable folders (quarantine, plan destinations): `000` gives 777 like Unraid's shares, `002` gives 775. Files keep their own mode |
 | `DEEDOOP_TLS_NAMES` | (none) | Comma-separated extra host names and IP addresses for the self-signed certificate, for example `tower.local,192.168.1.10` |
 
 With HTTPS on, deedoop serves `https://` on the web UI port. Plain `http://` on the same port gets only a redirect to `https://` (no page, no cookie), so Unraid's **WebUI** link and old bookmarks keep working. You can still change the template's **WebUI** link to `https://[IP]:[PORT:8080]/` to skip the redirect. The self-signed certificate is valid for about 13 months and is renewed on a container restart within its last 30 days. deedoop does not send HSTS: with a self-signed certificate it would make the browser warning impossible to pass.

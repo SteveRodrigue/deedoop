@@ -234,7 +234,7 @@ def test_read_only_mnt_is_flagged_when_changes_are_allowed(unraid, monkeypatch):
         for url in ("/", "/setup", "/duplicates"):
             assert 'id="mnt-readonly"' in client.get(url).text, url
         r = client.get("/setup?saved=changes")
-        assert "but /mnt is read-only" in r.text and 'data-toast="err"' in r.text
+        assert "no writable folder yet" in r.text and 'data-toast="err"' in r.text
         # Benchmarks only read, so they still run on a read-only /mnt.
         r = client.post("/setup/benchmark", follow_redirects=True)
         assert "Benchmark started" in r.text

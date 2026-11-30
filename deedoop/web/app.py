@@ -29,6 +29,7 @@ from .. import (
     av,
     benchmark,
     changes,
+    config,
     db,
     media_similar,
     pace,
@@ -619,7 +620,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             dsnap = sums.get(c, "disks", disk_numbers)
             counted = dsnap.value or {}
             disk_files = {r["disk"]: r["files"] for r in counted.get("disks", [])}
+            gate = changes.gate(c, cfg.mnt)
+            # Per share, the disk paths that hold it: what to add as writable folders.
+            share_paths: dict[str, list[dict]] = {}
+            for r in roots:
+                if r["share"] and r["enabled"]:
+                    share_paths.setdefault(r["share"], []).append(
+                        {"path": r["path"], "disk": r["disk"], "writable": gate["where"].writable(r["path"])})
             return render(request, "setup.html", disks=disks, shares=shares, settings=settings, counted=dsnap.ready,
+                          share_paths=share_paths,
                           roots=roots, root_counts={k: v for k, v in counted.get("roots", [])}, disk_files=disk_files,
                           # Only the count cells are swapped in: a half-edited form keeps its ticks.
                           heavy=([dsnap], [f"count-share-{i + 1}" for i in range(len(shares))]
@@ -628,7 +637,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           bench=bench, bench_rows=benchmark.compare(settings, benchmark.for_pace(bench["proposal"], settings)) if bench else [],
                           bench_applied=applied if applied and bench_row and applied.get("bench_id") == bench_row["id"]
                           else None, error=error, saved=saved,
-                          mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=changes.gate(c, cfg.mnt),
+                          mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=gate, umask=f"{config.umask():03o}",
+                          folder_mode=f"{config.folder_mode():o}",
                           scanner_rows=scanners.status(settings), raw_only=scanners.raw_only(settings),
                           takeout_found=queries.takeout_found(c),
                           chromaprint=av.tools_available() and av.chromaprint_available(),
@@ -1503,9 +1513,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # both outdate it), else the count is worked out now.
             msnap = sums.get(c, "marks", changes.marks_summary, wait=0)
             summ = msnap.value if msnap.fresh else changes.marks_summary(c)
-            rows = changes.marked(c, per_page, (max(page, 1) - 1) * per_page)
+            gate = changes.gate(c, cfg.mnt)
+            # Which marked copies sit outside the writable folders, shown before
+            # anything starts (SC2); only while changes are possible at all.
+            where = gate["where"] if gate["open"] else None
+            rows = changes.marked(c, per_page, (max(page, 1) - 1) * per_page, where)
+            preview = changes.removal_preview(c, cfg.mnt) if where is not None and summ["files"] else None
             rsnap = sums.get(c, "reviewed_removals", reviewed_removals)
-            return render(request, "changes.html", gate=changes.gate(c, cfg.mnt), summ=summ, rows=rows,
+            return render(request, "changes.html", gate=gate, summ=summ, rows=rows, preview=preview,
                           reviewed_snap=rsnap, heavy=([rsnap], ["changes-reviewed"]),
                           page=page, pages=max(1, -(-summ["files"] // per_page)), reviewed=rsnap.value,
                           actions=changes.list_actions(c), modes=changes.MODES, msg=msg, error=error, **job_view(c))

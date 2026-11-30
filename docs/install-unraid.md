@@ -83,11 +83,12 @@ terminal: copy [`unraid/deedoop.xml`](../unraid/deedoop.xml) through the
 | Setting | Default | What it is |
 |---|---|---|
 | Web UI port | `8080` | Port of the web UI on the server |
-| Disks and shares | `/mnt` → `/mnt`, **Read Only - Slave** | What deedoop can see. Read-only means it cannot change a file, whatever happens in the app |
+| Disks and shares | `/mnt` → `/mnt`, **Read Only - Slave** | What deedoop can see. Read-only means it cannot change a file, whatever happens in the app. To allow changes in some folders, see [Let deedoop change files](#let-deedoop-change-files) |
 | Appdata | `/mnt/user/appdata/deedoop` → `/config` | The index database and, with HTTPS, the `tls` folder. Keep it on the cache pool |
 | Admin password (first run only) | empty | Creates the `admin` account on first start. Ignored afterwards |
 | HTTPS | `off` | `on` serves HTTPS on the same port |
 | Certificate names (advanced) | empty | Extra names and IPs for the self-signed certificate, like `tower.local,192.168.1.10` |
+| UMASK (advanced) | `000` | Mode of folders deedoop creates in writable folders: `000` gives 777 like Unraid, `002` gives 775 |
 | Trusted proxies (advanced) | empty | Only behind a reverse proxy such as SWAG or Nginx Proxy Manager |
 
 The template also runs the container as `nobody:users` (99:100) with a
@@ -177,16 +178,67 @@ How much the I/O priority helps depends on each disk's I/O scheduler (on the
 Unraid terminal: `cat /sys/block/sdX/queue/scheduler`). `bfq` honours it fully,
 `mq-deadline` mostly; the read cap works whatever the scheduler.
 
-## Letting deedoop change files
+## Let deedoop change files
 
-Read-only is the default on purpose. To let deedoop quarantine duplicates or
-apply plans, both of these are needed:
+Read-only is the default on purpose. Keep **Disks and shares** (`/mnt`) on
+**Read Only - Slave** for good, and give deedoop write access only to the
+folders you want it to clean. Two things are needed:
 
-1. Edit the container and set **Disks and shares** to **Read/Write - Slave**.
-2. In deedoop, sign in as the admin and tick **Allow changes** in **Setup**.
+1. **A writable folder per disk path to clean** (Unraid web UI). Edit the
+   deedoop container and click **Add another Path, Port, Variable, Label or
+   Device**:
+   - **Config Type**: Path
+   - **Name**: for example `Writable Photos disk1`
+   - **Container Path** and **Host Path**: the **same** folder, for example
+     `/mnt/disk1/Photos`
+   - **Access Mode**: **Read/Write - Slave**
 
-Set it back to **Read Only - Slave** whenever you want to be sure nothing
-moves.
+   Add one per disk that holds the share (Photos on disk1, disk2 and disk5
+   means three paths). deedoop's **Setup > Changes to your files > How to make
+   a folder writable** lists the exact disk paths for each share you scan. A
+   subfolder works too (`/mnt/disk2/Photos/Takeout`), and so does a whole disk
+   (`/mnt/disk3`).
+2. **Allow changes** (deedoop). Sign in as the admin and tick **Allow
+   changes** in **Setup**.
+
+Setup then lists the folders deedoop can change. Everything else stays
+read-only: you can still mark copies there, but the Changes screen shows them
+as skipped before anything starts.
+
+**Why disk paths, never `/mnt/user`.** On Unraid the same file is both
+`/mnt/user/Photos/a.jpg` (the share layer, shfs) and `/mnt/disk1/Photos/a.jpg`
+(the disk). deedoop indexes and changes files by their disk path, and copying
+a file from one of its names onto the other can truncate it. A read/write
+mount under `/mnt/user` (or `/mnt/user0`) is ignored and Setup says so. A plan
+that copies a file from another device into a share writes it on a writable
+disk that already holds the share.
+
+**Why the same path on both sides.** The index stores disk paths, so the
+writable folder must appear inside the container where the read-only `/mnt`
+shows it. Linux also refuses a rename or a hardlink between two mounts, even of
+the same disk. deedoop knows this: the quarantine goes in the share folder on
+that disk, or at the top of the writable folder when only a subfolder is
+writable, so a removal is always an instant rename. **Replace with a hardlink**
+needs the kept copy in the same writable folder, and a plan move between two
+writable folders is copied, checked, and the original quarantined.
+
+**Permissions.** deedoop runs as `nobody:users` (99:100), like your shares.
+A file it cannot change (one written by a container running as root, for
+example) is listed as skipped on the Changes screen; **Tools > New
+Permissions** on the share fixes that. Folders deedoop creates (quarantine,
+plan destinations) get mode 777, Unraid's convention, so your SMB users can
+keep using them; set **UMASK** (advanced view) to `002` for 775. Files keep
+their own owner and mode.
+
+**If Setup lists a whole disk you did not add.** Older Docker versions (before
+25, as in Unraid 6.12) do not make the disks under a read-only `/mnt`
+read-only too. deedoop shows the truth: if Setup lists `/mnt/disk1` without
+you adding it, the container can write there. Upgrade Unraid, or turn
+**Allow changes** off.
+
+**Upgrading from 0.17 or earlier with `/mnt` on Read/Write.** It still works,
+but Setup warns that the whole of `/mnt` is writable. Set it back to **Read
+Only - Slave** and add the folders as above.
 
 ## HTTPS
 

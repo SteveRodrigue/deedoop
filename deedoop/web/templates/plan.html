@@ -44,7 +44,7 @@
   {% if applied %}<p class="small">Applied before: {% for x in applied %}<a href="/changes/{{ x.id }}">#{{ x.id }} ({{ x.state }}, {{ x.created_at | time }})</a>{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
   {% if not gate.open %}
   <p class="muted">Changes are off. {% if not gate.allowed %}Turn on <strong>Allow changes</strong> on the <a href="/setup#changes">Setup</a> screen.{% endif %}
-    {% if not gate.writable %}/mnt is mounted read-only in the container.{% endif %}</p>
+    {% if not gate.writable %}deedoop has no <a href="/setup#writable">writable folder</a>.{% endif %}</p>
   {% elif p.moving %}
   <form method="post" action="/plans/{{ p.id }}/apply">{% include "_csrf.html" %}
     <p class="small">Moves {{ "{:,}".format(p.moving) }} files. Each one is checked first: unchanged since the plan, and nothing at its destination.

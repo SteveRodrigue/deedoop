@@ -174,3 +174,18 @@ def test_archive_removal_pages(unraid, conn, hoard):
         r = client.get(r.headers["location"])
         assert r.status_code == 200 and "Remove 2 archives (100% exact)" in r.text
         assert client.get("/archives/remove?level=similar").status_code == 200
+
+
+def test_sc2_archives_outside_the_writable_folders_are_left_alone(unraid, conn, hoard, mounts):
+    from tests.conftest import mountinfo
+
+    m = hoard
+    allow(conn)
+    mounts(mountinfo(str(m), ("", "ro", "tmpfs"), ("disk1/Photos", "rw", "xfs")))
+    with pytest.raises(changes.ChangeError, match="outside the writable folders"):
+        changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    # a writable Takeout subfolder: the quarantine goes at its top, in the same mount
+    mounts(mountinfo(str(m), ("", "ro", "tmpfs"), ("disk2/Backups/Takeout", "rw", "xfs")))
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    assert run(unraid, aid)["done"] == 2
+    assert (m / f"disk2/Backups/Takeout/.deedoop-quarantine/{aid}/takeout-20240101T000000Z-001.zip").exists()

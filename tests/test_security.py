@@ -14,12 +14,14 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from deedoop import auth, db, tls
+from deedoop import auth, changes, db, tls, writable
 from deedoop.control import Status
 from deedoop.web.app import create_app
 from deedoop.web.security import safe_next
 from deedoop.worker import JobLogHandler
-from tests.conftest import TEST_PASSWORD, ensure_admin, sign_in
+from tests.conftest import TEST_PASSWORD, ensure_admin, scan, sign_in, write
+from tests.conftest import mountinfo as info
+from tests.test_changes import DATA, allow, fid, run
 from tests.test_web import make_client
 
 TEMPLATES = Path(__file__).parent.parent / "deedoop" / "web" / "templates"
@@ -712,3 +714,56 @@ def _tls_cfg(tmp_path):
 
     return AppConfig(config_dir=tmp_path / "config", mnt=tmp_path / "mnt", https=True,
                      tls_cert=tmp_path / "config/tls/cert.pem", tls_key=tmp_path / "config/tls/key.pem")
+
+
+# -- SC2: changes only inside the writable folders (/mnt read-only on Unraid) --------
+
+
+def test_sc2_removal_skips_copies_outside_the_writable_folders(unraid, conn, mounts):
+    """SC2: with /mnt read-only and only disk1/Photos writable, a copy on disk2 is never touched."""
+    m = unraid.mnt
+    write(m / "disk1/Photos/keep/a.bin", DATA)
+    write(m / "disk2/Photos/old/a copy.bin", DATA)
+    write(m / "disk1/Photos/b.bin", DATA[:1000])
+    write(m / "disk2/Photos/new/b.bin", DATA[:1000])
+    db.set_settings(conn, {"shares": ["Photos"]})
+    scan(unraid)
+    allow(conn)
+    mounts(info(str(m), ("", "ro", "tmpfs"), ("disk1/Photos", "rw", "xfs")))
+    # keep the disk2 copies: the disk1 ones are marked
+    for name, dir_like in (("a copy.bin", "old"), ("b.bin", "new")):
+        keep = fid(conn, name, dir_like)
+        gid = conn.execute("SELECT group_id FROM group_members WHERE file_id = ?", (keep,)).fetchone()[0]
+        changes.mark_group(conn, gid, keep)
+    # and one the other way round, on the read-only disk
+    changes.clear_marks(conn, [fid(conn, "a.bin")])
+    gid = conn.execute("SELECT group_id FROM group_members WHERE file_id = ?", (fid(conn, "a.bin"),)).fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    pv = changes.removal_preview(conn, m)
+    assert pv["files"] == 2 and pv["skipped"] == 1 and changes.SKIP_OUTSIDE in pv["skips"]
+    rows = {r["user"].rsplit("/", 1)[1]: r for r in changes.marked(conn, wm=writable.current(m))}
+    assert rows["a copy.bin"]["why"] == changes.SKIP_OUTSIDE and rows["b.bin"]["why"] == ""
+
+    aid = changes.create_removal(conn, m, "quarantine")
+    assert run(unraid, aid)["done"] == 1
+    assert (m / "disk2/Photos/old/a copy.bin").read_bytes() == DATA  # read-only there: untouched
+    assert (m / f"disk1/Photos/.deedoop-quarantine/{aid}/b.bin").exists()
+    assert changes.marks_summary(conn)["files"] == 1  # still marked, for when it becomes writable
+    with pytest.raises(changes.ChangeError, match="outside the writable folders"):
+        changes.create_removal(conn, m, "quarantine")
+
+
+def test_sc2_a_folder_made_read_only_after_the_confirm_is_skipped(unraid, conn, mounts):
+    m = unraid.mnt
+    write(m / "disk1/Photos/keep/a.bin", DATA)
+    write(m / "disk2/Photos/old/a copy.bin", DATA)
+    db.set_settings(conn, {"shares": ["Photos"]})
+    scan(unraid)
+    allow(conn)
+    mounts(info(str(m), ("", "ro", "tmpfs"), ("disk1/Photos", "rw", "xfs"), ("disk2/Photos", "rw", "xfs")))
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "quarantine")
+    mounts(info(str(m), ("", "ro", "tmpfs"), ("disk1/Photos", "rw", "xfs"), ("disk2/Photos", "ro", "xfs")))
+    res = run(unraid, aid)
+    assert res.get("skipped") == 1 and (m / "disk2/Photos/old/a copy.bin").exists()

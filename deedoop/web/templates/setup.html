@@ -7,7 +7,7 @@
     "account": "Username changed", "password": "Password changed",
     "bench_started": "Benchmark started. It takes a minute or two; the result appears below."} %}
 {% if error %}{{ toast(error, "err") }}{% endif %}
-{% if saved == "changes" and settings.allow_changes and not gate.writable %}{{ toast("Change settings saved, but /mnt is read-only, so deedoop cannot change files yet.", "err") }}
+{% if saved == "changes" and settings.allow_changes and not gate.writable %}{{ toast("Change settings saved, but deedoop has no writable folder yet, so it cannot change files.", "err") }}
 {% elif saved == "benchmark" %}
   {%- set ch = (bench_applied or {}).get("changes") or [] -%}
   {%- if ch %}{{ toast("Proposal applied. " ~ (ch | map("change_text") | join("; ")) ~ ".") }}
@@ -295,9 +295,42 @@
   <h2>Changes to your files</h2>
   <p class="muted">deedoop only reads your disks until you turn this on. Even then, nothing happens until you confirm a
     list of changes on the <a href="/changes">Changes</a> screen, and every file is checked again just before it is touched.</p>
-  <p>Container access to /mnt:
-    {% if gate.writable %}<span class="pill ok">read-write</span>{% else %}<span class="pill warn">read-only</span>
-    <span class="muted small">To allow changes, edit the container and set the <span class="mono">/mnt</span> path's access mode to read/write.</span>{% endif %}</p>
+  <h3 id="writable">Writable folders</h3>
+  {% set usable = gate.folders | selectattr("ok") | list %}
+  {% if usable %}
+  <p>deedoop can change files only in:</p>
+  <ul class="writable-list">
+    {% for f in usable %}<li><span class="mono">{{ f.path }}</span> <span class="pill ok">writable</span></li>{% endfor %}
+  </ul>
+  <p class="muted small">Everything else under <span class="mono">{{ mnt }}</span> is read-only: copies there can be marked, but are skipped by changes.</p>
+  {% else %}
+  <p><span class="pill warn">none</span> <span class="mono">{{ mnt }}</span> is read-only, so deedoop cannot change any file.</p>
+  {% endif %}
+  {% for f in gate.folders if not f.ok %}<p class="small"><span class="mono">{{ f.path }}</span> <span class="pill warn">not used</span> <span class="muted">{{ f.reason }}</span></p>{% endfor %}
+  {% if gate.broad %}<p class="banner warn small"><strong>The whole of <span class="mono">{{ mnt }}</span> is writable.</strong> It works, but it lets deedoop
+    change every disk, pool and share. Safer: set <span class="mono">{{ mnt }}</span> back to read-only and add a read/write path only for the folders to clean.</p>{% endif %}
+  <details class="writable-help"{% if not usable %} open{% endif %}>
+    <summary>How to make a folder writable</summary>
+    <p class="small">In Unraid, edit the deedoop container, keep <span class="mono">/mnt</span> <strong>Read Only - Slave</strong>, and choose
+      <strong>Add another Path, Port, Variable, Label or Device</strong>: Config Type <strong>Path</strong>, the same folder for
+      <strong>Container Path</strong> and <strong>Host Path</strong>, Access Mode <strong>Read/Write - Slave</strong>. Use disk paths
+      (<span class="mono">/mnt/diskN/…</span>), never <span class="mono">/mnt/user/…</span>: deedoop works on the disks and ignores the share layer.
+      One path per disk that holds the share. More in the <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/install-unraid.md#let-deedoop-change-files">install guide</a>.</p>
+    {% if share_paths %}
+    <table class="writable-shares small">
+      <thead><tr><th>Share</th><th>Paths to add</th></tr></thead>
+      {% for share, paths in share_paths | dictsort %}
+      <tr><td>{{ share }}</td><td>{% for p in paths %}<div><span class="mono">{{ p.path }}</span>
+        {% if p.writable %}<span class="pill ok">writable</span>{% endif %}</div>{% endfor %}</td></tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+    <p class="muted small">Folders deedoop makes there (quarantine, plan destinations) get the mode
+      <span class="mono">{{ folder_mode }}</span> (UMASK <span class="mono">{{ umask }}</span>, set with
+      <span class="mono">DEEDOOP_UMASK</span>). Files keep their own owner and mode. deedoop runs as nobody:users (99:100), like your shares:
+      a file it cannot write (made by a container running as root, say) is skipped and listed on the Changes screen; Unraid's
+      <strong>Tools, New Permissions</strong> fixes that.</p>
+  </details>
   <form method="post" action="/setup/changes">{% include "_csrf.html" %}
     <label class="radio"><input type="checkbox" name="allow_changes" value="1" {{ "checked" if settings.allow_changes }}>
       <strong>Allow changes:</strong> moving duplicates to quarantine, replacing them with hardlinks, and applying saved plans</label>
@@ -305,8 +338,9 @@
       Also offer <strong>delete permanently</strong>, which skips the quarantine and cannot be undone</label>
     <label>Delete quarantined files after <input type="number" name="quarantine_days" min="0" max="3650" value="{{ settings.quarantine_days }}" style="width:5em"> days
       <span class="muted small">(0 keeps them until you empty the quarantine)</span></label>
-    <p class="muted small">The quarantine is a hidden <span class="mono">.deedoop-quarantine</span> folder inside each share folder on each disk,
-      so a file is renamed, not copied, stays on its disk, and does not create a new share. Scans skip it.</p>
+    <p class="muted small">The quarantine is a hidden <span class="mono">.deedoop-quarantine</span> folder inside each share folder on each disk
+      (or at the top of the writable folder, when only a subfolder is writable), so a file is renamed, not copied, stays on its disk,
+      and does not create a new share. Scans skip it.</p>
     {% if needs_confirm %}<label>Your password <span class="muted small">(needed to turn changes or permanent delete on)</span>
       <input type="password" name="password" autocomplete="current-password" maxlength="1024"></label>{% endif %}
     <button>Save</button>

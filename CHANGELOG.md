@@ -9,6 +9,51 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.27.0] - 2026-11-30
+
+Write access only on chosen folders: `/mnt` stays read-only on Unraid, and
+deedoop changes files only in the read/write paths you add for them
+([#52](https://github.com/SteveRodrigue/deedoop/pull/52)).
+
+### Added
+
+- **Writable folders.** deedoop reads the container's mount table and lists, in
+  **Setup > Changes to your files**, every read/write folder under `/mnt` it may
+  change. Add one per folder to clean, same host and container path, on a disk
+  path such as `/mnt/disk1/Photos`. A helper lists the disk paths that hold each
+  share you scan.
+- The **Changes** screen shows, before you confirm, how many marked copies will
+  be skipped and why (outside the writable folders, a hardlink across folders,
+  a folder deedoop's user cannot write); each such row says "read-only here".
+  Skipped copies stay marked.
+- `DEEDOOP_UMASK` (template **UMASK**, default `000`): mode of the folders
+  deedoop creates on your shares (777, Unraid's convention; `002` gives 775).
+
+### Changed
+
+- Changes need a writable folder, no longer a read/write `/mnt`. A read/write
+  `/mnt` still works, with a warning in Setup that it is broader than needed.
+- The quarantine goes in the share folder on the file's disk as before, or at
+  the top of the writable folder when only a subfolder is writable, so it is
+  always a rename inside one mount.
+- **Replace with a hardlink** needs the kept copy in the same writable folder
+  (Linux refuses links between two mounts, even of one disk). A plan move
+  between two writable folders is copied, checked and the original
+  quarantined, instead of failing.
+- A plan that copies a file from another device into a share writes it on a
+  writable disk that already holds the share (the one with the most free
+  space), never through `/mnt/user`.
+- Unraid template and install guide: `/mnt` stays **Read Only - Slave**; new
+  section [Let deedoop change files](docs/install-unraid.md#let-deedoop-change-files).
+
+### Security
+
+- Writable mounts under `/mnt/user` and `/mnt/user0` (Unraid's share layer)
+  are never used: the same file is also its disk path, and changing it through
+  both names can truncate it. Every change checks again, just before each file,
+  that it is still inside a writable folder. This covers removing whole
+  archives too.
+
 ## [0.26.1] - 2026-11-30
 
 A scan no longer fails with "database is locked" after hours of reading, and a
