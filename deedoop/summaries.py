@@ -49,8 +49,10 @@ WAIT = 0.2
 RUNNING_EVERY = 120.0
 """While a job runs, a result is refreshed at most this often (seconds), and
 never more often than four times as long as it took to work out."""
-WORKERS = 2
-"""Background counts at a time: more would only fight over the disk."""
+WORKERS = 1
+"""Background counts at a time. Each one reads much of the index; two at once
+on a spinning disk that a scan keeps busy left the pages' own small reads
+waiting behind them (seconds for the status bar of a second browser)."""
 TRANSIENT_KEEP = 16
 """Results that depend on what was asked (a plan preview) are kept in memory only, the last few."""
 

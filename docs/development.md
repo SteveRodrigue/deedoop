@@ -67,6 +67,14 @@ with `sums.register`. Check the plan of every new query with `EXPLAIN QUERY
 PLAN`: without `ANALYZE`, SQLite often starts from `files_size` and reads
 every file (`CROSS JOIN` or `INDEXED BY` fix the order).
 
+Pages get their connection from the app's `db.Pool` (`conn()` in `web/app.py`),
+never from `db.connect`: with the index on a busy array disk, opening a
+connection per request made a second browser wait seconds per page during a
+scan. `close()` hands a pooled connection back. Background threads (counts,
+the worker) open their own. To check a change against a busy disk, run the
+server and a stand-in scan in a cgroup that limits reads
+(`blkio.throttle.read_iops_device`) and time a second signed-in client.
+
 ## Screenshots
 
 `python scripts/screenshots.py` rebuilds the README screenshots in `docs/images` from a demo array (a fake `/mnt` scanned with the real engine, pages rendered by Chromium through Playwright). Playwright is only needed for this script. Any pull request that changes how the UI looks refreshes them.

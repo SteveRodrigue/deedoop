@@ -30,6 +30,7 @@ import json
 import logging
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -61,18 +62,24 @@ def tools_available() -> bool:
 
 
 _chromaprint: bool | None = None
+_chromaprint_lock = threading.Lock()
 
 
 def chromaprint_available() -> bool:
-    """Whether this ffmpeg was built with the Chromaprint muxer (Debian's is)."""
+    """Whether this ffmpeg was built with the Chromaprint muxer (Debian's is).
+
+    Asked once per process: the web UI asks at start (web/app.py), so no page
+    starts ffmpeg, and pages that ask at the same time wait for one answer."""
     global _chromaprint
-    if _chromaprint is None:
-        try:
-            out = _run(["ffmpeg", "-hide_banner", "-muxers"], PROBE_TIMEOUT)
-            _chromaprint = any(line.split()[1:2] == ["chromaprint"] for line in out.decode(errors="replace").splitlines())
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            _chromaprint = False
-    return _chromaprint
+    with _chromaprint_lock:
+        if _chromaprint is None:
+            try:
+                out = _run(["ffmpeg", "-hide_banner", "-muxers"], PROBE_TIMEOUT)
+                _chromaprint = any(line.split()[1:2] == ["chromaprint"]
+                                   for line in out.decode(errors="replace").splitlines())
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                _chromaprint = False
+        return _chromaprint
 
 
 def safe_for_ffmpeg(path: str) -> bool:

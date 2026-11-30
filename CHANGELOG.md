@@ -9,6 +9,29 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.14.2] - 2026-11-30
+
+A second browser stays quick while a scan runs ([#41](https://github.com/SteveRodrigue/deedoop/pull/41)).
+
+### Fixed
+
+- With a scan running and the index on a busy array disk, a second browser (a
+  phone watching the scan started on a PC) waited seconds to a minute for each
+  page. Measured on a 1.9M-file index on a disk limited to 150 reads a second,
+  with a scan reading and writing, the phone's Dashboard went from 21 s to
+  0.3 s. What changed:
+  - Pages and status-bar polls reuse their database connections instead of
+    opening three or four new ones per request.
+  - Signing in, signing out and account changes no longer make every count on
+    every page be worked out again.
+  - One background count at a time instead of two, so the pages' own small
+    reads are not stuck behind them.
+  - The check for ffmpeg's Chromaprint runs once when deedoop starts, never
+    during a page load.
+  - Browse remembers a folder's subfolders until a job starts or ends (and for
+    five minutes at most while one runs), so opening a big folder again, or
+    from another browser, reads nothing.
+
 ## [0.14.1] - 2026-11-29
 
 Unraid's WebUI link works with HTTPS on ([#40](https://github.com/SteveRodrigue/deedoop/pull/40)).
