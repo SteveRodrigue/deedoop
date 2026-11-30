@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.14.3] - 2026-11-30
 
-The first count after an update no longer waits for a visit (#PR).
+The first count after an update no longer waits for a visit ([#42](https://github.com/SteveRodrigue/deedoop/pull/42)).
 
 ### Fixed
 
