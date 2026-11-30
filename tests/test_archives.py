@@ -224,6 +224,26 @@ def test_takeout_found_without_any_folder_set(unraid, conn, takeout):
     assert {"laptop.tar.gz", "elsewhere.zip"} <= names
 
 
+def test_takeout_skipped_before_is_opened_by_the_next_scan(unraid, conn, takeout):
+    """A Takeout zip an earlier scan indexed but never opened (outside the listed
+    folders before 0.16.0, or with the scanner off) is opened by the next scan,
+    although the file itself has not changed: an archive with no row in the
+    archives table is always a candidate."""
+    m = takeout
+    write(m / "disk2/Backups/Downloads/takeout-20250101T000000Z-001.zip", make_zip({
+        "Takeout/Google Photos/2020/IMG_9.JPG": jpeg(photo(43))}))
+    write(m / "disk1/Photos/Old/Takeout/Google Photos/2018/IMG_5.JPG.json", sidecar("IMG_5.JPG"))
+    db.set_settings(conn, {"scanners": {"archive": False}})
+    scan(unraid)
+    assert conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 0
+    db.set_settings(conn, {"scanners": {"archive": True}, "takeout_paths": []})
+    scan(unraid)
+    names = {r[0] for r in conn.execute("SELECT f.name FROM archives a JOIN files f ON f.id = a.file_id")}
+    assert "takeout-20250101T000000Z-001.zip" in names
+    assert conn.execute("SELECT COUNT(*) FROM sidecar_json s JOIN files f ON f.id = s.file_id "
+                        "WHERE f.name = 'IMG_5.JPG.json'").fetchone()[0] == 1
+
+
 def test_takeout_name_rules():
     from deedoop.archive_index import in_takeout_folder, is_takeout_download
 
