@@ -308,3 +308,41 @@ def test_finding_similar_photos_shows_its_step_and_progress(monkeypatch):
     st.set(phase="media_pairs")
     live = st.snapshot()
     assert (live["step"], live["todo"], live["unit"]) == ("", 0, "")
+
+
+def test_a_failed_job_stops_only_its_own_disk(tmp_path):
+    # Steve's scan #9: one disk's job failed, the queue stopped taking jobs while
+    # disk 1 kept walking, and the idle disks showed "waiting for a free slot".
+    done = []
+
+    def worker(ctx, disk, phase, rows, settings):
+        if (disk, phase) == ("disk2", "archives"):
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "surrogates not allowed")
+        if (disk, phase) == ("disk1", "walk"):
+            time.sleep(0.3)  # the long walk: the other slot must keep working meanwhile
+        done.append((disk, phase))
+
+    scan, steps = fake_scan(tmp_path, ["disk1", "disk2", "disk3", "disk4"], ["walk", "archives", "hash_image"],
+                            worker)
+    failures = engine.run_queue(scan, steps)
+    assert [type(e) for e in failures] == [UnicodeEncodeError]
+    assert {(d, p) for d in ("disk1", "disk3", "disk4") for p in ("walk", "archives", "hash_image")} <= set(done)
+    assert ("disk2", "hash_image") not in done  # its later phases would read what it did not write
+    live = scan.ctx.status.snapshot()
+    d2 = live["disks"]["disk2"]
+    assert d2["state"] == "stopped by an error" and "UnicodeEncodeError" in d2["failed"]
+    assert {live["disks"][d]["state"] for d in ("disk1", "disk3", "disk4")} == {"finished"}
+    lines = [m for _, level, m in scan.ctx.status.log_since(0)[0] if level == "error"]
+    assert any(m.startswith("disk2: Opening archives failed") for m in lines)
+
+
+def test_a_disk_only_waits_for_a_slot_when_every_slot_is_busy(tmp_path):
+    seen = []
+
+    def worker(ctx, disk, phase, rows, settings):
+        live = ctx.status.snapshot()["disks"]
+        seen.extend(v.get("state") for k, v in live.items() if not v.get("busy") and k != disk)
+
+    scan, steps = fake_scan(tmp_path, ["disk1", "disk2", "disk3"], ["walk"], worker, {"parallel_disks": 3})
+    engine.run_queue(scan, steps)
+    assert "waiting for a free slot" not in seen

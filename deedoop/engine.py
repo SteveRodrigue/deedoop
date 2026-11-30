@@ -51,7 +51,7 @@ from .archive_index import (
     refresh_coverage,
 )
 from .categories import group_category
-from .control import Control, JobProblem, Status, fmt_bytes, fmt_seconds, phase_name
+from .control import Control, JobProblem, Status, Stopped, fmt_bytes, fmt_seconds, phase_name
 from .discovery import natural_key, sync_share_roots
 from .hashing import Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
@@ -134,7 +134,7 @@ def slots(settings: dict, disks: int) -> int:
     return max(1, min(int(settings["parallel_disks"]), disks))
 
 
-def run_queue(scan: Scan, steps: list[Step]) -> None:
+def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
     """Run every step on every disk as a queue of (disk, phase) jobs.
 
     Each disk goes through ``steps`` in order. ``slots`` jobs run at once and
@@ -149,6 +149,14 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
     the files are skipped once hashed, so it reads only the new matches). A
     catch-up only follows a phase that found work and only goes to later
     phases, so the queue always ends.
+
+    A job that fails (a bug, a damaged file the reader did not expect) stops
+    only its own disk: the error is logged at once, the disk shows it, and the
+    other disks carry on (v0.17.1: the whole queue used to stop taking jobs
+    while one disk kept walking, and the idle disks showed "waiting for a free
+    slot"). The errors are returned, for the scan to report once the groups
+    are built. Stop, and errors that are not the job's own (out of memory),
+    still end the whole queue.
     """
     ctx, st, settings, disks = scan.ctx, scan.ctx.status, scan.settings, scan.disks
     rate = pace.limit_bytes(settings)
@@ -159,6 +167,8 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
     finished: dict[str, set[int]] = {d: set() for d in disks}
     running: dict[Future, tuple[str, int]] = {}
     n_slots = slots(settings, len(disks))
+    failed: dict[str, BaseException] = {}
+    failed_at: dict[str, int] = {}
 
     def show() -> None:
         busy = {d: i for d, i in running.values()}
@@ -166,9 +176,16 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
             pos = min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps))
             if d in busy:
                 st.disk(d, pos=pos)
+            elif d in failed:
+                e = failed[d]
+                st.disk(d, pos=failed_at[d], busy=False, current="", finding="", state="stopped by an error",
+                        failed=f"{phase_name(steps[failed_at[d]].phase)}: {type(e).__name__}: {e}"[:300])
             else:
+                # Only says "free slot" when every slot is in use: anything else would not be true.
+                wait_for = ("waiting for a free slot" if n_slots > 1 else "waiting") if len(running) >= n_slots \
+                    else "waiting for the scan to stop" if error is not None else "ready"
                 st.disk(d, pos=pos, busy=False, current="", finding="",
-                        state=("waiting for a free slot" if n_slots > 1 else "waiting") if pending[d] else "finished")
+                        state=wait_for if pending[d] else "finished")
         lowest = min(min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps)) for d in disks)
         st.set(phase=plan[min(lowest, len(plan) - 1)])  # "group" follows once the queue is empty
 
@@ -251,6 +268,17 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
                 d, i = running.pop(fut)
                 try:
                     work, ran = fut.result()
+                except Exception as e:  # noqa: BLE001 - one disk's failure must not stall the others
+                    if isinstance(e, Stopped):
+                        error = error or e
+                        continue
+                    failed[d], failed_at[d] = e, i
+                    pending[d].clear()  # its later phases would read what this one did not write
+                    # the traceback to the container log only (the scan log gets the line below)
+                    logging.getLogger("deedoop.queue").error("%s failed on %s", steps[i].phase, d, exc_info=e)
+                    st.log("error", f"{d}: {phase_name(steps[i].phase)} failed ({type(e).__name__}: {e})"[:400]
+                           + ". This disk stops here; the other disks carry on, and the next scan tries it again.")
+                    continue
                 except BaseException as e:  # noqa: BLE001 - re-raised once the running jobs are back
                     error = error or e
                     continue
@@ -264,7 +292,9 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
                                 bisect.insort(pending[other], j)
     if error is not None:
         raise error
-    _save_cursor(scan.conn, ctx.job_id, {"phase": "queue_done"})
+    if not failed:
+        _save_cursor(scan.conn, ctx.job_id, {"phase": "queue_done"})
+    return list(failed.values())
 
 
 def _query(ctx: ScanContext, step: Step, disk: str | None) -> list:
@@ -387,12 +417,15 @@ def _run_scan(ctx: ScanContext) -> dict:
         # every phase above, disk by disk, as one queue of jobs
         st.set(per_disk=True, plan=[s.phase for s in scan.steps] + ["group"])
         st.set(phase="walk")
-        run_queue(scan, scan.steps)
+        failures = run_queue(scan, scan.steps)
 
-        # 7. groups: the one step that needs every disk
+        # 7. groups: the one step that needs every disk (with what the disks
+        # that did not fail found, so the pages are as current as they can be)
         st.set(phase="group", per_disk=False)
         summary = regroup(conn, settings, scan=scan)
         st.set(phase="done")
+        if failures:
+            raise failures[0]  # the job ends as failed, with the first error and its traceback
         return summary
     finally:
         conn.close()
