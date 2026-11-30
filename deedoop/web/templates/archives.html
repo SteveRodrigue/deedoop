@@ -14,9 +14,12 @@
     <span><i class="c-archive"></i>Only in another archive</span>
     <span><i class="c-new"></i>Not on disk yet</span>
   </div>
-  {% if not settings.takeout_paths and not settings.archives_everywhere %}
-  <p class="flash err">No archive folders are set. Add your Takeout folders on the <a href="/setup">Setup</a> screen, or turn on
-    “Open archives in every scanned folder”, then run a scan.</p>
+  {% if not archives and not settings.scanners.get("archive", True) %}
+  <p class="flash err">The archive scanner is off. Turn it on in <a href="/setup#scanner-archive">Setup</a> to find your Google Takeout
+    downloads and see what is in them.</p>
+  {% elif not archives %}
+  <p class="muted">No archive opened yet. Every scan looks for Google Takeout downloads on your shares, so they appear here
+    after the next one. To open other zip files too, choose “Every archive” in <a href="/setup#scanner-archive">Setup</a>.</p>
   {% endif %}
 </section>
 

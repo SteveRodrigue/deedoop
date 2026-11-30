@@ -617,6 +617,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           else None, error=error, saved=saved,
                           mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=changes.gate(c, cfg.mnt),
                           scanner_rows=scanners.status(settings), raw_only=scanners.raw_only(settings),
+                          takeout_found=queries.takeout_found(c),
                           chromaprint=av.tools_available() and av.chromaprint_available(),
                           tls=tls_info or TlsInfo(), request_https=network.is_https(request),
                           renew_days=RENEW_DAYS, index_notes=pace.index_notes(cfg.config_dir, cfg.mnt),
@@ -688,11 +689,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         scan_video: str = Form(""),
         scan_audio: str = Form(""),
         scan_archive: str = Form(""),
+        archive_scope: str = Form(""),
     ):
         if disk_mode not in ("single", "parallel"):
             return RedirectResponse("/setup?error=Unknown+disk+mode", status_code=303)
         if scan_pace not in pace.PACES:
             return RedirectResponse("/setup?error=Unknown+scan+speed", status_code=303)
+        if archive_scope not in ("", "off", "takeout", "every"):
+            return RedirectResponse("/setup?error=Unknown+archive+choice", status_code=303)
         try:
             dt.datetime.strptime(schedule_start, "%H:%M")
             dt.datetime.strptime(schedule_end, "%H:%M")
@@ -701,6 +705,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         c = conn()
         try:
             before = db.get_settings(c)
+            # The archive card's one choice is stored as the two settings it replaces, so
+            # older settings and forms (scan_archive, archives_everywhere) still work.
+            # Off keeps "every archive" as it was, for when the scanner comes back on.
+            if archive_scope:
+                scan_archive = "1" if archive_scope != "off" else ""
+                everywhere = archive_scope == "every" if archive_scope != "off" else before["archives_everywhere"]
+            else:
+                everywhere = bool(archives_everywhere)
             toggles = {"photo": bool(scan_photo), "video": bool(scan_video), "audio": bool(scan_audio),
                        "archive": bool(scan_archive)}
             db.set_settings(c, {
@@ -719,7 +731,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "resume_after_restart": bool(resume_after_restart),
                 "image_matching": bool(image_matching),
                 "metadata": bool(metadata),
-                "archives_everywhere": bool(archives_everywhere),
+                "archives_everywhere": everywhere,
                 "similar_matching": bool(similar_matching),
                 "similar_threshold": max(0, min(similar_threshold, similar.MAX_DISTANCE)),
                 "similar_media": bool(similar_media),
