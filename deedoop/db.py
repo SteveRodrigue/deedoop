@@ -511,13 +511,28 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+# How long a connection waits for another one's write to finish before it gives
+# up with "database is locked". The web pages wait a minute at most. A scan's
+# own process waits much longer (worker.py sets JOB_BUSY_MS): with the index on
+# an array disk, another disk's batch of results or a write-ahead log copy can
+# hold the write lock for more than a minute, and a scan that waits a little
+# longer is better than one that fails after hours of reading (v0.22.1).
+BUSY_MS = 60_000
+
+
+def set_patience(ms: int) -> None:
+    """Connections opened from now on in this process wait ``ms`` for the write lock."""
+    global BUSY_MS
+    BUSY_MS = int(ms)
+
+
 def connect(path: Path | str, factory: type[sqlite3.Connection] = sqlite3.Connection) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=60, isolation_level=None, check_same_thread=False, factory=factory)
+    conn = sqlite3.connect(str(path), timeout=BUSY_MS / 1000, isolation_level=None, check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=60000")
+    conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-65536")
     # After a checkpoint the write-ahead log is cut back to this size instead of
@@ -599,16 +614,25 @@ AUTOCHECKPOINT_PAGES = DEFAULT_AUTOCHECKPOINT_PAGES
 
 def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
     """Copy the write-ahead log into the database and truncate it, if no reader
-    holds it right now. Waits at most ``wait_ms`` (writers pause meanwhile), so
-    a busy moment just means trying again later. True when it was emptied."""
+    holds it right now. True when it was emptied.
+
+    The copy is made first without blocking anyone (PASSIVE). Only when every
+    page is in the database is the log cut back (TRUNCATE), which then has
+    nothing left to copy. A TRUNCATE that did the copy itself held the write
+    lock for the whole copy: on an array disk, up to 64 MB of random writes,
+    each with a parity update, and a scan's writes waiting for it could give
+    up with "database is locked" (v0.22.1)."""
     conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
     try:
+        busy, log, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if busy or log < 0 or copied < log:
+            return False  # a reader still needs the older pages: next time
         busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return busy == 0
     except sqlite3.OperationalError:
         return False
     finally:
-        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
 
 
 def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: int = 100) -> bool:
@@ -623,7 +647,7 @@ def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: i
             raise
         return False
     finally:
-        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
 
 
 def init(path: Path | str, log: logging.Logger | None = None) -> None:

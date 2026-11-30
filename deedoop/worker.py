@@ -157,6 +157,9 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
 
 SEND_SECONDS = 0.5   # how often the job's process sends its progress to the web process
 JOB_NICE = 10        # the job's process gives way to the web pages for CPU
+# The job's process waits this long for the write lock (see db.BUSY_MS): a scan
+# is in no hurry, but one "database is locked" used to end it after hours.
+JOB_BUSY_MS = 15 * 60 * 1000
 
 
 def _lower_io_priority(cfg: AppConfig) -> None:
@@ -179,6 +182,7 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
     lock so often that every page waited for it. Here it can't, and at a
     lower CPU priority the pages come first."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    db.set_patience(JOB_BUSY_MS)
     try:
         os.nice(JOB_NICE)
     except OSError:

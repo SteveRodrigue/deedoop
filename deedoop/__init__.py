@@ -1,3 +1,3 @@
 """deedoop: dedupe your hoard, safely."""
 
-__version__ = "0.17.2"
+__version__ = "0.22.1"
