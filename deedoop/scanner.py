@@ -49,6 +49,16 @@ class Excluder:
         return False
 
 
+def utf8(name: str) -> bool:
+    """False for a file name whose bytes are not UTF-8 (Python keeps them as
+    surrogates, which SQLite refuses)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def ext_of(name: str) -> str:
     base, dot, ext = name.rpartition(".")
     return ext.lower() if dot and base and len(ext) <= 12 else ""
@@ -155,6 +165,12 @@ def walk_root(
             }
             subdirs = []
             for e in entries:
+                if not utf8(e.name):
+                    # A name in an old encoding (Latin-1 from a Windows backup) cannot be stored
+                    # in the index as it is; skipping it beats stopping the whole disk.
+                    shown = os.fsencode(os.path.join(abs_dir, e.name)).decode("utf-8", "backslashreplace")
+                    status.log("warn", f"{shown}: skipped, its name is not valid UTF-8 (rename it to include it)")
+                    continue
                 rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
                 if excluder(e.name, rel):
                     continue

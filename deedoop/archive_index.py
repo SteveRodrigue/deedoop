@@ -118,7 +118,13 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
                 members, error = [], f"{type(e).__name__}: {e}"[:300]
             if error:
                 st.log("warn", f"{path}: {error}")
-            store_archive(conn, row, members, ctx.job_id, error)
+            try:
+                store_archive(conn, row, members, ctx.job_id, _text(error))
+            except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
+                # contents the index cannot hold: note the archive as unreadable, go on with the next
+                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+                st.log("warn", f"{path}: {error}")
+                store_archive(conn, row, [], ctx.job_id, error)
             base += size
             st.disk(disk, done_bytes=base)
             st.add(disk, "done_files", 1)
@@ -174,17 +180,32 @@ def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Memb
         )
 
 
+def _text(s: str | None) -> str | None:
+    """A member name SQLite can store. Tar names that are not UTF-8 (Latin-1 from
+    an old tar, like the ones in Python's own test folder) come back from tarfile
+    with surrogates, which SQLite refuses: that stopped a whole disk's scan.
+    Read as Latin-1 instead, which every byte is."""
+    if s is None:
+        return None
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "surrogateescape").decode("latin-1")
+
+
 def _count(members: list[Member]) -> int:
     return sum(1 + len(m.children) for m in members)
 
 
 def _insert_members(conn, row, container_id: int, members: list[Member], run_id: int) -> None:
     for m in members:
+        name, mdir = _text(m.name), _text(m.dir)
         cur = conn.execute(
             "INSERT OR IGNORE INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
             "last_seen_run, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-            (row["root_id"], m.dir, m.name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
-             ext_of(m.name), run_id, m.error),
+            (row["root_id"], mdir, name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
+             ext_of(name), run_id, _text(m.error)),
         )
         if not cur.rowcount:
             continue  # the same path twice in one archive: keep the first
