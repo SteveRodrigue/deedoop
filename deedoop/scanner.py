@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from .control import Control, Status
 from .db import Tx
+from .names import escaped, is_clean
 
 BATCH_SECONDS = 2.0
 BATCH_ROWS = 5000
@@ -47,16 +48,6 @@ class Excluder:
             if fnmatch.fnmatchcase(name, p) or fnmatch.fnmatchcase(rel, p):
                 return True
         return False
-
-
-def utf8(name: str) -> bool:
-    """False for a file name whose bytes are not UTF-8 (Python keeps them as
-    surrogates, which SQLite refuses)."""
-    try:
-        name.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
 
 
 def ext_of(name: str) -> str:
@@ -165,10 +156,11 @@ def walk_root(
             }
             subdirs = []
             for e in entries:
-                if not utf8(e.name):
-                    # A name in an old encoding (Latin-1 from a Windows backup) cannot be stored
-                    # in the index as it is; skipping it beats stopping the whole disk.
-                    shown = os.fsencode(os.path.join(abs_dir, e.name)).decode("utf-8", "backslashreplace")
+                if not is_clean(e.name):
+                    # SC7/SC2: a name in an old encoding (Latin-1 from a Windows backup) cannot be
+                    # stored as it is, and a readable copy would not lead back to this file, so it
+                    # is left out (a folder with all it holds) rather than stopping the disk.
+                    shown = escaped(os.path.join(abs_dir, e.name))
                     status.log("warn", f"{shown}: skipped, its name is not valid UTF-8 (rename it to include it)")
                     continue
                 rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
