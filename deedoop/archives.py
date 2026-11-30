@@ -171,7 +171,7 @@ def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None
             m.hashes.update(similar_hashes(data))
         except NotAnImage as e:
             m.hashes["img_none"] = str(e).encode()
-        except Exception as e:  # noqa: BLE001 - one odd photo must not lose the whole archive (v0.24.1)
+        except Exception as e:  # noqa: BLE001 - one odd photo must not lose the whole archive (v0.26.1)
             m.hashes["img_none"] = _why(e).encode()
         m.media = pillow_media(data)
     elif data is not None and ext == "json":

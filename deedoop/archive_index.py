@@ -20,7 +20,7 @@ from .scanner import ext_of
 # Version 2 (milestone 4) adds perceptual hashes for photos inside archives;
 # archives indexed by an older version are read once more.
 ARCHIVE_VERSION = 2
-# Archives that a photo inside made fail as a whole before v0.24.1 (the EXIF
+# Archives that a photo inside made fail as a whole before v0.26.1 (the EXIF
 # rotation bug, see imaging.upright) are opened again by the next scan.
 RETRY_ERROR = "TypeError: bad operand type for abs()%"
 

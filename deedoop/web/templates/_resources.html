@@ -1,0 +1,44 @@
+{# The resource monitor in the header (resources.py): small meters, and the details
+   behind a click. No file names or paths, so the read-only public view may show it (SC8). #}
+{% macro meter(pct) %}<span class="meter{{ ' hot' if (pct or 0) >= 85 }}" aria-hidden="true"><span style="--v:{{ (pct or 0) | round(1) }}%"></span></span>{% endmacro %}
+{% macro pct(v) %}{% if v is none or v is undefined %}–{% elif v < 10 %}{{ v | round(1) }}%{% else %}{{ v | round | int }}%{% endif %}{% endmacro %}
+{% macro short_rate(v) %}{% if v is none or v is undefined %}–{% elif v < 1024 %}0 B/s{% elif v >= 10000000 %}{{ (v / 1000000) | round | int }} MB/s{% else %}{{ v | bytes }}/s{% endif %}{% endmacro %}
+{% macro rate(v) %}{% if v is none or v is undefined %}–{% elif v < 1024 %}0 B/s{% else %}{{ v | bytes }}/s{% endif %}{% endmacro %}
+
+{% macro mini(r) %}{% set a = r.app if r else {} %}{% set busy = r.busiest if r else none %}
+<span class="res-item" title="CPU used by deedoop: {{ pct(a.cpu_pct) }} of {{ a.cpus or '?' }} CPU{{ 's' if (a.cpus or 0) != 1 }}"><span class="res-k">CPU</span>{{ meter(a.cpu_pct) }}<span class="res-v">{{ pct(a.cpu_pct) }}</span></span>
+<span class="res-item" title="Memory used by deedoop{% if a.mem_used is number %}: {{ a.mem_used | bytes }}{% if a.mem_limit %} of {{ a.mem_limit | bytes }}{% endif %}{% endif %}"><span class="res-k">RAM</span>{{ meter(a.mem_pct) }}<span class="res-v">{{ pct(a.mem_pct) }}</span></span>
+<span class="res-item" title="Disk read and write by deedoop: {{ rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}{% if busy %}. Busiest disk: {{ busy.label }}, {{ pct(busy.busy_pct) }} busy{% endif %}"><span class="res-k">I/O</span>{{ meter(busy.busy_pct if busy else 0) }}<span class="res-v">{{ short_rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}</span></span>
+{% endmacro %}
+
+{% macro panel(r) %}
+{% if not r %}<p class="muted small">Measuring…</p>
+{% else %}{% set a, h = r.app, r.host %}
+<table class="res-table">
+  <thead><tr><th scope="col"><span class="sr-only">What</span></th><th scope="col">deedoop</th><th scope="col">Whole server</th></tr></thead>
+  <tbody>
+  <tr><th scope="row">CPU</th>
+    <td>{{ pct(a.cpu_pct) }}{% if a.cpu_cores is defined %} <span class="muted">· {{ a.cpu_cores | round(2) }} of {{ a.cpus | round(1) | replace('.0', '') }}{% if a.cpu_limited %} (its limit){% endif %}</span>{% endif %}</td>
+    <td>{{ pct(h.cpu_pct) }} <span class="muted">· {{ h.cpus }} CPU{{ 's' if h.cpus != 1 }}</span></td></tr>
+  <tr><th scope="row">Memory</th>
+    <td>{% if a.mem_used is not none %}{{ a.mem_used | bytes }}{% if a.mem_limit %} <span class="muted">of {{ a.mem_limit | bytes }}</span>{% endif %}{% else %}–{% endif %}</td>
+    <td>{% if h.mem_used is defined %}{{ h.mem_used | bytes }} <span class="muted">of {{ h.mem_total | bytes }}</span>{% else %}–{% endif %}</td></tr>
+  <tr><th scope="row">Disk read</th><td>{{ rate(a.read_bps) }}</td><td>{{ rate(h.read_bps) }}</td></tr>
+  <tr><th scope="row">Disk write</th><td>{{ rate(a.write_bps) }}</td><td>{{ rate(h.write_bps) }}</td></tr>
+  </tbody>
+</table>
+{% if r.disks %}
+<table class="res-table res-disks">
+  <thead><tr><th scope="col">Disk</th><th scope="col" class="num">Read</th><th scope="col" class="num">Write</th><th scope="col">Busy</th></tr></thead>
+  <tbody>
+  {% for d in r.disks %}<tr><th scope="row" title="{{ d.name }}">{{ d.label }}</th><td class="num">{{ rate(d.read_bps) }}</td><td class="num">{{ rate(d.write_bps) }}</td>
+    <td class="res-busy">{{ meter(d.busy_pct) }}<span>{{ pct(d.busy_pct) }}</span></td></tr>{% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<p class="muted small res-note">
+  {%- if r.disk_count %}{% if not r.disks %}All {{ r.disk_count }} disks idle.{% else %}{% if r.more_disks %}{{ r.more_disks }} more busy, {% endif %}{{ r.idle_disks }} idle.{% endif %} {% endif -%}
+  Over the last {{ r.window | round(1) }} s, refreshed every 3 s while a page is open.
+  “deedoop” is this container; disk I/O counts reads that reach the disk, not the cache.</p>
+{% endif %}
+{% endmacro %}

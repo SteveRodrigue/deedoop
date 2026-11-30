@@ -530,7 +530,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # own process waits much longer (worker.py sets JOB_BUSY_MS): with the index on
 # an array disk, another disk's batch of results or a write-ahead log copy can
 # hold the write lock for more than a minute, and a scan that waits a little
-# longer is better than one that fails after hours of reading (v0.24.1).
+# longer is better than one that fails after hours of reading (v0.26.1).
 BUSY_MS = 60_000
 
 
@@ -635,7 +635,7 @@ def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
     nothing left to copy. A TRUNCATE that did the copy itself held the write
     lock for the whole copy: on an array disk, up to 64 MB of random writes,
     each with a parity update, and a scan's writes waiting for it could give
-    up with "database is locked" (v0.24.1)."""
+    up with "database is locked" (v0.26.1)."""
     conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
     try:
         busy, log, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
