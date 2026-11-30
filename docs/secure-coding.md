@@ -109,8 +109,13 @@ plus the hashed theme snippet in `base.html` (the hash is computed at start).
 Every query and form value has a type and bounds (`Annotated[int, Query(ge=, le=)]`,
 `Form(max_length=)`). Redirect targets go through `safe_next()`. Values that
 leave deedoop are escaped for where they land (`csv_cell()` for CSV).
+File names are input too: one that is not valid UTF-8 goes through
+`deedoop.names`. Inside an archive it is kept as readable text (`caf\xe9`); on
+disk the file or folder is skipped with a warning, because a readable copy of
+the name would not lead back to the real file.
 
-*Checked by:* `test_redirects_stay_local`, `test_csv_cells_cannot_be_formulas`.
+*Checked by:* `test_redirects_stay_local`, `test_csv_cells_cannot_be_formulas`,
+`tests/test_odd_names.py`.
 
 ### SC8 Secrets stay secret
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .db import Tx, get_settings
+from .names import is_clean
 
 # Folders under /mnt that are not physical disks or pools.
 NOT_DISKS = {"user", "user0", "addons", "rootshare", "remotes", "disks", "rootfs"}
@@ -67,7 +68,9 @@ def _statvfs(disk: Disk) -> Disk:
 def _subdirs(path: Path) -> list[os.DirEntry]:
     try:
         with os.scandir(path) as it:
-            return [e for e in it if e.is_dir(follow_symlinks=False) and not e.name.startswith(".")]
+            # A name that is not valid UTF-8 cannot be stored or shown (SC7, deedoop.names).
+            return [e for e in it if e.is_dir(follow_symlinks=False) and not e.name.startswith(".")
+                    and is_clean(e.name)]
     except OSError:
         return []
 

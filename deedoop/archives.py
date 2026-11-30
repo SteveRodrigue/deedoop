@@ -35,6 +35,7 @@ from .hashing import EDGE, SMALL, Expected, FileChanged, _open
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, image_hash_for
 from .limits import MAX_DEPTH, ArchiveTooLarge, Budget
 from .metadata import Media, camera_name, normalise_date
+from .names import is_clean, readable
 from .scanner import ext_of
 from .similar import similar_hashes
 
@@ -117,6 +118,15 @@ class Member:
     error: str | None = None
     children: list[Member] = field(default_factory=list)
     nested_kind: str | None = None
+    odd_name: bool = False  # the name in the archive was not valid UTF-8; ``path`` is readable()
+
+    @classmethod
+    def named(cls, raw: str, size: int, mtime_ns: int) -> Member:
+        """A member called ``raw`` in the archive. A name that is not valid UTF-8
+        is kept as readable() text so one odd name never stops the scan (SC7)."""
+        if is_clean(raw):
+            return cls(raw, size, mtime_ns)
+        return cls(readable(raw), size, mtime_ns, odd_name=True)
 
     @property
     def dir(self) -> str:
@@ -125,6 +135,17 @@ class Member:
     @property
     def name(self) -> str:
         return self.path.rpartition("/")[2]
+
+    def walk(self) -> Iterator[Member]:
+        """This member and the members of an archive inside it."""
+        yield self
+        for c in self.children:
+            yield from c.walk()
+
+
+def _why(e: BaseException, prefix: str = "") -> str:
+    """An exception as one storable line (its text may quote an odd member name)."""
+    return readable(f"{prefix}{e}" if prefix else f"{type(e).__name__}: {e}")[:300]
 
 
 def _keep_limit(name: str, size: int, depth: int) -> int:
@@ -161,7 +182,7 @@ def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None
         except ArchiveTooLarge:
             raise  # the whole archive is over the limit, not just this inner one
         except Exception as e:  # noqa: BLE001 - a broken inner archive is just a file
-            m.error = f"cannot open inner archive: {e}"[:300]
+            m.error = _why(e, "cannot open inner archive: ")
             m.children = []
     return m
 
@@ -193,13 +214,14 @@ def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
                 ts = 0
             if budget:
                 budget.member()
-            m = Member(info.filename.lstrip("/"), info.file_size, ts * 1_000_000_000)
+            m = Member.named(info.filename.lstrip("/"), info.file_size, ts * 1_000_000_000)
             sink = Sink(_keep_limit(m.name, info.file_size, depth))
             try:
                 with zf.open(info) as f:
                     _pump(f, sink, checkpoint, budget)
-            except (RuntimeError, zipfile.BadZipFile, NotImplementedError, OSError, EOFError) as e:
-                m.error = f"{type(e).__name__}: {e}"[:300]
+            # ValueError: a local header whose name is not the UTF-8 it claims to be.
+            except (RuntimeError, zipfile.BadZipFile, NotImplementedError, OSError, EOFError, ValueError) as e:
+                m.error = _why(e)
                 yield m
                 continue
             yield _finish(m, sink, depth, checkpoint, budget)
@@ -212,7 +234,8 @@ def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
                 continue
             if budget:
                 budget.member()
-            m = Member(_strip_dot_slash(ti.name), ti.size, int(ti.mtime) * 1_000_000_000)
+            # tarfile decodes names with surrogateescape: Member.named() keeps them storable.
+            m = Member.named(_strip_dot_slash(ti.name), ti.size, int(ti.mtime) * 1_000_000_000)
             sink = Sink(_keep_limit(m.name, ti.size, depth))
             f = tf.extractfile(ti)
             if f is None:
@@ -220,7 +243,7 @@ def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
             try:
                 _pump(f, sink, checkpoint, budget)
             except (tarfile.TarError, OSError, EOFError) as e:
-                m.error = f"{type(e).__name__}: {e}"[:300]
+                m.error = _why(e)
                 yield m
                 continue
             yield _finish(m, sink, depth, checkpoint, budget)
@@ -243,7 +266,7 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> I
                 info = infos.get(name)
                 size = info.uncompressed if info else 0
                 ts = info.creationtime.timestamp() if info and info.creationtime else 0
-                self.member = Member(name.lstrip("/"), size, int(ts) * 1_000_000_000)
+                self.member = Member.named(name.lstrip("/"), size, int(ts) * 1_000_000_000)
                 self.sink = Sink(_keep_limit(self.member.name, size, depth))
                 self.closed = False
 
@@ -279,9 +302,9 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> I
     # Members that produced no write (empty files) still exist.
     seen = {m.path for m in done}
     for name, info in infos.items():
-        if name.lstrip("/") not in seen:
+        if readable(name.lstrip("/")) not in seen:
             ts = info.creationtime.timestamp() if info.creationtime else 0
-            m = Member(name.lstrip("/"), 0, int(ts) * 1_000_000_000)
+            m = Member.named(name.lstrip("/"), 0, int(ts) * 1_000_000_000)
             done.append(_finish(m, Sink(), depth, checkpoint, budget))
     yield from done
 
@@ -407,8 +430,9 @@ def parse_sidecar(data: bytes) -> dict | None:
     lat, lon = geo.get("latitude"), geo.get("longitude")
     if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)) or (lat == 0 and lon == 0):
         lat = lon = None
-    return {"title": str(d.get("title") or ""), "taken_at": taken, "lat": lat, "lon": lon,
-            "description": (d.get("description") or "")[:1000] or None}
+    # JSON may spell a lone surrogate ("\\ud800"), which SQLite cannot store (SC7).
+    return {"title": readable(str(d.get("title") or "")), "taken_at": taken, "lat": lat, "lon": lon,
+            "description": readable(str(d.get("description") or "")[:1000]) or None}
 
 
 _SUPPLEMENTAL = "supplemental-metadata"

@@ -9,6 +9,29 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.17.1] - 2026-11-30
+
+A file name that isn't valid UTF-8 no longer fails the whole scan ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Fixed
+
+- A scan stopped with "UnicodeEncodeError: 'utf-8' codec can't encode characters
+  ...: surrogates not allowed" when an archive held a file named in an old code
+  page (a tar from an old Windows or Mac backup, for example). Such a member is
+  now indexed under a readable name where each odd byte shows as `\xNN`
+  (`caf\xe9.txt`), still matches its copies on disk, and the scan log says which
+  archive had such names.
+- A zip whose member name isn't the UTF-8 it claims to be marks only that member
+  unreadable instead of the whole archive (when the zip's directory itself is
+  damaged, the archive is marked unreadable and the scan goes on).
+- A file or folder on disk whose name isn't valid UTF-8 is skipped with a warning
+  in the scan log ("rename it to include it in scans") instead of failing the
+  scan. deedoop may move or delete files by their stored name, so it never
+  stores a guessed one. Such folders under `/mnt` aren't offered as disks.
+- Any archive member that still can't be saved is left out on its own, with a
+  warning; the rest of the archive is kept. A Takeout JSON title holding a
+  stray `\ud800` escape is saved as readable text.
+
 ## [0.17.0] - 2026-11-30
 
 Every video gets a thumbnail, even one the browser can't play ([#46](https://github.com/SteveRodrigue/deedoop/pull/46)).
