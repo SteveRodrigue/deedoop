@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.18.0] - 2026-11-30
 
-Remove every copy of a file you don't want at all, such as an old podcast stored twice (#PR).
+Remove every copy of a file you don't want at all, such as an old podcast stored twice ([#50](https://github.com/SteveRodrigue/deedoop/pull/50)).
 
 ### Added
 
