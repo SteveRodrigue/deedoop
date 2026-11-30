@@ -17,3 +17,6 @@ dist/
 branding/
 .claude/skills/impeccable/
 .impeccable/
+
+# Python wheels (e.g. from pip download) never belong in the repo
+*.whl
