@@ -15,9 +15,10 @@ See [docs/development.md](docs/development.md) for running from source and what
 
 ## Changelog and version
 
-A pull request that changes behaviour bumps the version in `pyproject.toml` and
-`deedoop/__init__.py` and adds an entry under that version in
-[CHANGELOG.md](CHANGELOG.md). Ideas for later go in [ROADMAP.md](ROADMAP.md).
+A pull request that changes behaviour adds a changelog fragment in
+[changelog.d/](changelog.d/README.md) and leaves the version and
+[CHANGELOG.md](CHANGELOG.md) alone: both are written when it is merged. Ideas
+for later go in [ROADMAP.md](ROADMAP.md).
 
 ## Security rules
 

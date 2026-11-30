@@ -14,23 +14,73 @@ jobs:
   # a Trivy scan of the image, then a locked-down smoke test.
   # SC9: actions are pinned by commit SHA; Dependabot keeps them current.
   ci:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: changelog fragments are valid
+        run: python3 scripts/release.py --check
       - run: make ci
+
+  # On main: release, build, push. Pull requests never set the version; each
+  # adds a fragment in changelog.d/. Here scripts/release.py turns the
+  # fragments into the next version and one CHANGELOG.md entry, `make ci`
+  # builds and checks the image with that version, and the release commit and
+  # the image are pushed. With no fragments (docs, Dependabot) the version
+  # stays and the image is rebuilt as before.
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # One release at a time. A queued run checks out the newest main, so it
+    # also picks up the fragments of every merge that landed while it waited.
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write   # the release commit on main
+      packages: write   # the image on ghcr.io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0          # release.py reads the merge commits for PR numbers
+          persist-credentials: false
+      - name: make the release from changelog.d
+        id: release
+        run: |
+          python3 scripts/release.py
+          if [ -n "$(git status --porcelain)" ]; then
+            version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A pyproject.toml deedoop/__init__.py CHANGELOG.md changelog.d
+            git commit -q -m "Release $version"
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          fi
+      # The footer shows this commit, so it is built after the release commit.
+      - run: make ci
+      - name: push the release commit
+        if: steps.release.outputs.released == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The token is used for this push only, never stored in .git/config.
+          # A push made with GITHUB_TOKEN starts no new workflow run, so this
+          # can't loop. If main moved meanwhile, the push is refused and this
+          # run stops: the run queued by that merge releases everything.
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" push origin HEAD:main
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: push image (latest and the version, so you can roll back)
-        if: github.event_name == 'push'
         run: |
           version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
           for tag in latest "$version"; do

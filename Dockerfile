@@ -36,6 +36,9 @@ COPY tests ./tests
 COPY Dockerfile ./
 COPY unraid ./unraid
 COPY docs/install-unraid.md ./docs/
+# The release script and its fragments (tests/test_release.py checks them).
+COPY scripts/release.py ./scripts/
+COPY changelog.d ./changelog.d
 # Not root, like the image, so permission tests behave as they do on Unraid.
 RUN chown -R 99:100 /src
 USER 99:100
