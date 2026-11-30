@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.15.0] - 2026-11-30
 
-A restart no longer starts a scan again by itself, and an unclean stop is reported.
+A restart no longer starts a scan again by itself, and an unclean stop is reported ([#43](https://github.com/SteveRodrigue/deedoop/pull/43)).
 
 ### Changed
 
