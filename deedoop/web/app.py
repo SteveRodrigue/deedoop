@@ -1217,7 +1217,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                         file_id: Annotated[list[int] | None, Form()] = None, one: int = Form(0),
                         mode: str = Form("quarantine"), confirm: str = Form(""),
                         password: Annotated[str, Form(max_length=auth.MAX_PASSWORD)] = ""):
-        back = f"/archives/remove?level={_q(level)}" + (f"&id={int(one)}" if one else "")
+        # The way back is built from fixed strings only (SC7): never from the posted level.
+        back = "/archives/remove?level=similar" if level == "similar" else "/archives/remove?level=exact"
+        if one > 0:
+            back += f"&id={int(one)}"
         if mode == "delete" and confirm.strip().lower() != "delete":
             return RedirectResponse(_with_msg(back, "Type DELETE to confirm a permanent delete", "error"),
                                     status_code=303)
