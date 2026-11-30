@@ -9,7 +9,7 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
-## [0.18.0] - 2026-11-30
+## [0.22.0] - 2026-11-30
 
 deedoop offers to remove an archive once every file in it is already on your disks ([#49](https://github.com/SteveRodrigue/deedoop/pull/49)).
 
@@ -36,6 +36,49 @@ deedoop offers to remove an archive once every file in it is already on your dis
 
 - After any change on the Changes screen, archive coverage is worked out
   again, so an archive whose disk copy was just removed no longer shows 100%.
+
+## [0.17.2] - 2026-11-30
+
+Odd file names (not valid UTF-8) are handled the same way in zip, tar and 7z,
+and one that still can't be saved costs only itself ([#48](https://github.com/SteveRodrigue/deedoop/pull/48)).
+
+### Fixed
+
+- Archive member names that aren't UTF-8 are read as Windows-1252 (Latin-1
+  where a byte has no Windows-1252 meaning) in zip, tar and 7z files and in
+  archives inside them, so `café.txt` from an old Windows backup shows as
+  `café.txt` and still matches its copy on disk. The scan log says which
+  archive had such names.
+- A zip member whose name isn't the UTF-8 it claims marks only that member
+  unreadable instead of the whole zip.
+- A member that still can't be saved in the index is left out on its own, with
+  a warning; the rest of the archive is kept (before, the whole archive was
+  marked unreadable).
+- A Google Takeout JSON whose title or description holds a stray `\ud800`
+  escape no longer stops the archive, or the loose Takeout folder, it is in.
+- A folder under `/mnt` whose name isn't valid UTF-8 isn't offered as a disk.
+
+## [0.17.1] - 2026-11-30
+
+One disk's error no longer stalls the scan ([#47](https://github.com/SteveRodrigue/deedoop/pull/47)).
+
+### Fixed
+
+- When a job failed on one disk, the queue stopped giving out jobs but kept
+  running the job still in progress. With 2 slots, one disk went on walking
+  while the others sat on "waiting for a free slot" with a slot free, and the
+  error only showed once that walk ended. Now a failed job stops only its own
+  disk: the error is logged at once, the disk shows "stopped by an error" with
+  the reason, the other disks carry on, and the groups are still built. The
+  scan then ends as failed with that error, so the next scan tries the disk
+  again.
+- A disk shows "waiting for a free slot" only when every slot is in use.
+- Tar archives with names in an old encoding (Latin-1, like the test tars in a
+  backup of Python's own folder) stopped the disk's archive phase: SQLite
+  refused the names. They are now read as Latin-1 and indexed. An archive whose
+  contents still cannot be saved is noted as unreadable, and the disk goes on.
+- A file or folder whose name is not valid UTF-8 is skipped with a warning in
+  the scan log, instead of stopping the disk's walk.
 
 ## [0.17.0] - 2026-11-30
 

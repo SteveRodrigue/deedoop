@@ -14,6 +14,7 @@ from .archives import ARCHIVE_EXTS, JSON_LIMIT, Member, archive_kind, parse_side
 from .hashing import Expected, FileChanged, _open
 from .limits import ArchiveTooLarge
 from .metadata import METADATA_EXTS
+from .names import readable
 from .scanner import ext_of
 
 # Version 2 (milestone 4) adds perceptual hashes for photos inside archives;
@@ -116,10 +117,23 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             except ArchiveTooLarge as e:
                 members, error = [], str(e)
             except Exception as e:  # noqa: BLE001 - a damaged archive must not stop the scan
-                members, error = [], f"{type(e).__name__}: {e}"[:300]
+                members, error = [], readable(f"{type(e).__name__}: {e}")[:300]
             if error:
                 st.log("warn", f"{path}: {error}")
-            store_archive(conn, row, members, ctx.job_id, error)
+            odd = [m.path for top in members for m in top.walk() if m.odd_name]
+            if odd:
+                st.log("warn", f"{path}: {len(odd):,} name{'s' if len(odd) > 1 else ''} inside "
+                               f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
+                               f"(first: {odd[0]})")
+            try:
+                skipped = store_archive(conn, row, members, ctx.job_id, error)
+                for name in skipped[:20]:
+                    st.log("warn", f"{path}: skipped {name}: it cannot be saved in the index")
+            except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
+                # contents the index cannot hold: note the archive as unreadable, go on with the next
+                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+                st.log("warn", f"{path}: {error}")
+                store_archive(conn, row, [], ctx.job_id, error)
             base += size
             st.disk(disk, done_bytes=base)
             st.add(disk, "done_files", 1)
@@ -157,58 +171,74 @@ def json_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dic
 
 
 def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Member], run_id: int,
-                  error: str | None) -> None:
+                  error: str | None) -> list[str]:
+    """Save one archive and its members. Returns the members that could not be
+    saved: they are left out, the rest of the archive is kept."""
     kind = archive_kind(row["name"])
     tp = takeout_part(row["name"])
     takeout_set = f"{row['root_id']}:{row['dir']}/{tp[0]}" if tp else None
     if takeout_set is None and any(m.path.startswith("Takeout/") for m in members[:50]):
         takeout_set = f"{row['root_id']}:{row['dir']}/{row['name']}"  # a single-part Takeout
     now = time.time()
+    skipped: list[str] = []
     with db.Tx(conn):
         conn.execute("DELETE FROM files WHERE container_id = ?", (row["id"],))  # a retry after a crash
-        _insert_members(conn, row, row["id"], members, run_id)
+        _insert_members(conn, row, row["id"], members, run_id, skipped)
         conn.execute(
             "INSERT OR REPLACE INTO archives(file_id, kind, takeout_set, part, members, unpacked, indexed_at, error, "
             "version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (row["id"], kind, takeout_set, tp[1] if tp else None, _count(members),
              sum(m.size for m in members), now, error, ARCHIVE_VERSION),
         )
+    return skipped
 
 
 def _count(members: list[Member]) -> int:
     return sum(1 + len(m.children) for m in members)
 
 
-def _insert_members(conn, row, container_id: int, members: list[Member], run_id: int) -> None:
+def _insert_members(conn, row, container_id: int, members: list[Member], run_id: int, skipped: list[str]) -> None:
     for m in members:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
-            "last_seen_run, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-            (row["root_id"], m.dir, m.name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
-             ext_of(m.name), run_id, m.error),
+        # One member that cannot be stored (text SQLite refuses) is left out on its
+        # own: the savepoint undoes its half-written rows, the archive goes on.
+        conn.execute("SAVEPOINT member")
+        try:
+            _insert_member(conn, row, container_id, m, run_id, skipped)
+        except UnicodeEncodeError:
+            conn.execute("ROLLBACK TO member")
+            skipped.append(readable(m.path))
+        conn.execute("RELEASE member")
+
+
+def _insert_member(conn, row, container_id: int, m: Member, run_id: int, skipped: list[str]) -> None:
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
+        "last_seen_run, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        (row["root_id"], m.dir, m.name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
+         ext_of(m.name), run_id, m.error),
+    )
+    if not cur.rowcount:
+        return  # the same path twice in one archive: keep the first
+    fid = cur.lastrowid
+    if m.hashes and not m.error:
+        conn.executemany("INSERT INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
+                         [(fid, k, v) for k, v in m.hashes.items()])
+    if m.media is not None:
+        md = m.media
+        conn.execute(
+            "INSERT INTO media(file_id, mime, taken_at, camera, width, height, duration, gps_lat, gps_lon, "
+            "orientation, extracted_at, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, md.mime, md.taken_at, md.camera, md.width, md.height, md.duration, md.gps_lat, md.gps_lon,
+             md.orientation, time.time(), md.error),
         )
-        if not cur.rowcount:
-            continue  # the same path twice in one archive: keep the first
-        fid = cur.lastrowid
-        if m.hashes and not m.error:
-            conn.executemany("INSERT INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
-                             [(fid, k, v) for k, v in m.hashes.items()])
-        if m.media is not None:
-            md = m.media
-            conn.execute(
-                "INSERT INTO media(file_id, mime, taken_at, camera, width, height, duration, gps_lat, gps_lon, "
-                "orientation, extracted_at, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (fid, md.mime, md.taken_at, md.camera, md.width, md.height, md.duration, md.gps_lat, md.gps_lon,
-                 md.orientation, time.time(), md.error),
-            )
-        if m.sidecar:
-            sd = m.sidecar
-            conn.execute(
-                "INSERT INTO sidecar_json(file_id, title, taken_at, lat, lon, description) VALUES (?,?,?,?,?,?)",
-                (fid, sd["title"], sd["taken_at"], sd["lat"], sd["lon"], sd["description"]),
-            )
-        if m.children:
-            _insert_members(conn, row, fid, m.children, run_id)
+    if m.sidecar:
+        sd = m.sidecar
+        conn.execute(
+            "INSERT INTO sidecar_json(file_id, title, taken_at, lat, lon, description) VALUES (?,?,?,?,?,?)",
+            (fid, sd["title"], sd["taken_at"], sd["lat"], sd["lon"], sd["description"]),
+        )
+    if m.children:
+        _insert_members(conn, row, fid, m.children, run_id, skipped)
 
 
 # -- sidecar pairing ---------------------------------------------------------------

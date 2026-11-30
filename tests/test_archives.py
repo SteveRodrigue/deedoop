@@ -351,3 +351,36 @@ def test_a_big_archive_reports_how_far_in_it_is(tmp_path):
     assert len(members) == 4
     assert len(seen) > 4 and seen == sorted(seen)  # moves forward, several times per member
     assert 0 < seen[-1] <= st.st_size
+
+
+def test_tar_names_that_are_not_utf8_are_kept_and_do_not_stop_the_disk(unraid, conn, takeout):
+    # Steve's backup of Python's test folder holds tars with Latin-1 names
+    # (like Lib/test/testtar.tar): tarfile gives them back with surrogates,
+    # which SQLite refuses, and that stopped the whole disk's scan.
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w", format=tarfile.GNU_FORMAT, encoding="latin-1") as t:
+        ti = tarfile.TarInfo("ustar/umlauts-\xc4\xd6\xdc")
+        ti.size = 5000
+        t.addfile(ti, io.BytesIO(b"u" * 5000))
+    write(unraid.mnt / "disk2/Backups/Downloads/takeout-20250303T000000Z.tar", b.getvalue())
+    db.set_settings(conn, {"takeout_paths": []})
+    scan(unraid)
+    names = {r[0] for r in conn.execute("SELECT name FROM files WHERE container_id != 0")}
+    assert "umlauts-ÄÖÜ" in names
+
+
+def test_a_folder_name_that_is_not_utf8_is_skipped_with_a_warning(unraid, conn, takeout):
+    bad = os.fsencode(str(unraid.mnt / "disk1/Photos")) + b"/Caf\xe9"
+    os.makedirs(bad, exist_ok=True)
+    with open(bad + b"/menu.txt", "wb") as f:
+        f.write(b"m" * 5000)
+    write(unraid.mnt / "disk1/Photos/ok/fine.txt", b"f" * 5000)
+    from deedoop.control import Control, Status
+    from deedoop.engine import ScanContext, run_scan
+
+    st = Status()
+    run_scan(ScanContext(unraid.db_path, unraid.mnt, db.enqueue_job(conn, "scan"), Control(), st))
+    names = {r[0] for r in conn.execute("SELECT name FROM files")}
+    assert "fine.txt" in names and "menu.txt" not in names
+    logged = [m for _, _, m in st.log_since(0)[0]]
+    assert any("Caf\\xe9" in m and "not valid UTF-8" in m for m in logged)
