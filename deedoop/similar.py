@@ -36,9 +36,10 @@ from collections.abc import Callable
 import numpy as np
 
 from . import db
+from .imaging import upright
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image
 except ImportError:  # pragma: no cover
     Image = None
 
@@ -86,7 +87,7 @@ def hashes_from_image(im) -> dict[str, bytes]:
     """pHash and dHash of an opened Pillow image."""
     if getattr(im, "format", None) == "JPEG":
         im.draft("L", (256, 256))  # decode at a fraction of the size: much faster
-    im = ImageOps.exif_transpose(im)
+    im = upright(im)
     if im.mode not in ("L", "RGB"):
         im = im.convert("RGBA").convert("RGB") if "A" in im.mode or im.mode == "P" else im.convert("RGB")
     g = im.convert("L")
@@ -108,6 +109,8 @@ def similar_hashes(data: bytes) -> dict[str, bytes]:
             return hashes_from_image(im)
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as e:
         return {"sim_none": f"cannot decode: {e}".encode()[:300]}
+    except Exception as e:  # noqa: BLE001 - a photo Pillow chokes on must not stop a scan or lose its archive
+        return {"sim_none": f"cannot decode: {type(e).__name__}: {e}".encode()[:300]}
 
 
 def distance(a: bytes, b: bytes) -> int:

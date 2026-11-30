@@ -9,6 +9,27 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.26.1] - 2026-11-30
+
+A scan no longer fails with "database is locked" after hours of reading, and a
+photo with odd EXIF no longer costs the whole Takeout zip it is in ([#53](https://github.com/SteveRodrigue/deedoop/pull/53)).
+
+### Fixed
+
+- The scan's own process waits up to 15 minutes for the index's write lock
+  instead of 1 minute. With the index on an array disk, another disk's batch of
+  results or a copy of the write-ahead log could hold the lock for more than a
+  minute, and the scan failed with `OperationalError: database is locked`.
+- The regular write-ahead log shrink copies the log into the database first
+  without blocking anyone, and only then cuts it back. Before, the cut did the
+  copy itself while holding the write lock (up to 64 MB of random writes on the
+  array).
+- A photo whose EXIF holds a tag of an unexpected type (seen in a Google
+  Takeout photo) is hashed instead of failing with `TypeError: bad operand type
+  for abs(): 'bytes'`, which made the whole zip unreadable. The rotation is
+  read from EXIF without rewriting it, for hashes and thumbnails. Any other
+  error a photo inside an archive raises now marks only that photo.
+- Archives that failed that way are opened again by the next scan.
 ## [0.26.0] - 2026-11-30
 
 A small resource monitor in the header: CPU, memory and disk I/O at a glance ([#51](https://github.com/SteveRodrigue/deedoop/pull/51)).

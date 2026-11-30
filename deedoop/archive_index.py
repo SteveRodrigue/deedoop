@@ -20,6 +20,9 @@ from .scanner import ext_of
 # Version 2 (milestone 4) adds perceptual hashes for photos inside archives;
 # archives indexed by an older version are read once more.
 ARCHIVE_VERSION = 2
+# Archives that a photo inside made fail as a whole before v0.26.1 (the EXIF
+# rotation bug, see imaging.upright) are opened again by the next scan.
+RETRY_ERROR = "TypeError: bad operand type for abs()%"
 
 
 def in_scope(paths: list[str], *candidates: str) -> bool:
@@ -50,10 +53,12 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
             FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
               AND f.ext IN ({",".join("?" * len(exts))})
-              AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?)
+              AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?
+                              AND (a.error IS NULL OR a.error NOT LIKE ?))
               {"AND r.disk = ?" if disk is not None else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
-        [*exts, ARCHIVE_VERSION if settings.get("similar_matching") else 1, *([disk] if disk is not None else [])],
+        [*exts, ARCHIVE_VERSION if settings.get("similar_matching") else 1, RETRY_ERROR,
+         *([disk] if disk is not None else [])],
     ).fetchall()
     paths = settings["takeout_paths"]
     out = []

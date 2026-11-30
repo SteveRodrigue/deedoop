@@ -6,6 +6,7 @@ import time
 import zipfile
 
 import pytest
+from PIL import Image
 
 from deedoop import db
 from deedoop.archives import match_sidecars, parse_sidecar, sidecar_base, takeout_part
@@ -384,3 +385,70 @@ def test_a_folder_name_that_is_not_utf8_is_skipped_with_a_warning(unraid, conn, 
     assert "fine.txt" in names and "menu.txt" not in names
     logged = [m for _, _, m in st.log_since(0)[0]]
     assert any("Caf\\xe9" in m and "not valid UTF-8" in m for m in logged)
+
+
+def _odd_exif_jpeg(im, orientation: int = 6) -> bytes:
+    """A JPEG whose EXIF stores XResolution as raw bytes, as a photo in Steve's
+    Takeout did: Pillow's exif_transpose raised "TypeError: bad operand type
+    for abs(): 'bytes'" when it rewrote that EXIF."""
+    import struct
+
+    entries = [(0x0112, 3, 1, struct.pack("<HH", orientation, 0)), (282, 7, 2, b"\x01\x02\x00\x00")]
+    tiff = b"II*\x00" + struct.pack("<I", 8) + struct.pack("<H", len(entries))
+    for tag, typ, count, value in entries:
+        tiff += struct.pack("<HHI", tag, typ, count) + value
+    tiff += struct.pack("<I", 0)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=90, exif=b"Exif\x00\x00" + tiff)
+    return buf.getvalue()
+
+
+def test_a_photo_with_odd_exif_is_hashed_upright():
+    from deedoop.similar import similar_hashes
+
+    im = photo(51)
+    odd = similar_hashes(_odd_exif_jpeg(im))
+    assert "phash" in odd, odd
+    # orientation 6 is a quarter turn: the hash is (nearly) the one of the turned photo
+
+    def dist(a: bytes, b: bytes) -> int:
+        return bin(int.from_bytes(a) ^ int.from_bytes(b)).count("1")
+
+    turned = similar_hashes(jpeg(im.transpose(Image.Transpose.ROTATE_270)))["phash"]
+    as_stored = similar_hashes(jpeg(im))["phash"]
+    assert dist(odd["phash"], turned) <= 6 < dist(odd["phash"], as_stored)
+
+
+def test_a_photo_with_odd_exif_does_not_lose_its_takeout_zip(unraid, conn, takeout):
+    # v0.17.0 logged "takeout-...-001.zip: TypeError: bad operand type for abs():
+    # 'bytes'" and indexed none of the zip's members.
+    write(unraid.mnt / "disk2/Backups/Downloads/takeout-20240526T212350Z-001.zip", make_zip({
+        "Takeout/Google Photos/2024/odd.jpg": _odd_exif_jpeg(photo(52)),
+        "Takeout/Google Photos/2024/fine.jpg": jpeg(photo(53)),
+    }))
+    db.set_settings(conn, {"takeout_paths": []})
+    scan(unraid)
+    row = conn.execute("SELECT a.error, a.members FROM archives a JOIN files f ON f.id = a.file_id "
+                       "WHERE f.name = 'takeout-20240526T212350Z-001.zip'").fetchone()
+    assert row["error"] is None and row["members"] == 2
+    kinds = {r[0] for r in conn.execute(
+        "SELECT h.kind FROM hashes h JOIN files f ON f.id = h.file_id WHERE f.name = 'odd.jpg'")}
+    assert {"img_exact", "phash"} <= kinds
+
+
+def test_an_archive_that_failed_on_odd_exif_is_opened_again(unraid, conn, takeout):
+    from deedoop.archive_index import archive_candidates
+
+    zip_path = unraid.mnt / "disk2/Backups/Downloads/takeout-20240526T212350Z-001.zip"
+    write(zip_path, make_zip({"Takeout/Google Photos/2024/odd.jpg": _odd_exif_jpeg(photo(54))}))
+    db.set_settings(conn, {"takeout_paths": []})
+    scan(unraid)
+    fid = conn.execute("SELECT id FROM files WHERE name = ?", (zip_path.name,)).fetchone()[0]
+    settings = db.get_settings(conn)
+    assert fid not in {r["id"] for r in archive_candidates(conn, settings)}
+    # as an older version left it: failed as a whole
+    conn.execute("UPDATE archives SET error = ?, members = 0 WHERE file_id = ?",
+                 ("TypeError: bad operand type for abs(): 'bytes'", fid))
+    assert fid in {r["id"] for r in archive_candidates(conn, settings)}
+    conn.execute("UPDATE archives SET error = 'BadZipFile: File is not a zip file' WHERE file_id = ?", (fid,))
+    assert fid not in {r["id"] for r in archive_candidates(conn, settings)}  # really damaged: not read again

@@ -29,7 +29,7 @@ from . import pace
 from .hashing import EDGE, SMALL, Expected, FileChanged, _check, _drop_cache, _open
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     Image.MAX_IMAGE_PIXELS = 250_000_000
 except ImportError:  # pragma: no cover - Pillow is a hard dependency in the image
@@ -189,6 +189,29 @@ def partial_from_bytes(data: bytes) -> bytes:
     return h.digest()
 
 
+# -- orientation --------------------------------------------------------------
+
+# EXIF orientation -> the turn that makes the photo upright (as Pillow does it).
+_UPRIGHT = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE", 6: "ROTATE_270",
+            7: "TRANSVERSE", 8: "ROTATE_90"}
+
+
+def upright(im):
+    """The photo turned the way its EXIF orientation says, or as it is.
+
+    Not ``ImageOps.exif_transpose``: that also rewrites the EXIF block, and a
+    tag of an unexpected type (a resolution stored as raw bytes, seen in a
+    Google Takeout photo) made it raise ``TypeError: bad operand type for
+    abs(): 'bytes'``, which lost the whole archive the photo was in (v0.26.1).
+    Only the pixels are needed here."""
+    try:
+        orientation = im.getexif().get(0x0112)
+    except Exception:  # noqa: BLE001 - unreadable EXIF: no turn, the photo is still hashed
+        return im
+    turn = _UPRIGHT.get(orientation) if isinstance(orientation, int) else None
+    return im.transpose(getattr(Image.Transpose, turn)) if turn else im
+
+
 # -- thumbnails ---------------------------------------------------------------
 
 
@@ -200,7 +223,7 @@ def make_thumbnail(src: str, dest: Path, size: int = 320) -> Path:
         with Image.open(src) as im:
             if im.format == "JPEG":
                 im.draft("RGB", (size * 2, size * 2))
-            im = ImageOps.exif_transpose(im)
+            im = upright(im)
             im.thumbnail((size, size))
             if im.mode not in ("RGB", "L"):
                 im = im.convert("RGB")
