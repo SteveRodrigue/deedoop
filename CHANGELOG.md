@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.16.0] - 2026-11-30
 
-Google Takeout downloads are found by themselves, and archives have one clear setting (#PR).
+Google Takeout downloads are found by themselves, and archives have one clear setting ([#45](https://github.com/SteveRodrigue/deedoop/pull/45)).
 
 ### Added
 
