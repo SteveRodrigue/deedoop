@@ -419,6 +419,83 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
     return aid
 
 
+ARCHIVE_METHODS = {"archive_exact": "exact", "archive_similar": "similar"}
+
+
+def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None,
+                     file_ids: list[int] | None = None) -> list[dict]:
+    """Archive files (each part of a Takeout on its own) that reach ``level``
+    now, worked out from the index rather than the saved counts."""
+    from .archive_index import live_coverage, reaches
+
+    rows = conn.execute(
+        """SELECT a.file_id, a.takeout_set, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
+           FROM archives a CROSS JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
+           WHERE f.state = 'present' AND f.container_id = 0 AND r.enabled = 1
+           ORDER BY r.user_path, f.dir, f.name""").fetchall()
+    if file_ids is not None:
+        wanted = set(file_ids)
+        rows = [r for r in rows if r["file_id"] in wanted]
+    sets: dict[str, list[dict]] = {}
+    for r in rows:
+        cov = live_coverage(conn, r["file_id"], threshold if level == "similar" else None)
+        sets.setdefault(r["takeout_set"] or f"file:{r['file_id']}", []).append(
+            {**dict(r), "level": cov["level"], "members": cov["members"], "counts": cov["counts"],
+             "json_files": cov["json_files"], "error": cov["error"], "path": _join(r["root_path"], r["dir"], r["name"]),
+             "user": _join(r["user_path"], r["dir"], r["name"])})
+    out = []
+    for parts in sets.values():
+        # A Takeout is removed as a whole or not at all. A part that holds only
+        # Google's JSON files (no file to compare) goes with the rest of its set.
+        if not any(p["members"] for p in parts):
+            continue
+        if all(not p["error"] and (reaches(p["level"], level) or (p["takeout_set"] and not p["members"]))
+               for p in parts):
+            out += parts
+    return out
+
+
+def create_archive_removal(conn: sqlite3.Connection, mnt: Path, mode: str, level: str, threshold: int | None,
+                           file_ids: list[int] | None = None) -> int:
+    """Remove whole archives whose every file is already on disk at ``level``.
+    Each archive is checked again just before it is removed (run_action)."""
+    require_open(conn, mnt)
+    if mode not in ("quarantine", "delete"):
+        raise ChangeError("Archives go to the quarantine or are deleted; they cannot become hardlinks.")
+    if mode == "delete" and not db.get_settings(conn)["allow_direct_delete"]:
+        raise ChangeError("Direct delete is turned off on the Setup screen.")
+    if level not in ARCHIVE_METHODS.values():
+        raise ChangeError("Unknown coverage level")
+    if level == "similar" and threshold is None:
+        raise ChangeError("Similar photo matching is off, so only archives at 100% exact can be removed.")
+    rows = covered_archives(conn, level, threshold, file_ids)
+    if not rows:
+        raise ChangeError("No archive is fully on your disks at that level any more.")
+    wm, cache = writable.current(mnt), {}  # only archives inside a writable folder (SC2)
+    rows = [r for r in rows if wm.writable(r["path"]) and _parent_writable(r["path"], cache)]
+    if not rows:
+        raise ChangeError("None of these archives can be changed: they are outside the writable folders.")
+    method = next(k for k, v in ARCHIVE_METHODS.items() if v == level)
+    n = len(rows)
+    with db.Tx(conn):
+        aid = _new_action(conn, "remove", mode, f"Remove {n:,} {'archive' if n == 1 else 'archives'} "
+                          f"({'100% exact' if level == 'exact' else '100% exact or similar'})")
+        conn.executemany(
+            """INSERT INTO action_items(action_id, seq, file_id, keep_id, method, src_path, src_user, dst_path,
+                   size, mtime_ns) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)""",
+            [(aid, i, r["file_id"], method, r["path"], r["user"],
+              "" if mode == "delete" else _qpath(r["root_path"], aid, r["dir"], r["name"], wm),
+              r["size"], r["mtime_ns"]) for i, r in enumerate(rows)])
+        _enqueue(conn, aid, "action")
+    return aid
+
+
+def _set_members_state(conn, archive_id: int, state: str) -> None:
+    """An archive's members (and those of archives inside it) follow it."""
+    conn.execute("UPDATE files SET state = ? WHERE container_id = ? OR container_id IN "
+                 "(SELECT id FROM files WHERE container_id = ?)", (state, archive_id, archive_id))
+
+
 def create_move(conn: sqlite3.Connection, mnt: Path, plan_id: int) -> int:
     """Apply a saved plan: every item that would move, still unchanged."""
     from . import plans
@@ -671,6 +748,42 @@ def _writable(path: str, mnt: Path) -> None:
         raise Skip(SKIP_OUTSIDE)
 
 
+def _in_takeout_set(conn, file_id: int) -> bool:
+    r = conn.execute("SELECT takeout_set FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    return bool(r and r["takeout_set"])
+
+
+def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
+    """A whole archive: unchanged since the scan, and every file inside still
+    has an unchanged copy on disk at the level you confirmed."""
+    from .archive_index import uncovered_member
+
+    src = item["src_path"]
+    _inside(src, mnt)
+    _writable(src, mnt)
+    _matches(src, item["size"], item["mtime_ns"])
+    level = ARCHIVE_METHODS[item["method"]]
+    threshold = _threshold(db.get_settings(conn))
+    if level == "similar" and threshold is None:
+        raise Skip("similar photo matching was turned off")
+    if reason := uncovered_member(conn, item["file_id"], level, threshold, ctl.checkpoint,
+                                  json_only_ok=_in_takeout_set(conn, item["file_id"])):
+        raise Skip(reason)
+    ctl.checkpoint()
+    if mode == "delete":
+        _unlink(src)
+        return {"note": "deleted"}
+    if mode != "quarantine":
+        raise Skip("archives go to the quarantine or are deleted")
+    q = item["dst_path"]
+    _inside(q, mnt)
+    if not writable.current(mnt).same_folder(src, q):
+        raise Skip("the quarantine is not in the same writable folder")
+    made = _makedirs(q)
+    _rename_noclobber(src, q)
+    return {"note": "", "made_dirs": made}
+
+
 def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
     src, keep = item["src_path"], item["keep_path"]
     _inside(src, mnt)
@@ -799,10 +912,28 @@ def _index_stat(conn, file_id: int, path: str) -> None:
                  (st.st_dev, st.st_ino, st.st_nlink, st.st_mtime_ns, st.st_size, file_id))
 
 
+def _threshold(settings: dict) -> int | None:
+    """The similar photo threshold while similar matching is on, else None."""
+    from . import scanners
+    from .similar import DEFAULT_THRESHOLD, MAX_DISTANCE
+
+    if not (settings["similar_matching"] and scanners.active(settings, "photo")):
+        return None
+    try:
+        return max(0, min(int(settings["similar_threshold"]), MAX_DISTANCE))
+    except (TypeError, ValueError):
+        return DEFAULT_THRESHOLD
+
+
 def _refresh_groups(conn) -> None:
+    from .archive_index import refresh_coverage
     from .engine import regroup
 
-    regroup(conn, db.get_settings(conn), pairs=False)
+    s = db.get_settings(conn)
+    regroup(conn, s, pairs=False)
+    # A removed copy can be the one an archive counted on: its coverage is
+    # worked out again, so the Archives tab never shows a stale 100%.
+    refresh_coverage(conn, _threshold(s))
 
 
 def _finish(conn, action_id: int, state: str | None = None) -> dict:
@@ -835,8 +966,12 @@ def run_action(ctx: RunContext) -> dict:
                 ctx.control.checkpoint()
                 ctx.status.set(current=it["src_user"], done=done)
                 try:
-                    res = _move(it, ctx.mnt, ctx.control) if a["kind"] == "move" else \
-                        _remove(it, a["mode"], ctx.mnt, ctx.control)
+                    if a["kind"] == "move":
+                        res = _move(it, ctx.mnt, ctx.control)
+                    elif it["method"] in ARCHIVE_METHODS:
+                        res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control)
+                    else:
+                        res = _remove(it, a["mode"], ctx.mnt, ctx.control)
                     status, note = "done", res.get("note", "")
                     with db.Tx(conn):
                         conn.execute("UPDATE action_items SET status = ?, note = ?, made_dirs = ?, done_at = ? "
@@ -850,6 +985,8 @@ def run_action(ctx: RunContext) -> dict:
                             _index_stat(conn, it["file_id"], it["src_path"])
                         else:
                             conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (it["file_id"],))
+                            if it["method"] in ARCHIVE_METHODS:
+                                _set_members_state(conn, it["file_id"], "gone")
                 except Skip as e:
                     conn.execute("UPDATE action_items SET status = 'skipped', note = ? WHERE action_id = ? AND seq = ?",
                                  (str(e), a["id"], it["seq"]))
@@ -911,6 +1048,8 @@ def run_undo(ctx: RunContext) -> dict:
                             _index_stat(conn, it["file_id"], it["src_path"])
                     else:
                         conn.execute("UPDATE files SET state = 'present' WHERE id = ?", (it["file_id"],))
+                        if it["method"] in ARCHIVE_METHODS:
+                            _set_members_state(conn, it["file_id"], "present")
                         if a["mode"] == "hardlink":
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:

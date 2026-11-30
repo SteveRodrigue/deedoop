@@ -9,7 +9,7 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
-## [0.21.0] - 2026-11-30
+## [0.25.0] - 2026-11-30
 
 Write access only on chosen folders: `/mnt` stays read-only on Unraid, and
 deedoop changes files only in the read/write paths you add for them
@@ -51,7 +51,36 @@ deedoop changes files only in the read/write paths you add for them
 - Writable mounts under `/mnt/user` and `/mnt/user0` (Unraid's share layer)
   are never used: the same file is also its disk path, and changing it through
   both names can truncate it. Every change checks again, just before each file,
-  that it is still inside a writable folder.
+  that it is still inside a writable folder. This covers removing whole
+  archives too.
+
+## [0.22.0] - 2026-11-30
+
+deedoop offers to remove an archive once every file in it is already on your disks ([#49](https://github.com/SteveRodrigue/deedoop/pull/49)).
+
+### Added
+
+- The Archives screen shows two coverage percentages for every archive and
+  Takeout: **Exact** (byte-for-byte copies on disk, outside any archive) and
+  **Exact or similar** (also the same photo with other metadata and similar
+  photos). Both are rounded down, so 100% means every file.
+- An archive at **100% exact** gets a "remove" link, and a card at the top
+  offers to remove all of them at once. One at **100% exact or similar** is
+  offered separately as "review", since removing it removes photo originals
+  that exist on disk only as another version. The archive's own page says
+  which level it reaches.
+- Removal goes through the Changes flow: "Allow changes" must be on, the
+  archive goes to the quarantine by default (undo until it is emptied) or is
+  deleted when permanent delete is on. A multi-part Takeout goes as a whole,
+  and the screen says how many of Google's JSON files go with it.
+- Just before each archive is removed, deedoop checks again that it is
+  unchanged since the scan and that every file inside still has an unchanged
+  copy on disk at the confirmed level; otherwise that archive is skipped.
+
+### Changed
+
+- After any change on the Changes screen, archive coverage is worked out
+  again, so an archive whose disk copy was just removed no longer shows 100%.
 
 ## [0.17.2] - 2026-11-30
 
