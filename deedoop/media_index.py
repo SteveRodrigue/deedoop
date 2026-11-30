@@ -70,7 +70,7 @@ def _drop_stale_marks(conn: sqlite3.Connection) -> None:
 # -- 1. headers -------------------------------------------------------------------
 
 _LOOSE = """
-    FROM files f JOIN roots r ON r.id = f.root_id
+    FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
     WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
 """
 
@@ -156,7 +156,7 @@ def stream_candidates(conn: sqlite3.Connection, exts: list[str], min_size: int =
                    a.layout, a.duration, b.value AS full,
                    EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id
                            AND h.kind IN ('stream', 'stream_none')) AS done
-            FROM files f JOIN roots r ON r.id = f.root_id
+            FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             JOIN av a ON a.file_id = f.id
             LEFT JOIN hashes b ON b.file_id = f.id AND b.kind = 'blake3'
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND f.size >= ?

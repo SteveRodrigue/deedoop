@@ -187,19 +187,60 @@ def test_a_scan_stopped_mid_queue_resumes_and_finishes(unraid, conn, monkeypatch
     assert not any(d.get("busy") for d in disks.values())
 
 
-def test_disks_share_one_candidate_query_per_phase(tmp_path):
-    """Each candidate query goes through the whole index (minutes on a big one):
-    four disks in the same phase run it once, not four times."""
+def test_each_disk_finds_its_own_files_and_shares_cross_disk_lists(tmp_path):
+    """A phase that reads only the disk's own files: each disk looks on its own.
+    A cross-disk phase compares every disk: one search, shared out."""
     calls = Counter()
+    disks = ["disk1", "disk2", "disk3", "disk4"]
 
     def rows(c, d):
         calls[d] += 1
-        return [{"size": 1, "disk": x} for x in ("disk1", "disk2", "disk3", "disk4")]
+        return [{"size": 1, "disk": x} for x in disks if d in (None, x)]
 
-    scan, steps = fake_scan(tmp_path, ["disk1", "disk2", "disk3", "disk4"], ["metadata", "sidecars"],
-                            lambda *a: None, candidates=rows)
+    scan, steps = fake_scan(tmp_path, disks, ["metadata", "hash_full"], lambda *a: None, candidates=rows)
     engine.run_queue(scan, steps)
-    assert calls == Counter({None: 2})  # one per phase, for every disk
+    assert calls == Counter({"disk1": 1, "disk2": 1, "disk3": 1, "disk4": 1, None: 1})
+
+
+def test_a_disk_never_waits_for_another_disks_search(tmp_path):
+    """Found live (v0.14.2): with a list shared by every disk, disk1 waited for
+    the search disk2 had started, then searched again; the other disks waited
+    for a slot meanwhile. disk1 must go through its phases while disk2 is
+    still looking through the index."""
+    disk2_searching, disk1_done = threading.Event(), threading.Event()
+    order = []
+
+    def rows(c, d):
+        if d == "disk2":
+            disk2_searching.set()
+            assert disk1_done.wait(10), "disk1 waited for disk2's search"
+        return [{"size": 1, "disk": d}]
+
+    def worker(ctx, disk, phase, rows, settings):
+        order.append((disk, phase))
+        if (disk, phase) == ("disk1", "sidecars"):
+            disk1_done.set()
+
+    scan, steps = fake_scan(tmp_path, ["disk1", "disk2"], ["metadata", "sidecars"], worker, candidates=rows)
+    engine.run_queue(scan, steps)
+    assert disk2_searching.is_set() and order.index(("disk1", "sidecars")) < order.index(("disk2", "metadata"))
+
+
+def test_a_disk_looking_through_the_index_shows_as_working(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "hash_image", "group"])
+    st.set(phase="walk")
+    st.disk("disk1", pos=1)
+    st.disk_finding("disk1", "hash_image", 2)
+    clock[0] += 150
+    v = progress_view(st.snapshot(), clock[0])
+    d1 = v["disks"]["disk1"]
+    assert d1["finding"] and d1["phase_no"] == 2 and d1["finding_for"] == "2 min" and v["busy"] == 1
+    st.disk_phase("disk1", "hash_image", todo_files=3)
+    assert not progress_view(st.snapshot(), clock[0])["disks"]["disk1"].get("finding")
 
 
 def test_stop_interrupts_a_long_candidate_query(tmp_path):
@@ -215,3 +256,55 @@ def test_stop_interrupts_a_long_candidate_query(tmp_path):
     with pytest.raises(Stopped):
         engine.run_queue(scan, steps)
     assert time.monotonic() - t0 < 10
+
+
+def test_a_busy_disk_shows_a_clock_that_moves(monkeypatch):
+    # One long file (a big zip, a long video) must not look frozen: time in the
+    # phase, and on the current file once it takes a while.
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "archives", "group"])
+    st.set(phase="walk")
+    st.disk("disk1", pos=1)
+    st.disk_phase("disk1", "archives", todo_files=1, todo_bytes=10)
+    st.disk("disk1", current="/mnt/disk1/takeout-001.zip")
+    clock[0] += 5
+    d1 = progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+    assert d1["elapsed"] == "5 s" and "on_file" not in d1  # a quick file shows no file clock
+    clock[0] += 120
+    st.disk("disk1", current="/mnt/disk1/takeout-001.zip")  # the same file again keeps its clock
+    d1 = progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+    assert d1["elapsed"] == "2 min" and d1["on_file"] == "2 min"
+    st.disk("disk1", current="/mnt/disk1/takeout-002.zip")
+    assert "on_file" not in progress_view(st.snapshot(), clock[0])["disks"]["disk1"]
+
+
+def test_a_phase_with_nothing_to_count_shows_its_time(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(plan=["walk", "group"])
+    st.set(phase="group")
+    clock[0] += 90
+    v = progress_view(st.snapshot(), clock[0], last_times={"group": 600})
+    assert v["pct"] is None and v["elapsed"] == "1 min" and v["last_took"] == "10 min"
+
+
+def test_finding_similar_photos_shows_its_step_and_progress(monkeypatch):
+    # The last phase runs for the whole scan: its step and share of the work
+    # show, and a new phase starts with neither.
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    st = Status()
+    st.reset(job=1, type="scan", phase="starting")
+    st.set(plan=["walk", "group"])
+    st.set(phase="similar")
+    st.set(step="comparing 678,400 photos", unit="steps", done=3, todo=12)
+    v = progress_view(st.snapshot(), clock[0])
+    assert (v["phase_no"], v["unit"], v["pct"]) == (2, "steps", 25.0)
+    st.set(phase="media_pairs")
+    live = st.snapshot()
+    assert (live["step"], live["todo"], live["unit"]) == ("", 0, "")

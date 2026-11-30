@@ -218,3 +218,16 @@ def test_archive_list_starts_from_the_archives_not_every_file(unraid, conn):
     sql = next(s for s in sqls if "FROM archives a" in s)
     plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
     assert plan.startswith("SCAN a") and "files_size" not in plan, plan
+
+
+def test_rebuilt_groups_are_counted_again_while_the_scan_still_runs(unraid, conn):
+    # Steve's scan built its groups, then spent a long time on similar photos
+    # while the dashboard still showed 0 copies from before.
+    rev = [None]
+    s = summaries.Summaries(unraid.db_path, wait=5, running_every=3600, running_rev=lambda: rev[0])
+    jid = db.enqueue_job(conn, "scan")
+    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+    assert s.get(conn, "k", lambda c: 0).value == 0
+    assert s.get(conn, "k", lambda c: 1).value == 0  # still fresh
+    rev[0] = 1234.5  # the groups were rebuilt
+    assert s.get(conn, "k", lambda c: 7).value == 7

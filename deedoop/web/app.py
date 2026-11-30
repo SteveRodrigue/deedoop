@@ -200,7 +200,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # Heavy totals and checks show at once and refresh in the background
     # (summaries.py). Any POST can change what they count.
-    sums = summaries_mod.Summaries(cfg.db_path)
+    sums = summaries_mod.Summaries(cfg.db_path, running_rev=lambda: worker.status.value("groups_built"))
     app.state.summaries = sums
     app.add_middleware(ChangeCounter, on_change=sums.changed)
 
