@@ -87,7 +87,7 @@ MIGRATIONS: list[str] = [
         id          INTEGER PRIMARY KEY,
         type        TEXT NOT NULL,          -- scan, benchmark
         params      TEXT NOT NULL DEFAULT '{}',
-        state       TEXT NOT NULL DEFAULT 'queued',  -- queued, running, done, failed, stopped
+        state       TEXT NOT NULL DEFAULT 'queued',  -- queued, running, done, failed, stopped (later: interrupted)
         cursor      TEXT NOT NULL DEFAULT '{}',
         progress    TEXT NOT NULL DEFAULT '{}',
         error       TEXT,
@@ -434,6 +434,19 @@ MIGRATIONS: list[str] = [
     CREATE INDEX similar_pairs_dist ON similar_pairs(pdist, ddist, a, b);
     CREATE INDEX media_pairs_score ON media_pairs(score DESC, a, b);
     """,
+    # After a restart a job no longer carries on by itself (restarts.py): it waits
+    # as 'interrupted', and a notice says what happened, with Resume and Dismiss.
+    """
+    CREATE TABLE notices (
+        id          INTEGER PRIMARY KEY,
+        kind        TEXT NOT NULL,      -- 'restart' (a clean stop) or 'crash' (no clean stop)
+        job_id      INTEGER REFERENCES jobs(id) ON DELETE SET NULL,  -- the job it stopped, if any
+        resumed     INTEGER NOT NULL DEFAULT 0,  -- 1: the job carried on by itself (the Setup option)
+        last_start  REAL,               -- when the deedoop that stopped had started
+        created_at  REAL NOT NULL,
+        closed_at   REAL                -- Resume or Dismiss pressed
+    );
+    """,
 ]
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -489,6 +502,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "public_view": False,
     # Host names the web UI answers to (DNS-rebinding guard). Empty: any.
     "allowed_hosts": [],
+    # After a restart (an update, a reboot, a crash) a job that was running waits
+    # for Resume on the Dashboard. True: it carries on by itself (restarts.py).
+    "resume_after_restart": False,
     "schedule_enabled": False,
     "schedule_start": "01:00",
     "schedule_end": "07:00",

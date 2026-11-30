@@ -439,3 +439,10 @@ table.checks td:last-child { width: 1%; white-space: nowrap; }
 .pill .spinner { display: inline-block; width: 8px; height: 8px; border-width: 2px; margin-right: 5px; vertical-align: -1px; }
 .counting { font-style: italic; }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-top-color: var(--accent); } }
+
+/* A job stopped by a restart, or an unclean stop (restarts.py). */
+.restart-notice { border-color: var(--accent); --edge: var(--accent); }
+.restart-notice.warn { border-color: var(--warn); --edge: var(--warn); }
+.restart-notice.warn h2 { color: var(--warn); }
+.restart-notice p { margin: 0 0 10px; }
+.restart-notice .row { margin-bottom: 10px; }
