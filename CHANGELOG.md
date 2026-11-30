@@ -9,6 +9,28 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.17.1] - 2026-11-30
+
+One disk's error no longer stalls the scan ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Fixed
+
+- When a job failed on one disk, the queue stopped giving out jobs but kept
+  running the job still in progress. With 2 slots, one disk went on walking
+  while the others sat on "waiting for a free slot" with a slot free, and the
+  error only showed once that walk ended. Now a failed job stops only its own
+  disk: the error is logged at once, the disk shows "stopped by an error" with
+  the reason, the other disks carry on, and the groups are still built. The
+  scan then ends as failed with that error, so the next scan tries the disk
+  again.
+- A disk shows "waiting for a free slot" only when every slot is in use.
+- Tar archives with names in an old encoding (Latin-1, like the test tars in a
+  backup of Python's own folder) stopped the disk's archive phase: SQLite
+  refused the names. They are now read as Latin-1 and indexed. An archive whose
+  contents still cannot be saved is noted as unreadable, and the disk goes on.
+- A file or folder whose name is not valid UTF-8 is skipped with a warning in
+  the scan log, instead of stopping the disk's walk.
+
 ## [0.17.0] - 2026-11-30
 
 Every video gets a thumbnail, even one the browser can't play ([#46](https://github.com/SteveRodrigue/deedoop/pull/46)).
