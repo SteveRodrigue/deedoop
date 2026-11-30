@@ -161,3 +161,21 @@ document.addEventListener("error", function (ev) {
   v.hidden = true;
   still.hidden = false;
 }, true);
+
+// Resource monitor in the header: no polling while the tab is hidden, and the
+// details close on a click elsewhere or Escape, like a menu.
+document.addEventListener("htmx:beforeRequest", function (ev) {
+  if (document.hidden && ev.detail && ev.detail.elt && ev.detail.elt.id === "res-poll") ev.preventDefault();
+});
+document.addEventListener("visibilitychange", function () {
+  var p = document.getElementById("res-poll");
+  if (!document.hidden && p && window.htmx) window.htmx.trigger(p, "res-refresh");
+});
+document.addEventListener("click", function (ev) {
+  var res = document.getElementById("res");
+  if (res && res.open && !res.contains(ev.target)) res.open = false;
+});
+document.addEventListener("keydown", function (ev) {
+  var res = document.getElementById("res");
+  if (ev.key === "Escape" && res && res.open) { res.open = false; res.querySelector("summary").focus(); }
+});

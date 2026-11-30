@@ -9,6 +9,23 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.19.0] - 2026-11-30
+
+A small resource monitor in the header: CPU, memory and disk I/O at a glance ([#PRNUM](https://github.com/SteveRodrigue/deedoop/pull/PRNUM)).
+
+### Added
+
+- Every page's header shows deedoop's CPU and memory use and its disk reads and
+  writes per second, with a small bar for the busiest disk. A click opens the
+  details: deedoop next to the whole server (CPU, memory, disk read and write)
+  and each busy disk with its read and write speed and how busy it is; on Unraid
+  the drives are named as in Unraid (parity, disk 1, ...).
+- The numbers come from the container's cgroup (v1 or v2) and `/proc`, are taken
+  at most once a second however many pages are open, refresh every 3 seconds
+  while a page is visible, and never read the index, so they stay quick while a
+  scan holds the database. On a narrower window the monitor becomes three small
+  upright bars.
+
 ## [0.17.0] - 2026-11-30
 
 Every video gets a thumbnail, even one the browser can't play ([#46](https://github.com/SteveRodrigue/deedoop/pull/46)).

@@ -34,6 +34,7 @@ from .. import (
     pace,
     plans,
     queries,
+    resources,
     restarts,
     scanners,
     similar,
@@ -204,6 +205,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     app.state.summaries = sums
     app.add_middleware(ChangeCounter, on_change=sums.changed)
 
+    # The header's resource monitor reads /proc and the cgroup, never the index.
+    app.state.monitor = resources.Monitor()
+
     def jobbar_view() -> tuple[dict | None, list[dict]]:
         """The running job for the status bar at the bottom of every page: what,
         which phase, how far, how fast; and any restart notice (restarts.py). No
@@ -233,7 +237,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         jobbar, notices = jobbar_view()
         return {"session": sess, "signed_in": sess is not None, "jobbar": jobbar, "restart_notices": notices,
                 "needs_confirm": sess is not None and not sess.recently_confirmed(),
-                "legacy_password": cfg.legacy_password_set,
+                "legacy_password": cfg.legacy_password_set, "sysload": request.app.state.monitor.recent(),
                 "public_view": getattr(request.state, "public_view", False)}
 
     templates = Jinja2Templates(directory=HERE / "templates", context_processors=[auth_context])
@@ -583,6 +587,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     @app.get("/partials/jobbar", response_class=HTMLResponse)
     def jobbar_partial(request: Request):
         return templates.TemplateResponse(request, "_jobbar.html", {})
+
+    @app.get("/partials/resources", response_class=HTMLResponse)
+    def resources_partial(request: Request):
+        """The header's resource monitor, polled every few seconds by every open page.
+        Rendered without the page context, whose job bar and notices read the
+        index: this answer comes from /proc and the cgroup only, so it stays quick
+        while a scan holds the database."""
+        html = templates.env.get_template("_resources_oob.html").render(r=request.app.state.monitor.reading())
+        return HTMLResponse(html)
 
     @app.get("/partials/status", response_class=HTMLResponse)
     def status_partial(request: Request):

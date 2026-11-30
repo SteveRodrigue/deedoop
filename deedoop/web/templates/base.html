@@ -36,6 +36,14 @@
     <a href="/setup" class="{{ 'on' if nav == 'setup' }}">Setup</a>
   </nav>
   {% endif %}
+  {% if signed_in or public_view %}{% from "_resources.html" import mini, panel %}
+  {# Resource monitor (resources.py): polled every 3 s while the page is visible (app.js pauses it when hidden). #}
+  <details class="res" id="res">
+    <summary title="Server load: click for details"><span class="sr-only">Server load: </span><span id="res-mini" class="res-mini">{{ mini(sysload) }}</span></summary>
+    <div id="res-panel" class="res-panel" aria-live="off">{{ panel(sysload) }}</div>
+    <span id="res-poll" hidden hx-get="/partials/resources" hx-trigger="load, every 3s, res-refresh" hx-swap="none"></span>
+  </details>
+  {% endif %}
   {% if gate and gate.open %}<a class="ro on" href="/changes" title="Changes are allowed. Nothing is changed until you confirm it on the Changes screen.">changes allowed</a>
   {% else %}<span class="ro" title="deedoop only reads your files: {{ 'changes are turned off in Setup' if not (gate and gate.allowed) else '/mnt is mounted read-only' }}.">read-only</span>{% endif %}
   {% if session %}

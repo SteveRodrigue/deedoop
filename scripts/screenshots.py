@@ -203,6 +203,7 @@ def make_client(cfg: AppConfig):
     finally:
         c.close()
     client = TestClient(create_app(cfg, worker=Worker(cfg)), base_url=BASE)
+    client.app.state.monitor = DemoMonitor()
     client.__enter__()
     r = client.post("/login", data={"username": USER, "password": PASSWORD}, follow_redirects=False)
     if r.status_code != 303:
@@ -214,6 +215,34 @@ def make_client(cfg: AppConfig):
     finally:
         c.close()
     return client
+
+
+MB = 1_000_000
+
+
+class DemoMonitor:
+    """The header's resource monitor with fixed numbers from a busy Unraid server,
+    so the screenshots don't show this machine's load (resources.Monitor shape)."""
+
+    DISKS = [("sdd", "disk 3", 81.4 * MB, 0, 72.0), ("sdb", "parity", 0, 0.4 * MB, 6.0),
+             ("nvme0n1", "nvme0n1", 0.2 * MB, 1.2 * MB, 3.0)]
+    READING = {
+        "window": 3.0, "more_disks": 0, "idle_disks": 5, "disk_count": 8,
+        "app": {"cpus": 8, "cpu_limited": False, "cpu_cores": 1.52, "cpu_pct": 19.0,
+                "mem_used": 1_420_000_000, "mem_limit": 33_600_000_000, "mem_pct": 4.2,
+                "read_bps": 81.2 * MB, "write_bps": 1.1 * MB},
+        "host": {"cpus": 8, "cpu_pct": 27.0, "mem_total": 33_600_000_000, "mem_used": 9_800_000_000,
+                 "mem_pct": 29.2, "read_bps": 81.6 * MB, "write_bps": 1.6 * MB},
+        "disks": [{"name": n, "label": label, "read_bps": r, "write_bps": w, "busy_pct": b}
+                  for n, label, r, w, b in DISKS],
+    }
+    READING["busiest"] = READING["disks"][0]
+
+    def reading(self) -> dict:
+        return self.READING
+
+    def recent(self) -> dict:
+        return self.READING
 
 
 def wait_idle(client, timeout=600) -> None:
@@ -294,17 +323,20 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             ctx.route(f"{BASE}/**", forward)
             return ctx, ctx.new_page()
 
-        def snap(name: str, url: str, theme: str, viewport=DESKTOP, scale=1, mobile=False, scroll_to=""):
+        def snap(name: str, url: str, theme: str, viewport=DESKTOP, scale=1, mobile=False, scroll_to="",
+                 click="", clip=None):
             ctx, pg = page(theme, viewport, scale, mobile)
             pg.goto(BASE + url)
             pg.wait_for_load_state("networkidle")
+            if click:
+                pg.click(click)
             if scroll_to:
                 pg.locator(scroll_to).first.evaluate("e => { const h = document.querySelector('header');"
                     " const top = h && getComputedStyle(h).position === 'sticky' ? h.offsetHeight : 0;"
                     " window.scrollTo(0, e.getBoundingClientRect().top + window.scrollY - top - 12); }")
                 pg.wait_for_load_state("networkidle")
             pg.evaluate("document.fonts.ready")
-            pg.screenshot(path=str(out / name))
+            pg.screenshot(path=str(out / name), clip=clip)
             ctx.close()
             print("wrote", out / name)
 
@@ -325,6 +357,11 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("videos-grid-dark.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "dark")
             snap("video-unplayable-dark.png", f"/file/{avi}", "dark")
             snap("video-unplayable-phone.png", f"/file/{avi}", "light", PHONE, scale=2, mobile=True)
+            # The header's resource monitor, opened.
+            top = {"x": 700, "y": 0, "width": 900, "height": 420}
+            snap("monitor-light.png", "/duplicates", "light", scale=2, click="#res > summary", clip=top)
+            snap("monitor-dark.png", "/duplicates", "dark", scale=2, click="#res > summary", clip=top)
+            snap("monitor-phone.png", "/duplicates", "dark", PHONE, scale=2, mobile=True, click="#res > summary")
         browser.close()
 
 
