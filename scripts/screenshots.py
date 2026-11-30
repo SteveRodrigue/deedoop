@@ -158,6 +158,19 @@ def build_array(mnt: Path) -> None:
         z.writestr("Takeout/Google Photos/Photos from 2019/IMG_20190614_000112.jpg", jpg(landscape(100)))
     put(mnt / "disk3/Takeout/takeout-20250301T101010Z-001.zip", buf.getvalue(), 200)
 
+    # An older Takeout that was unzipped into disk3/Takeout: every file is on disk
+    # byte for byte (100% exact), and one whose photo is on disk only recompressed
+    # (100% exact or similar). The Archives screen offers to remove both.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for f in sorted((mnt / "disk3/Takeout/Google Photos").rglob("*.jpg"))[:12]:
+            z.writestr(str(f.relative_to(mnt / "disk3")), f.read_bytes())
+    put(mnt / "disk3/Takeout/takeout-20231105T080000Z-001.zip", buf.getvalue(), 400)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Takeout/Google Photos/Photos from 2019/IMG_20190614_000112.jpg", jpg(landscape(100), 70, 0.6))
+    put(mnt / "disk3/Takeout/takeout-20220610T120000Z-001.zip", buf.getvalue(), 500)
+
     # Documents and installers: exact copies with other names, in other shares.
     docs = {
         "Documents/Taxes/2023 return.pdf": 1_400_000, "Documents/Manuals/NAS manual.pdf": 2_200_000,
@@ -325,6 +338,11 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("videos-grid-dark.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "dark")
             snap("video-unplayable-dark.png", f"/file/{avi}", "dark")
             snap("video-unplayable-phone.png", f"/file/{avi}", "light", PHONE, scale=2, mobile=True)
+            snap("archives-light.png", "/archives", "light")
+            snap("archives-dark.png", "/archives", "dark")
+            snap("archives-phone.png", "/archives", "light", PHONE, scale=2, mobile=True)
+            snap("archive-remove-light.png", "/archives/remove", "light")
+            snap("archive-remove-similar-dark.png", "/archives/remove?level=similar", "dark")
         browser.close()
 
 

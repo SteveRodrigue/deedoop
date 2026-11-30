@@ -890,8 +890,14 @@ def archive_list(conn: sqlite3.Connection) -> list[dict]:
             e[k_out] += r[k_in] or 0
         e["errors"] += 1 if r["error"] else 0
         e["indexed"] = e["indexed"] and r["indexed_at"] is not None
+    from .archive_index import level_of
+
     for e in out.values():
         e["covered"] = (e["exact"] + e["image"] + e["similar"]) / e["members"] if e["members"] else 0.0
+        # Rounded down, so 100% always means every file (99.6% shows as 99%).
+        e["exact_pct"] = 100 * e["exact"] // e["members"] if e["members"] else 0
+        e["any_pct"] = 100 * (e["exact"] + e["image"] + e["similar"]) // e["members"] if e["members"] else 0
+        e["level"] = level_of(e, e["members"], e["errors"])
     return sorted(out.values(), key=lambda e: (-e["new_bytes"], e["label"].lower()))
 
 
