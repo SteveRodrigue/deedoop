@@ -940,7 +940,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             r = c.execute(sql, (file_id,)).fetchone()
         finally:
             c.close()
-        if r is None or r["ext"] not in THUMB_EXTS:
+        if r is None or (r["ext"] not in THUMB_EXTS and r["ext"] not in av.VIDEO_EXTS):
             return Response(status_code=404)
         if not queries.can_thumb(r):
             return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
@@ -950,16 +950,77 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             for old in folder.glob(f"{file_id}-*.jpg"):  # the file changed since
                 old.unlink(missing_ok=True)
             try:
-                if r["container_id"]:
+                if r["ext"] in av.VIDEO_EXTS:
+                    still = video_still(file_id)
+                    if still is None:
+                        return Response(status_code=404)
+                    make_thumbnail(str(still), dest, size)
+                elif r["container_id"]:
                     archive = str(Path(r["path"]) / r["c1_dir"] / r["c1_name"])
                     member = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
                     make_thumbnail(io.BytesIO(read_member_bytes(archive, member)), dest, size)
                 else:
                     make_thumbnail(str(Path(r["path"]) / r["dir"] / r["name"]), dest, size)
-            except (NotAnImage, OSError, KeyError, zipfile.BadZipFile):
+            except (NotAnImage, OSError, KeyError, zipfile.BadZipFile, StillFailed):
                 return Response(PLACEHOLDER_SVG, media_type="image/svg+xml",
                                 headers={"Cache-Control": "max-age=300"})
         return FileResponse(dest, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+    still_slots = threading.BoundedSemaphore(2)  # a folder of videos starts at most two ffmpeg runs at a time
+
+    def video_still(file_id: int) -> Path | None:
+        """A 640-pixel JPEG of a frame from a loose video, made once with ffmpeg
+        and cached beside the thumbnails (DEEDOOP_THUMBS: /config or /tmp). It
+        works for every video ffmpeg decodes, including AVI, WMV and other
+        formats a browser cannot play, and the thumbnails of every size are
+        made from it, so a video is read once. Read-only (SC1); the path reaches
+        ffmpeg only through the checks in ``av`` (SC3). None when the file is
+        not an indexed, unchanged, present video; StillFailed when ffmpeg finds
+        no frame."""
+        c = conn()
+        try:
+            r = c.execute("SELECT f.dir, f.name, f.ext, f.size, f.mtime_ns, f.container_id, f.state, r.path, "
+                          "av.duration FROM files f JOIN roots r ON r.id = f.root_id "
+                          "LEFT JOIN av ON av.file_id = f.id WHERE f.id = ? AND r.enabled = 1",
+                          (file_id,)).fetchone()
+        finally:
+            c.close()
+        if r is None or r["container_id"] or r["state"] != "present" or r["ext"] not in av.VIDEO_EXTS:
+            return None
+        folder = cfg.thumbs_dir / "poster" / f"{file_id % 256:02x}"
+        dest = folder / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
+        if dest.exists():
+            return dest
+        path = Path(r["path"]) / r["dir"] / r["name"]
+        try:
+            st = path.lstat()  # a symlink swapped in after the scan is not followed
+        except OSError:
+            return None
+        if path.is_symlink() or not path.is_file() or (st.st_size, st.st_mtime_ns) != (r["size"], r["mtime_ns"]):
+            return None
+        # The middle of the video when the scan knows its length, else a few
+        # seconds in; the first frame when that finds none (a short clip).
+        t = (r["duration"] or 0) / 2 or 5.0
+        with still_slots:
+            if dest.exists():  # another request made it while this one waited
+                return dest
+            data = b""
+            for at in (t, 0.0):
+                try:
+                    data = av.poster(str(path), at)
+                except (OSError, RuntimeError, ValueError):
+                    data = b""
+                if data.startswith(b"\xff\xd8"):
+                    break
+            if not data.startswith(b"\xff\xd8"):
+                raise StillFailed(r["name"])
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob(f"{file_id}-*.jpg"):  # the file changed since
+                old.unlink(missing_ok=True)
+            tmp = dest.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+        return dest
 
     @app.get("/media/{file_id}")
     def media_file(file_id: int):
@@ -973,7 +1034,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           (file_id,)).fetchone()
         finally:
             c.close()
-        if r is None or r["container_id"] or r["state"] != "present" or r["ext"] not in PLAYABLE:
+        if r is None or r["container_id"] or r["state"] != "present" or r["ext"] not in av.PLAYABLE:
             return Response(status_code=404)
         path = Path(r["path"]) / r["dir"] / r["name"]
         try:
@@ -982,7 +1043,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return Response(status_code=404)
         if not path.is_file() or path.is_symlink() or (st.st_size, st.st_mtime_ns) != (r["size"], r["mtime_ns"]):
             return Response(status_code=404)
-        return FileResponse(path, media_type=PLAYABLE[r["ext"]], headers={"Cache-Control": "private, max-age=3600"},
+        return FileResponse(path, media_type=av.PLAYABLE[r["ext"]], headers={"Cache-Control": "private, max-age=3600"},
                             content_disposition_type="inline")
 
     @app.get("/review", response_class=HTMLResponse)
@@ -1001,7 +1062,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                     c, decided=decided, limit=100 if decided else 2)) if p]
                 for p in pairs:
                     for side in (p["a"], p["b"]):
-                        side["play"] = side["ext"] in PLAYABLE
+                        side["play"] = av.plays_in_browser(side["ext"], side["vcodec"])
                 return render(request, "review_media.html", pairs=pairs, view="decided" if decided else "queue",
                               counts=media_counts, photo_counts=photo_counts, settings=s, heavy=heavy,
                               decisions=media_similar.DECISIONS, done=done, msg=msg,
@@ -1039,37 +1100,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.get("/poster/{file_id}")
     def poster(file_id: int):
-        """A frame from the middle of a video, for the review queue (milestone 8).
-        Read-only; made once with ffmpeg and cached like thumbnails (SC1, SC3)."""
-        c = conn()
+        """A frame from the middle of a video, for the review queue (milestone 8)
+        and the players' poster. Read-only; made once with ffmpeg and cached like
+        thumbnails (SC1, SC3)."""
         try:
-            r = c.execute("SELECT f.dir, f.name, f.size, f.mtime_ns, f.container_id, f.state, r.path, av.duration "
-                          "FROM files f JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id "
-                          "WHERE f.id = ? AND r.enabled = 1 AND av.kind = 'video' AND av.error IS NULL",
-                          (file_id,)).fetchone()
-        finally:
-            c.close()
-        if r is None or r["container_id"] or r["state"] != "present":
+            dest = video_still(file_id)
+        except (OSError, StillFailed):
+            return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
+        if dest is None:
             return Response(status_code=404)
-        folder = cfg.thumbs_dir / "poster" / f"{file_id % 256:02x}"
-        dest = folder / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
-        if not dest.exists():
-            path = Path(r["path"]) / r["dir"] / r["name"]
-            try:
-                st = path.lstat()
-                if path.is_symlink() or (st.st_size, st.st_mtime_ns) != (r["size"], r["mtime_ns"]):
-                    return Response(status_code=404)
-                data = av.poster(str(path), (r["duration"] or 0) / 2)
-            except (OSError, RuntimeError, ValueError):
-                return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
-            if not data.startswith(b"\xff\xd8"):
-                return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
-            folder.mkdir(parents=True, exist_ok=True)
-            for old in folder.glob(f"{file_id}-*.jpg"):
-                old.unlink(missing_ok=True)
-            tmp = dest.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(dest)
         return FileResponse(dest, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
     @app.post("/review/decide")
@@ -1573,14 +1612,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     return app
 
 
-# What the browser's <audio> and <video> elements are given (milestone 7).
-PLAYABLE = {
-    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "flac": "audio/flac", "wav": "audio/wav",
-    "ogg": "audio/ogg", "opus": "audio/ogg", "oga": "audio/ogg", "webm": "video/webm", "mp4": "video/mp4",
-    "m4v": "video/mp4", "mov": "video/quicktime", "mkv": "video/x-matroska",
-}
-
 PLAN_LIMIT = 50_000  # files in one preview; narrow the folder or filters for more
+
+class StillFailed(Exception):
+    """ffmpeg found no frame to show for a video."""
+
 
 PLACEHOLDER_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 30"><rect width="40" height="30" fill="#8884"/>'

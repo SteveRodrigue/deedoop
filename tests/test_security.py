@@ -629,6 +629,45 @@ def test_m8_fingerprints_and_posters_cannot_open_other_files(tmp_path):
         av.poster("concat:/mnt/a.mp4|/mnt/b.mp4", 1.0)
 
 
+@pytest.mark.skipif(not __import__("deedoop.av").av.tools_available(), reason="ffmpeg not installed")
+def test_video_thumbnails_only_read_the_indexed_file(unraid, conn):
+    """SC1, SC3, SC4 (video thumbnails for every video): /thumb now runs ffmpeg
+    for any video, playable or not. It must read only the file the scan
+    indexed: not a symlink swapped in since, not a file that changed, and never
+    a video inside an archive (archives are not extracted)."""
+    import subprocess
+    import zipfile
+
+    from tests.conftest import scan
+
+    m = unraid.mnt
+    db.set_settings(conn, {"shares": ["Docs"], "archives_everywhere": True})
+    secret = m / "disk1/Docs/secret.avi"
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    for p in (secret, m / "disk1/Docs/swap.avi", m / "disk1/Docs/grows.avi"):
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=d=2:s=64x64",
+                        "-c:v", "mpeg4", str(p)], check=True)
+    with zipfile.ZipFile(m / "disk1/Docs/clips.zip", "w") as z:
+        z.write(secret, "inside.avi")
+    scan(unraid)
+    ids = dict(conn.execute("SELECT name, id FROM files"))
+    swap = m / "disk1/Docs/swap.avi"
+    swap.unlink()
+    swap.symlink_to(secret)
+    with open(m / "disk1/Docs/grows.avi", "ab") as f:
+        f.write(b"\0" * 64)
+    with make_client(unraid) as client:
+        assert client.get(f"/thumb/{ids['secret.avi']}").headers["content-type"] == "image/jpeg"  # it works
+        for name in ("swap.avi", "grows.avi"):
+            assert client.get(f"/thumb/{ids[name]}").status_code == 404, name
+            assert client.get(f"/poster/{ids[name]}").status_code == 404, name
+        r = client.get(f"/thumb/{ids['inside.avi']}")
+        assert r.headers["content-type"].startswith("image/svg+xml")  # a placeholder, nothing extracted
+        assert client.get(f"/poster/{ids['inside.avi']}").status_code == 404
+    shot = [p.name for p in (unraid.thumbs_dir / "poster").rglob("*.jpg")]
+    assert all(not n.startswith((f"{ids['swap.avi']}-", f"{ids['grows.avi']}-")) for n in shot)
+
+
 # -- milestone 7.5: built-in HTTPS and the scan log (SC8) ------------------------
 
 

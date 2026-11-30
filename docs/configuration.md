@@ -45,7 +45,7 @@ See [`docker-compose.yml`](../docker-compose.yml) for a Compose example.
 | `DEEDOOP_TRUSTED_PROXIES` | (none) | Comma-separated reverse-proxy addresses or networks whose `X-Forwarded-For`/`-Proto` headers are believed |
 | `DEEDOOP_HTTPS` | `off` | `on` serves HTTPS on the web UI port instead of HTTP |
 | `DEEDOOP_TLS_CERT`, `DEEDOOP_TLS_KEY` | `/config/tls/cert.pem`, `/config/tls/key.pem` | Your certificate (with any intermediates) and its key. If missing or unusable, deedoop uses a self-signed certificate in `/config/tls/self-signed.*` |
-| `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and poster cache. `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
+| `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and video frame cache (one frame per video, made with ffmpeg the first time it is shown). `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
 | `DEEDOOP_THUMB_CACHE_MB` | `1024` | Size limit of the thumbnail cache; the oldest go first |
 | `DEEDOOP_TLS_NAMES` | (none) | Comma-separated extra host names and IP addresses for the self-signed certificate, for example `tower.local,192.168.1.10` |
 

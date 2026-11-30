@@ -320,8 +320,9 @@ def test_media_pages(unraid, conn, music):
         r = client.get("/browse?loc=share:Docs&length=short")
         assert "clip.mp4" in r.text and "song.mp3" in r.text
         fid = conn.execute("SELECT id FROM files WHERE name = 'clip.mp4'").fetchone()[0]
-        r = client.get(f"/file/{fid}")
-        assert f'src="/media/{fid}"' in r.text and "mpeg4" in r.text
+        r = client.get(f"/file/{fid}")  # MPEG-4 part 2 (DivX, Xvid) in .mp4: a browser can't play it
+        assert f'src="/media/{fid}"' not in r.text and "mpeg4" in r.text and f'src="/poster/{fid}"' in r.text
+        assert "Can't play in the browser" in r.text
         r = client.get(f"/media/{fid}", headers={"Range": "bytes=0-99"})
         assert r.status_code == 206 and len(r.content) == 100 and r.headers["content-type"] == "video/mp4"
         sid = conn.execute("SELECT id FROM files WHERE name = 'song.mp3'").fetchone()[0]
@@ -377,3 +378,52 @@ def test_probe_json_round_trip_is_what_ffprobe_prints():
                         '"duration":"2.5"}],"format":{"format_name":"flac","tags":{"TITLE":"x"}}}')
     p = av.parse_probe(sample)
     assert p.duration == 2.5 and p.tags == {"title": "x"} and p.container == "flac"
+
+
+def test_plays_in_browser():
+    assert av.plays_in_browser("mp4", "h264") and av.plays_in_browser("webm", "vp9") and av.plays_in_browser("mp3")
+    assert av.plays_in_browser("mkv") and av.plays_in_browser("MOV", "HEVC")  # codec unknown or upper case
+    assert not av.plays_in_browser("avi", "h264") and not av.plays_in_browser("wmv") and not av.plays_in_browser(None)
+    assert not av.plays_in_browser("mp4", "mpeg4") and not av.plays_in_browser("mov", "mjpeg")
+    assert not av.plays_in_browser("wma")
+
+
+@needs_ffmpeg
+def test_every_video_gets_a_thumbnail_even_one_the_browser_cannot_play(unraid, conn):
+    from tests.test_web import make_client
+
+    m = unraid.mnt
+    db.set_settings(conn, {"shares": ["Docs"]})
+    video(m / "disk1/Docs/Videos/old.avi", seconds=4)
+    video(m / "disk1/Docs/Videos/clip.mp4")
+    video(m / "disk1/Docs/Videos/noprobe.avi", pattern="smptebars")
+    (m / "disk1/Docs/Videos/broken.avi").write_bytes(b"RIFF" + b"\0" * 400)
+    scan(unraid)
+    ids = dict(conn.execute("SELECT name, id FROM files"))
+    # The scan's ffprobe found no length for this one (the video scanner was off): a frame is still taken.
+    conn.execute("DELETE FROM av WHERE file_id = ?", (ids["noprobe.avi"],))
+    # Pretend the .mp4 holds H.264, which browsers play.
+    conn.execute("UPDATE av SET vcodec = 'h264' WHERE file_id = ?", (ids["clip.mp4"],))
+    conn.commit()
+    with make_client(unraid) as client:
+        for name in ("old.avi", "noprobe.avi", "clip.mp4"):
+            for s in (160, 320, 640):
+                r = client.get(f"/thumb/{ids[name]}?s={s}")
+                assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg", name
+                assert r.content[:2] == b"\xff\xd8"
+            assert client.get(f"/poster/{ids[name]}").headers["content-type"] == "image/jpeg"
+        # ffmpeg finds no frame: a placeholder, never an error page.
+        r = client.get(f"/thumb/{ids['broken.avi']}")
+        assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
+
+        r = client.get(f"/file/{ids['old.avi']}")
+        assert f'src="/poster/{ids["old.avi"]}"' in r.text and "<video" not in r.text
+        assert "Can't play in the browser" in r.text
+        r = client.get(f"/file/{ids['clip.mp4']}")
+        assert f'src="/media/{ids["clip.mp4"]}"' in r.text and f'poster="/poster/{ids["clip.mp4"]}"' in r.text
+        assert f'data-fallback="still-{ids["clip.mp4"]}"' in r.text  # app.js swaps in the frame if it won't play
+
+        r = client.get("/browse?loc=share:Docs&dir=Videos")
+        assert f'src="/thumb/{ids["old.avi"]}' in r.text
+    # The frame is cached: one ffmpeg run per video, every size made from it.
+    assert list((unraid.thumbs_dir / "poster").rglob(f"{ids['old.avi']}-*.jpg"))

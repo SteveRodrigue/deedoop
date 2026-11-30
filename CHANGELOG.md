@@ -9,6 +9,30 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.17.0] - 2026-11-30
+
+Every video gets a thumbnail, even one the browser can't play ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Added
+
+- Videos now have thumbnails everywhere photos do: Browse (grid and list), the
+  Duplicates lists, Organize and the file page. ffmpeg takes one frame from the
+  middle of the video (a few seconds in when the length isn't known yet), so it
+  works for AVI, WMV, FLV, MPEG-2, DivX, Xvid, MJPEG and anything else ffmpeg
+  reads, whether or not a browser can play it. The frame is made once per video
+  and cached with the other thumbnails (`DEEDOOP_THUMBS`), at most two at a
+  time, and every thumbnail size is cut from it.
+- The **Same recording** and **Re-encoded** groups on the Duplicates screen show
+  that frame for each video copy.
+
+### Changed
+
+- A video the browser can't play shows its frame and "Can't play in the
+  browser" instead of a broken player, on the file page and in the Review
+  queue. deedoop decides from the type and the codec (an .mp4 or .mov holding
+  DivX, Xvid, MJPEG or ProRes doesn't play either), and if the browser still
+  refuses a video, the player is swapped for the frame.
+
 ## [0.15.1] - 2026-11-30
 
 Each disk moves on to its next phase on its own again ([#44](https://github.com/SteveRodrigue/deedoop/pull/44)).

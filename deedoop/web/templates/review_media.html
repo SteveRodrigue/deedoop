@@ -5,13 +5,17 @@
 {% macro side(p, which, pr) %}
 <div class="side {{ 'keeper' if pr.keeper == which }}">
   {% if p.play and p.kind == "video" %}
-    <video class="player" controls preload="none" poster="/poster/{{ p.id }}" src="/media/{{ p.id }}"></video>
+    <video class="player" controls preload="none" poster="/poster/{{ p.id }}" src="/media/{{ p.id }}" data-fallback="still-{{ which }}-{{ p.id }}"></video>
+    <div id="still-{{ which }}-{{ p.id }}" hidden>
+      <img class="thumb l poster" src="/poster/{{ p.id }}" alt="A frame from {{ p.name }}" loading="lazy">
+      <p class="muted small">Can't play in the browser{% if p.vcodec %} ({{ p.vcodec }} video){% endif %}. This is a frame from the video.</p>
+    </div>
   {% elif p.kind == "video" %}
     <img class="thumb l poster" src="/poster/{{ p.id }}" alt="A frame from {{ p.name }}">
+    <p class="muted small">Can't play in the browser{% if p.vcodec %} ({{ p.vcodec }} video){% endif %}. This is a frame from the video.</p>
   {% elif p.play %}
     <audio class="player" controls preload="none" src="/media/{{ p.id }}"></audio>
-  {% endif %}
-  {% if not p.play %}<p class="muted small">Your browser can't play .{{ p.ext }} files here.</p>{% endif %}
+  {% else %}<p class="muted small">Can't play .{{ p.ext }} files in the browser.</p>{% endif %}
   <div class="row between" style="margin-top:8px">
     <strong style="overflow-wrap:anywhere"><a href="/file/{{ p.id }}">{{ p.name }}</a></strong>
     {% if pr.keeper == which %}<span class="pill ok" title="Lossless first, then the highest resolution or bitrate, then the longest, then the most tags">suggested keeper</span>{% endif %}

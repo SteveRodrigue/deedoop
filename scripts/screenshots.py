@@ -17,6 +17,8 @@ when it exists, else Playwright's own).
 import argparse
 import io
 import os
+import shutil
+import subprocess  # noqa: TID251 -- dev-only screenshot script, not in the image: ffmpeg makes demo videos
 import sys
 import tempfile
 import time
@@ -84,6 +86,21 @@ def put(path: Path, data: bytes, days_ago: float = 0) -> None:
     os.utime(path, (t, t))
 
 
+def clip(size: int, pattern: str, ext: str, r) -> bytes:
+    """A real video of about ``size`` bytes when ffmpeg is installed, so the
+    shots show its frame; random bytes (a placeholder thumbnail) otherwise."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return r.bytes(size)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / f"clip.{ext}"
+        seconds = 20
+        args = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"{pattern}:s=640x360", "-t", str(seconds),
+                "-c:v", "mpeg4", "-b:v", str(size * 8 // seconds), str(out)]  # constants and a temp path only
+        subprocess.run(args, check=True)  # noqa: S603 -- fixed arguments built above, no user input
+        return out.read_bytes()
+
+
 def song(path: Path, freq: int, title: str, artist: str, album: str, seconds: int = 40) -> None:
     """A WAV song (two tones) with RIFF INFO tags; the same notes give the same audio stream."""
     t = np.arange(seconds * 22050) / 22050
@@ -147,9 +164,12 @@ def build_array(mnt: Path) -> None:
         "Documents/House/Inspection report.pdf": 3_100_000, "Documents/Scans/passport-scan.png": 900_000,
         "Media/Installers/ubuntu-24.04-desktop-amd64.iso": 24_000_000,
         "Media/Home videos/2018 Christmas.mp4": 18_000_000, "Media/Home videos/Lake trip.mov": 12_500_000,
+        "Media/Home videos/2009 Camping.avi": 11_000_000,
     }
+    videos = {"mp4": "testsrc2=r=25", "mov": "testsrc=r=25", "avi": "smptehdbars=r=25"}
     for rel, size in docs.items():
-        data = r.bytes(size)
+        ext = rel.rsplit(".", 1)[-1]
+        data = clip(size, videos[ext], ext, r) if ext in videos else r.bytes(size)
         share, rest = rel.split("/", 1)
         put(mnt / f"disk1/{rel}", data, 1000)
         stem, ext = os.path.splitext(Path(rest).name)
@@ -248,7 +268,7 @@ def prepare(work: Path):
     return client
 
 
-def shoot(client, out: Path, work: Path) -> None:
+def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
     def forward(route, request):
@@ -295,6 +315,16 @@ def shoot(client, out: Path, work: Path) -> None:
         snap("phone-dark.png", "/duplicates?method=similar", "dark", PHONE, scale=2, mobile=True,
              scroll_to="details.group")
         client.post("/scan/stop")
+        if extra:  # not in the README: the video stills, for a pull request
+            import sqlite3
+            ids = dict(sqlite3.connect(work / "config/deedoop.db").execute(
+                "SELECT name, id FROM files WHERE dir = 'Home videos' AND root_id IN "
+                "(SELECT id FROM roots WHERE disk = 'disk1')"))
+            avi = ids.get("2009 Camping.avi")
+            snap("videos-grid-light.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "light")
+            snap("videos-grid-dark.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "dark")
+            snap("video-unplayable-dark.png", f"/file/{avi}", "dark")
+            snap("video-unplayable-phone.png", f"/file/{avi}", "light", PHONE, scale=2, mobile=True)
         browser.close()
 
 
@@ -302,12 +332,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=Path, default=ROOT / "docs/images")
     ap.add_argument("--keep", action="store_true", help="keep the demo array and print where it is")
+    ap.add_argument("--extra", action="store_true", help="also shoot screens that are not in the README")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="deedoop-demo-", delete=not args.keep) as tmp:
         work = Path(tmp)
         client = prepare(work)
-        shoot(client, args.out, work)
+        shoot(client, args.out, work, args.extra)
         client.__exit__(None, None, None)
         if args.keep:
             print("demo array kept in", work)

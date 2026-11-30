@@ -109,6 +109,7 @@
   <div class="media-grid">
     {% for m in ms %}
     <div class="media-copy {{ 'keeper' if m.keeper }}">
+      {% if m.thumb %}<a href="/file/{{ m.file_id }}"><img class="thumb still" loading="lazy" src="/thumb/{{ m.file_id }}" alt="A frame from {{ m.user_path.rsplit("/", 1)[-1] }}"></a>{% endif %}
       <div title="{{ m.user_path }}"><a href="/file/{{ m.file_id }}"><strong>{{ m.user_path.rsplit("/", 1)[-1] }}</strong></a></div>
       <div class="muted small path" title="{{ m.user_path }}">{{ m.user_path.rsplit("/", 1)[0] }}</div>
       <div class="row" style="margin-top:4px">
