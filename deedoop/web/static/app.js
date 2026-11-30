@@ -25,7 +25,7 @@
   apply(get());
 })();
 
-// Review queue: K keep left, J keep right, B keep both, N not the same photo, S decide later.
+// Review queue: K keep left, J keep right, R remove both, B keep both, N not the same photo, S decide later.
 document.addEventListener("keydown", function (ev) {
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   var t = ev.target;

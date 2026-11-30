@@ -1424,6 +1424,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             c.close()
         return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal"), status_code=303)
 
+    @app.post("/marks/group/{group_id}/all")
+    def marks_group_all(group_id: int, back: str = Form("")):
+        c = conn()
+        try:
+            n = changes.mark_group_all(c, group_id)
+        finally:
+            c.close()
+        return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal; no copy will be kept"), status_code=303)
+
     @app.post("/marks/group/{group_id}/clear")
     def marks_group_clear(group_id: int, back: str = Form("")):
         c = conn()

@@ -64,6 +64,7 @@ DECISIONS = {
     "keep_a": "Same, keep left",
     "keep_b": "Same, keep right",
     "both": "Same, keep both",
+    "remove_both": "Remove both",
     "not_dup": "Not the same",
     "later": "Decide later",
 }
@@ -500,11 +501,14 @@ def counts(conn: sqlite3.Connection) -> dict:
     return {"pairs": pairs, "open": open_, "decided": pairs - open_}
 
 
-def removals(conn: sqlite3.Connection) -> list[tuple[int, int]]:
-    """(remove, keep) pairs from "Keep left" / "Keep right" decisions."""
-    out = []
-    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b')"):
-        if r["keep"] == r["ka"] and r["keep"] != r["kb"]:
+def removals(conn: sqlite3.Connection) -> list[tuple[int, int | None]]:
+    """(remove, keep) pairs from "Keep left" / "Keep right" decisions, and
+    (remove, None) for both files of a "Remove both" decision."""
+    out: list[tuple[int, int | None]] = []
+    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b', 'remove_both')"):
+        if r["decision"] == "remove_both":
+            out += [(r["a"], None), (r["b"], None)]
+        elif r["keep"] == r["ka"] and r["keep"] != r["kb"]:
             out.append((r["b"], r["a"]))
         elif r["keep"] == r["kb"] and r["keep"] != r["ka"]:
             out.append((r["a"], r["b"]))
