@@ -13,7 +13,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 Write access only on chosen folders: `/mnt` stays read-only on Unraid, and
 deedoop changes files only in the read/write paths you add for them
-([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+([#52](https://github.com/SteveRodrigue/deedoop/pull/52)).
 
 ### Added
 
