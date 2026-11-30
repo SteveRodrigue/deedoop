@@ -196,6 +196,72 @@ def test_archives_everywhere_and_broken_archives(unraid, conn, takeout):
     assert errs["broken.zip"] and "BadZipFile" in errs["broken.zip"]
 
 
+def test_takeout_found_without_any_folder_set(unraid, conn, takeout):
+    """Nobody has to know about Takeout folders: downloads named takeout-… are opened
+    wherever they are, and unzipped Takeout folders give their dates, with no folder
+    listed in Setup. Other archives stay closed unless "Every archive" is chosen."""
+    m = takeout
+    a = jpeg(photo(41))
+    write(m / "disk2/Backups/Downloads/takeout-20250101T000000Z-001.zip", make_zip({
+        "Takeout/Google Photos/2020/IMG_9.JPG": a}))
+    write(m / "disk2/Backups/Downloads/takeout-20250202T000000Z.tgz", make_tgz({"Takeout/Drive/notes.txt": b"n" * 5000}))
+    write(m / "disk1/Photos/Old/Takeout/Google Photos/2018/IMG_5.JPG", jpeg(photo(42)))
+    write(m / "disk1/Photos/Old/Takeout/Google Photos/2018/IMG_5.JPG.json", sidecar("IMG_5.JPG", ts=1514764800))
+    write(m / "disk1/Photos/Elsewhere/IMG_6.JPG.json", sidecar("IMG_6.JPG"))  # not in a Takeout folder
+    db.set_settings(conn, {"takeout_paths": []})
+    scan(unraid)
+    arcs = {r[0]: r[1] for r in conn.execute("SELECT f.name, a.takeout_set FROM archives a JOIN files f ON f.id = a.file_id")}
+    assert {"takeout-20240301T101010Z-001.zip", "takeout-20240301T101010Z-002.zip",
+            "takeout-20250101T000000Z-001.zip", "takeout-20250202T000000Z.tgz"} <= set(arcs)
+    assert "laptop.tar.gz" not in arcs and "elsewhere.zip" not in arcs  # not Takeout: closed
+    assert arcs["takeout-20250202T000000Z.tgz"]  # a single-part download is a Takeout set too
+    sidecars = {r[0] for r in conn.execute("SELECT f.name FROM sidecar_json s JOIN files f ON f.id = s.file_id")}
+    assert "IMG_5.JPG.json" in sidecars and "IMG_6.JPG.json" not in sidecars
+
+    db.set_settings(conn, {"archives_everywhere": True})
+    scan(unraid)
+    names = {r[0] for r in conn.execute("SELECT f.name FROM archives a JOIN files f ON f.id = a.file_id")}
+    assert {"laptop.tar.gz", "elsewhere.zip"} <= names
+
+
+def test_takeout_name_rules():
+    from deedoop.archive_index import in_takeout_folder, is_takeout_download
+
+    assert is_takeout_download("takeout-20240301T101010Z-001.zip")
+    assert is_takeout_download("Takeout-20240301T101010Z.tgz")
+    assert not is_takeout_download("takeout-notes.txt") and not is_takeout_download("holiday.zip")
+    assert in_takeout_folder("/mnt/user/Photos/Takeout/Google Photos/a.json")
+    assert not in_takeout_folder("/mnt/user/Photos/Takeout.json") and not in_takeout_folder("/mnt/user/Takeouts/a.json")
+
+
+def test_archive_card_choice(unraid, conn):
+    """Setup's one archive choice is stored as the two settings it replaced; older
+    forms that post scan_archive and archives_everywhere still work."""
+    from tests.test_web import make_client
+
+    def post(client, **extra):
+        data = {"disk_mode": "single", "schedule_start": "01:00", "schedule_end": "07:00", **extra}
+        return client.post("/setup/settings", data=data, follow_redirects=True)
+
+    with make_client(unraid) as client:
+        def s():
+            return db.get_settings(conn)
+
+        r = client.get("/setup")
+        assert "Google Takeout only" in r.text and "Every archive" in r.text
+        assert "Open archives in every scanned folder" not in r.text
+        post(client, archive_scope="every")
+        assert s()["scanners"]["archive"] and s()["archives_everywhere"]
+        post(client, archive_scope="off")
+        assert not s()["scanners"]["archive"] and s()["archives_everywhere"]  # kept for when it comes back on
+        post(client, archive_scope="takeout")
+        assert s()["scanners"]["archive"] and not s()["archives_everywhere"]
+        post(client, scan_archive="1", archives_everywhere="1")
+        assert s()["scanners"]["archive"] and s()["archives_everywhere"]
+        r = post(client, archive_scope="sometimes")
+        assert "Unknown archive choice" in r.text and s()["archives_everywhere"]
+
+
 def test_7z_members(unraid, conn, tmp_path):
     py7zr = pytest.importorskip("py7zr")
     m = unraid.mnt
@@ -220,6 +286,8 @@ def test_archive_pages(unraid, conn, takeout):
 
     scan(unraid)
     with make_client(unraid) as client:
+        setup_page = " ".join(client.get("/setup").text.split())
+        assert "1 Takeout download (2 archives)" in setup_page
         r = client.get("/archives")
         assert r.status_code == 200
         assert "takeout-20240301T101010Z" in r.text and "2 parts" in r.text and "laptop.tar.gz" in r.text

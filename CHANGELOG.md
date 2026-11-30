@@ -9,6 +9,31 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.16.0] - 2026-11-30
+
+Google Takeout downloads are found by themselves, and archives have one clear setting (#PR).
+
+### Added
+
+- The archive scanner finds Google Takeout downloads on its own, wherever they
+  are on the scanned shares: zip and tgz files named `takeout-…` are opened,
+  and unzipped `Takeout` folders give their photos' dates. No folder needs to
+  be set first. The Setup card says how many Takeout downloads the last scan
+  found, with a link to the Archives screen.
+
+### Changed
+
+- Setup had two archive controls that looked alike: the "Archives and Google
+  Takeout" scanner and, apart from it, "Open archives in every scanned folder".
+  They are now one choice on the scanner card: **Google Takeout only**
+  (default), **Every archive** (slower: every zip, tar and 7z is read in full
+  once) or **Off**. Saved settings keep their meaning.
+- "Takeout and archive folders" became "Other folders of archives to open",
+  folded away on the same card: it is not needed for Takeout any more, only
+  for other folders of zip backups. Folders already listed there still work.
+- The Archives screen no longer asks for Takeout folders when nothing has been
+  opened yet; it says that the next scan looks for them.
+
 ## [0.15.0] - 2026-11-30
 
 A restart no longer starts a scan again by itself, and an unclean stop is reported ([#43](https://github.com/SteveRodrigue/deedoop/pull/43)).

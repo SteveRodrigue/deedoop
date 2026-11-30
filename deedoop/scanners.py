@@ -89,8 +89,9 @@ REGISTRY: dict[str, Scanner] = {s.key: s for s in [
     ),
     Scanner(
         key="archive", label="Archives and Google Takeout",
-        finds="Opens zip, tar and 7z files in your Takeout folders and compares their contents with your disks.",
-        cost="Reads each archive once in full; never extracts anything.",
+        finds="Finds your Google Takeout downloads on its own, zipped (files named takeout-…) or unzipped, "
+              "and shows which of the photos and files in them you already have.",
+        cost="Reads each archive it opens once in full; never extracts anything.",
         methods=(), exts=frozenset(exts_for("archive")),
         index="deedoop.engine:archive_index", index_phases=("archives", "sidecars"), group="deedoop.engine:archive_group",
     ),

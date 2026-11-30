@@ -307,6 +307,14 @@ label.keep { font-size: 12px; cursor: pointer; }
 .scanner.on { opacity: 1; border-color: var(--accent); }
 .scanner p { margin: 6px 0 0; }
 .scanner .sub { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); display: grid; gap: 4px; }
+/* The archive card: one choice (Off / Google Takeout only / Every archive) and its folders. */
+@media (min-width: 900px) { .scanner.wide { grid-column: span 2; } }
+.scanner .choices { border: 0; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
+.scanner .choices label.radio { display: flex; flex-wrap: nowrap; gap: 8px; align-items: flex-start; }
+.scanner .choices label.radio > span { flex: 1; min-width: 0; }
+.scanner .choices input { margin-top: 4px; flex: none; }
+.scanner details.sub summary { cursor: pointer; color: var(--muted); }
+.scanner details.sub textarea { width: 100%; box-sizing: border-box; margin-top: 4px; }
 /* Music view and players */
 .artists { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
 .artist { border: 1px solid var(--line); border-radius: 0; padding: 10px 12px; }

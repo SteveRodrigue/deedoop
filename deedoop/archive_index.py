@@ -28,6 +28,18 @@ def in_scope(paths: list[str], *candidates: str) -> bool:
     return False
 
 
+def is_takeout_download(name: str) -> bool:
+    """A Google Takeout download, found by its name: ``takeout-20240301T101010Z-001.zip``
+    (or ``.tgz``), and single-part ones without the ``-001``. These are opened
+    wherever they are, so nobody has to know where they saved them."""
+    return name.lower().startswith("takeout-") and archive_kind(name) is not None
+
+
+def in_takeout_folder(*paths: str) -> bool:
+    """A file inside an unzipped Takeout: some folder on its path is called ``Takeout``."""
+    return any(part.lower() == "takeout" for p in paths for part in p.split("/")[:-1])
+
+
 def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(ARCHIVE_EXTS)
     rows = conn.execute(
@@ -47,7 +59,7 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
         if not archive_kind(r["name"]):
             continue
         rel = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
-        if settings["archives_everywhere"] or in_scope(
+        if settings["archives_everywhere"] or is_takeout_download(r["name"]) or in_scope(
             paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"
         ):
             out.append(r)
@@ -55,10 +67,10 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
 
 
 def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | None = None) -> list[sqlite3.Row]:
-    """Takeout folders someone already extracted: read their JSON sidecars."""
+    """Takeout folders someone already extracted: read their JSON sidecars. They
+    are found by the ``Takeout`` folder Google puts at the top of every download,
+    and in any folder listed in Setup."""
     paths = settings["takeout_paths"]
-    if not paths:
-        return []
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
             FROM files f JOIN roots r ON r.id = f.root_id
@@ -72,7 +84,8 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
     out = []
     for r in rows:
         rel = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
-        if in_scope(paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"):
+        if in_takeout_folder(f"{r['user_path']}/{rel}") or in_scope(
+                paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"):
             out.append(r)
     return out
 

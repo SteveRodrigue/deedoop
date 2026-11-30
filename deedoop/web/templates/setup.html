@@ -82,12 +82,8 @@
   <div class="grid2">
     <label>Exclusions <span class="muted small">one pattern per line, matched against names and share-relative paths (* and ? work)</span>
       <textarea name="exclusions" rows="6">{{ settings.exclusions | join("\n") }}</textarea></label>
-    <label>Takeout and archive folders <span class="muted small">one path per line, such as /mnt/user/Backups/Takeout;
-      zip, tar and 7z files there are opened and their contents compared with your disks, while the archive scanner is on</span>
-      <textarea name="takeout_paths" rows="6">{{ settings.takeout_paths | join("\n") }}</textarea></label>
+    <p class="muted small">Archives and Google Takeout downloads are set on the <a href="#scanner-archive">archive scanner</a>, below.</p>
   </div>
-  <label class="radio"><input type="checkbox" name="archives_everywhere" value="1" {{ "checked" if settings.archives_everywhere }}>
-    Open archives in every scanned folder <span class="muted small">(slower: each archive is read once in full; archives are never extracted to disk)</span></label>
   <label>Ignore files smaller than <input type="number" name="min_size" min="1" value="{{ settings.min_size }}"> bytes</label>
 </section>
 
@@ -103,7 +99,39 @@
       <p class="muted small">Same bytes, any file type, any name. Quick hash first, BLAKE3 only for likely copies.</p>
     </div>
     {% for sc in scanner_rows %}
-    <div class="scanner {{ 'on' if sc.enabled and sc.available }}" id="scanner-{{ sc.key }}">
+    <div class="scanner {{ 'on' if sc.enabled and sc.available }}{{ ' wide' if sc.key == 'archive' }}" id="scanner-{{ sc.key }}">
+      {% if sc.key == "archive" %}
+      {#- One choice instead of an on/off box plus a separate "every folder" box: settings keep
+          scanners.archive and archives_everywhere, so older settings read the same. -#}
+      {%- set scope = "off" if not sc.enabled else ("every" if settings.archives_everywhere else "takeout") %}
+      <p><strong>{{ sc.label }}</strong>
+        {% if sc.enabled and not sc.available %}<span class="pill warn">needs {{ sc.missing | join(", ") }}</span>
+        {% elif sc.enabled %}<span class="pill ok">on</span>{% else %}<span class="pill">off</span>{% endif %}</p>
+      <p class="small">{{ sc.finds }}</p>
+      <fieldset class="choices">
+        <legend class="sr-only">Which archives to open</legend>
+        <label class="radio"><input type="radio" name="archive_scope" value="takeout" {{ "checked" if scope == "takeout" }}>
+          <span><strong>Google Takeout only</strong> <span class="muted small">(default)</span>. Opens every
+          <span class="mono">takeout-….zip</span> or <span class="mono">.tgz</span> on your shares and reads the dates in unzipped
+          <span class="mono">Takeout</span> folders, wherever they are. Other zip files are left closed.</span></label>
+        <label class="radio"><input type="radio" name="archive_scope" value="every" {{ "checked" if scope == "every" }}>
+          <span><strong>Every archive</strong>. Also opens every other zip, tar and 7z file on your shares and compares what is
+          inside. Much slower when you keep many archives: each one is read in full once.</span></label>
+        <label class="radio"><input type="radio" name="archive_scope" value="off" {{ "checked" if scope == "off" }}>
+          <span><strong>Off</strong>. Archives are compared as whole files only, like any other file.</span></label>
+      </fieldset>
+      {% if takeout_found %}<p class="small"><span class="pill ok">found</span> {{ takeout_found.sets }} Takeout download{{ "s" if takeout_found.sets != 1 }}
+        ({{ takeout_found.files }} archive{{ "s" if takeout_found.files != 1 }}). <a href="/archives">See what is in them</a></p>
+      {% elif sc.enabled %}<p class="muted small">No Takeout download found yet. They are looked for at every scan.</p>{% endif %}
+      <details class="sub"{{ " open" if settings.takeout_paths }}>
+        <summary class="small">Other folders of archives to open</summary>
+        <label><span class="muted small">Not needed for Google Takeout. One folder per line, such as
+          <span class="mono">/mnt/user/Backups/Old phone</span>: every zip, tar and 7z file in it is opened, as with Every archive.</span>
+          <textarea name="takeout_paths" rows="3" aria-label="Other folders of archives to open">{{ settings.takeout_paths | join("\n") }}</textarea></label>
+      </details>
+      <p class="muted small">{{ sc.cost }}</p>
+      {% if sc.enabled and not sc.available %}<p class="flash err small">{{ sc.missing | join(" and ") }} {{ "is" if sc.missing | length == 1 else "are" }} not installed in this container, so this scanner is skipped.</p>{% endif %}
+      {% else %}
       <label class="radio"><input type="checkbox" name="scan_{{ sc.key }}" value="1" {{ "checked" if sc.enabled }}>
         <strong>{{ sc.label }}</strong>
         {% if sc.enabled and not sc.available %}<span class="pill warn">needs {{ sc.missing | join(", ") }}</span>
@@ -120,6 +148,7 @@
         <label class="radio">Match closeness <input type="number" name="similar_threshold" min="0" max="10" value="{{ settings.similar_threshold }}" style="width:5em">
           <span class="muted small">0 to 10, default 8; lower is stricter</span></label>
       </div>
+      {% endif %}
       {% endif %}
     </div>
     {% endfor %}
