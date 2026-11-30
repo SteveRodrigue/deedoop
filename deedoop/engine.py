@@ -167,41 +167,47 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
             if d in busy:
                 st.disk(d, pos=pos)
             else:
-                st.disk(d, pos=pos, busy=False, current="",
+                st.disk(d, pos=pos, busy=False, current="", finding="",
                         state=("waiting for a free slot" if n_slots > 1 else "waiting") if pending[d] else "finished")
         lowest = min(min([*pending[d], *([busy[d]] if d in busy else [])], default=len(steps)) for d in disks)
         st.set(phase=plan[min(lowest, len(plan) - 1)])  # "group" follows once the queue is empty
 
-    # What each phase reads, found once for every disk and shared out: the
-    # queries go through the whole index (on a 2M-file index each one takes
-    # from seconds to minutes, longer when the index is on the array), so a
-    # disk must not run its own copy of a query another disk just ran.
-    # ``fed`` counts, per disk, the phases that feed others and found work. A
-    # disk takes its share of a list only if nothing it depends on changed
-    # since the list was found: its own files for most phases, every disk's
-    # for the cross-disk ones.
-    fed = {d: 0 for d in disks}
-    found: dict[str, tuple[dict[str, int], dict[str, list]]] = {}
-    locks = {s.phase: threading.Lock() for s in steps}
+    # What each phase reads. Most phases only look at the disk's own files, so
+    # each disk finds its own list, on its own, and never waits for another
+    # disk (v0.14.4: a shared list made disks queue behind each other's search).
+    # The cross-disk phases compare every disk's files, so one list is found
+    # for every disk and shared out. ``fed`` counts, per disk and phase, the
+    # runs of a phase that feeds others and found work: a disk takes its share
+    # of a cross-disk list only if no disk fed new files in an earlier phase
+    # since the list was found.
+    fed = {d: [0] * len(steps) for d in disks}
+    found: dict[str, tuple[tuple, dict[str, list]]] = {}
 
-    def fresh(phase: str, seen: dict[str, int], disk: str) -> bool:
-        return seen == fed if phase in CROSS_DISK else seen.get(disk) == fed[disk]
+    def inputs(k: int) -> tuple:
+        return tuple(n for d in disks for n in fed[d][:k])
+    locks = {s.phase: threading.Lock() for s in steps if s.phase in CROSS_DISK}
+
+    def search(disk: str | None, step: Step) -> list:
+        t0 = time.monotonic()
+        rows = _query(ctx, step, disk)
+        if (took := time.monotonic() - t0) >= 10:
+            st.log("info", f"{disk + ': ' if disk else ''}finding files for {phase_name(step.phase).lower()}"
+                           f"{'' if disk else ' on every disk'} took {fmt_seconds(took)}")
+        return rows
 
     def candidates(disk: str, step: Step) -> list:
-        st.disk(disk, state="finding files to read", busy=False, current="")
+        st.disk_finding(disk, step.phase, plan.index(step.phase) + 1)
+        if step.phase not in CROSS_DISK:
+            return search(disk, step)
+        k = plan.index(step.phase)
         with locks[step.phase]:  # a second disk waits here for the list the first one is finding
-            seen, by_disk = found.get(step.phase, ({}, {}))
-            if disk not in by_disk or not fresh(step.phase, seen, disk):
-                seen = dict(fed)
-                t0 = time.monotonic()
-                rows = _query(ctx, step, None)
+            seen, by_disk = found.get(step.phase, ((), {}))
+            if disk not in by_disk or seen != inputs(k):
+                seen = inputs(k)
                 by_disk = {d: [] for d in disks}
-                for r in rows:
+                for r in search(None, step):
                     by_disk.setdefault(r["disk"], []).append(r)
                 found[step.phase] = (seen, by_disk)
-                if (took := time.monotonic() - t0) >= 10:
-                    st.log("info", f"Finding files for {phase_name(step.phase).lower()} on every disk took "
-                                   f"{fmt_seconds(took)}")
             return by_disk.pop(disk, [])
 
     def job(disk: str, i: int, catch_up: bool) -> tuple[int, bool]:
@@ -250,7 +256,7 @@ def run_queue(scan: Scan, steps: list[Step]) -> None:
                     continue
                 finished[d].add(i)
                 if steps[i].phase in FEEDS and (work or (ran and steps[i].phase == "walk")):
-                    fed[d] += 1  # (a walk may also have found files gone)
+                    fed[d][i] += 1  # (a walk may also have found files gone)
                 if work and steps[i].phase in FEEDS:
                     for other in disks:
                         for j in range(i + 1, len(steps)):
@@ -492,7 +498,7 @@ PHYS = "CASE WHEN f.container_id = 0 THEN f.dev || ':' || f.inode ELSE 'm' || f.
 _LIVE = f"""
     SELECT f.id, f.size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, f.container_id, {PHYS} AS phys,
            r.disk, r.path AS root_path {{extra}}
-    FROM files f JOIN roots r ON r.id = f.root_id {{join}}
+    FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id {{join}}
     WHERE f.state = 'present' AND r.enabled = 1 AND f.size >= :min
 """
 

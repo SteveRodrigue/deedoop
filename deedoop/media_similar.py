@@ -118,7 +118,7 @@ def drop(conn: sqlite3.Connection) -> None:
 # -- fingerprints ------------------------------------------------------------------------
 
 _LOOSE = """
-    FROM files f JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id
+    FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id
     WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND av.error IS NULL
 """
 

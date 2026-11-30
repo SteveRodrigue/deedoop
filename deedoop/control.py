@@ -145,6 +145,14 @@ class Status:
         with self._lock:
             self._data.setdefault("disks", {}).setdefault(name, {}).update(kw)
 
+    def disk_finding(self, name: str, phase: str, phase_no: int) -> None:
+        """A disk looks through the index for the files its next phase reads.
+        On a big index that can take minutes, so it shows as work, with a clock."""
+        with self._lock:
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            d.update(state="finding files to read", finding=phase, finding_no=phase_no,
+                     finding_since=self._active(time.time()), busy=False, current="")
+
     def disk_phase(self, name: str, phase: str, **kw: Any) -> None:
         """A disk starts a phase of its own (the scan's job queue, see
         ``engine.run_queue``): its counters and its clock start again."""
@@ -153,7 +161,7 @@ class Status:
             d = self._data.setdefault("disks", {}).setdefault(name, {})
             for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
                 d.pop(k, None)
-            d.update(phase=phase, phase_active=self._active(now), busy=True, current="", **kw)
+            d.update(phase=phase, phase_active=self._active(now), busy=True, current="", finding="", **kw)
             self._disk_samples.pop(name, None)
 
     def disk_phase_done(self, name: str) -> float:
@@ -369,6 +377,12 @@ def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked
                            "catch_up": bool(d.get("catch_up")), "pct": None, "eta": "", "unit": "files",
                            "done": 0, "todo": 0, "rough": False,
                            "last_took": fmt_seconds(last_took) if last_took and last_took >= 1 else ""}
+    if d.get("finding") and not out["busy"]:
+        # Looking through the index for this phase's files: work too, with a clock.
+        f = d["finding"]
+        out.update(finding=True, phase=f, phase_name=phase_name(f), phase_no=d.get("finding_no") or 0,
+                   finding_for=fmt_seconds(active - d.get("finding_since", active)))
+        return out
     if not out["busy"]:
         return out
     if phase == "walk":
@@ -408,12 +422,13 @@ def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
     busy = [v for v in views.values() if v["busy"]]
     # From the earliest phase a disk still has to do to the furthest one a disk is in now.
     lo = min([p for p in pos if p < end] or [end])
-    hi = max([lo, *(v["phase_no"] - 1 for v in busy if v["phase_no"])])
+    working = [v for v in views.values() if v["busy"] or v.get("finding")]
+    hi = max([lo, *(v["phase_no"] - 1 for v in working if v["phase_no"])])
     phases = {v["phase"] for v in busy}
     out: dict[str, Any] = {"plan": [{"key": p, "name": phase_name(p)} for p in plan], "per_disk": True,
                            "phase_no": lo + 1, "phase_hi": hi + 1, "phase_count": len(plan),
                            "phase_name": "", "pct": None, "eta": "", "rough": False, "unit": "files",
-                           "done": 0, "todo": 0, "busy": len(busy), "disks": views, "last_took": "",
+                           "done": 0, "todo": 0, "busy": len(working), "disks": views, "last_took": "",
                            "walk": phases == {"walk"},
                            "rate_files": live.get("rate_files", 0.0), "rate_bytes": live.get("rate_bytes", 0.0)}
     if len(phases) == 1:

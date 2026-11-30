@@ -33,7 +33,7 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path,
                    r.user_path, r.id AS root_id
-            FROM files f JOIN roots r ON r.id = f.root_id
+            FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
               AND f.ext IN ({",".join("?" * len(exts))})
               AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?)
@@ -61,7 +61,7 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
         return []
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
-            FROM files f JOIN roots r ON r.id = f.root_id
+            FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND f.ext = 'json'
               AND f.size <= {JSON_LIMIT}
               AND NOT EXISTS (SELECT 1 FROM sidecar_json s WHERE s.file_id = f.id)

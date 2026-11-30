@@ -9,6 +9,31 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.15.1] - 2026-11-30
+
+Each disk moves on to its next phase on its own again ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+
+### Fixed
+
+- Before a phase, a disk looks through the index for the files that phase
+  reads. Since 0.13.4 one search served every disk, so a disk that had just
+  walked waited for the search another disk had started, then searched again,
+  while the other disks waited for a slot: it looked like every disk waited for
+  the last one. Now each disk searches for its own files and never waits for
+  another disk. Only the three hashes that compare files across disks (quick,
+  full and stream) still share one search, and a disk's own phase finishing no
+  longer makes the other disks search again.
+- The searches read the index in the order it is stored instead of hopping
+  around it by file size. On an index on an array disk, that turns minutes of
+  random reads into one pass; here they ran 2 to 8 times faster on a
+  1.9-million-file test index.
+
+### Changed
+
+- A disk looking through the index shows as working: a spinner, the phase it
+  is getting ready for, and how long it has been looking. It counts among the
+  disks working in the scan header and the status bar.
+
 ## [0.14.2] - 2026-11-30
 
 A second browser stays quick while a scan runs ([#41](https://github.com/SteveRodrigue/deedoop/pull/41)).
