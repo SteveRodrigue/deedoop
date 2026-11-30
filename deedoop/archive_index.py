@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import time
 from collections import defaultdict
 
@@ -13,6 +14,7 @@ from .archives import ARCHIVE_EXTS, JSON_LIMIT, Member, archive_kind, parse_side
 from .hashing import Expected, FileChanged, _open
 from .limits import ArchiveTooLarge
 from .metadata import METADATA_EXTS
+from .names import readable
 from .scanner import ext_of
 
 # Version 2 (milestone 4) adds perceptual hashes for photos inside archives;
@@ -115,10 +117,23 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             except ArchiveTooLarge as e:
                 members, error = [], str(e)
             except Exception as e:  # noqa: BLE001 - a damaged archive must not stop the scan
-                members, error = [], f"{type(e).__name__}: {e}"[:300]
+                members, error = [], readable(f"{type(e).__name__}: {e}")[:300]
             if error:
                 st.log("warn", f"{path}: {error}")
-            store_archive(conn, row, members, ctx.job_id, error)
+            odd = [m.path for top in members for m in top.walk() if m.odd_name]
+            if odd:
+                st.log("warn", f"{path}: {len(odd):,} name{'s' if len(odd) > 1 else ''} inside "
+                               f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
+                               f"(first: {odd[0]})")
+            try:
+                skipped = store_archive(conn, row, members, ctx.job_id, error)
+                for name in skipped[:20]:
+                    st.log("warn", f"{path}: skipped {name}: it cannot be saved in the index")
+            except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
+                # contents the index cannot hold: note the archive as unreadable, go on with the next
+                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+                st.log("warn", f"{path}: {error}")
+                store_archive(conn, row, [], ctx.job_id, error)
             base += size
             st.disk(disk, done_bytes=base)
             st.add(disk, "done_files", 1)
@@ -156,58 +171,74 @@ def json_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dic
 
 
 def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Member], run_id: int,
-                  error: str | None) -> None:
+                  error: str | None) -> list[str]:
+    """Save one archive and its members. Returns the members that could not be
+    saved: they are left out, the rest of the archive is kept."""
     kind = archive_kind(row["name"])
     tp = takeout_part(row["name"])
     takeout_set = f"{row['root_id']}:{row['dir']}/{tp[0]}" if tp else None
     if takeout_set is None and any(m.path.startswith("Takeout/") for m in members[:50]):
         takeout_set = f"{row['root_id']}:{row['dir']}/{row['name']}"  # a single-part Takeout
     now = time.time()
+    skipped: list[str] = []
     with db.Tx(conn):
         conn.execute("DELETE FROM files WHERE container_id = ?", (row["id"],))  # a retry after a crash
-        _insert_members(conn, row, row["id"], members, run_id)
+        _insert_members(conn, row, row["id"], members, run_id, skipped)
         conn.execute(
             "INSERT OR REPLACE INTO archives(file_id, kind, takeout_set, part, members, unpacked, indexed_at, error, "
             "version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (row["id"], kind, takeout_set, tp[1] if tp else None, _count(members),
              sum(m.size for m in members), now, error, ARCHIVE_VERSION),
         )
+    return skipped
 
 
 def _count(members: list[Member]) -> int:
     return sum(1 + len(m.children) for m in members)
 
 
-def _insert_members(conn, row, container_id: int, members: list[Member], run_id: int) -> None:
+def _insert_members(conn, row, container_id: int, members: list[Member], run_id: int, skipped: list[str]) -> None:
     for m in members:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
-            "last_seen_run, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-            (row["root_id"], m.dir, m.name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
-             ext_of(m.name), run_id, m.error),
+        # One member that cannot be stored (text SQLite refuses) is left out on its
+        # own: the savepoint undoes its half-written rows, the archive goes on.
+        conn.execute("SAVEPOINT member")
+        try:
+            _insert_member(conn, row, container_id, m, run_id, skipped)
+        except UnicodeEncodeError:
+            conn.execute("ROLLBACK TO member")
+            skipped.append(readable(m.path))
+        conn.execute("RELEASE member")
+
+
+def _insert_member(conn, row, container_id: int, m: Member, run_id: int, skipped: list[str]) -> None:
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
+        "last_seen_run, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        (row["root_id"], m.dir, m.name, container_id, m.size, m.mtime_ns, row["dev"], row["inode"],
+         ext_of(m.name), run_id, m.error),
+    )
+    if not cur.rowcount:
+        return  # the same path twice in one archive: keep the first
+    fid = cur.lastrowid
+    if m.hashes and not m.error:
+        conn.executemany("INSERT INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
+                         [(fid, k, v) for k, v in m.hashes.items()])
+    if m.media is not None:
+        md = m.media
+        conn.execute(
+            "INSERT INTO media(file_id, mime, taken_at, camera, width, height, duration, gps_lat, gps_lon, "
+            "orientation, extracted_at, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, md.mime, md.taken_at, md.camera, md.width, md.height, md.duration, md.gps_lat, md.gps_lon,
+             md.orientation, time.time(), md.error),
         )
-        if not cur.rowcount:
-            continue  # the same path twice in one archive: keep the first
-        fid = cur.lastrowid
-        if m.hashes and not m.error:
-            conn.executemany("INSERT INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
-                             [(fid, k, v) for k, v in m.hashes.items()])
-        if m.media is not None:
-            md = m.media
-            conn.execute(
-                "INSERT INTO media(file_id, mime, taken_at, camera, width, height, duration, gps_lat, gps_lon, "
-                "orientation, extracted_at, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (fid, md.mime, md.taken_at, md.camera, md.width, md.height, md.duration, md.gps_lat, md.gps_lon,
-                 md.orientation, time.time(), md.error),
-            )
-        if m.sidecar:
-            sd = m.sidecar
-            conn.execute(
-                "INSERT INTO sidecar_json(file_id, title, taken_at, lat, lon, description) VALUES (?,?,?,?,?,?)",
-                (fid, sd["title"], sd["taken_at"], sd["lat"], sd["lon"], sd["description"]),
-            )
-        if m.children:
-            _insert_members(conn, row, fid, m.children, run_id)
+    if m.sidecar:
+        sd = m.sidecar
+        conn.execute(
+            "INSERT INTO sidecar_json(file_id, title, taken_at, lat, lon, description) VALUES (?,?,?,?,?,?)",
+            (fid, sd["title"], sd["taken_at"], sd["lat"], sd["lon"], sd["description"]),
+        )
+    if m.children:
+        _insert_members(conn, row, fid, m.children, run_id, skipped)
 
 
 # -- sidecar pairing ---------------------------------------------------------------
@@ -334,3 +365,120 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> 
                 (sum(counts.values()), counts["exact"], counts["image"], counts["similar"], counts["archive"],
                  counts["new"] + counts["unreadable"], new_bytes, aid),
             )
+
+
+# -- fully covered archives ------------------------------------------------------
+#
+# An archive whose every file is already on disk can be removed through the
+# Changes screen. Two levels, so you always know which one an archive reaches:
+#
+#   exact    every file has a byte-for-byte copy outside any archive
+#            (for example the folder you extracted the zip into);
+#   similar  every file is on disk as an exact copy, the same photo with other
+#            metadata, or a similar photo (recompressed or resized).
+#
+# Takeout JSON sidecars and small JSON files are not counted (as in the
+# coverage report); the removal screen says how many go with the archive.
+
+LEVELS = {
+    "exact": "100% exact",
+    "similar": "100% exact or similar",
+}
+LEVEL_STATUSES = {"exact": {"exact"}, "similar": {"exact", "image", "similar"}}
+
+
+def level_of(counts: dict, members: int, errors: int = 0) -> str | None:
+    """The best level an archive reaches from its member counts, or None."""
+    if not members or errors:
+        return None
+    if counts.get("exact", 0) == members:
+        return "exact"
+    if sum(counts.get(k, 0) for k in LEVEL_STATUSES["similar"]) == members:
+        return "similar"
+    return None
+
+
+def reaches(level: str | None, wanted: str) -> bool:
+    return level == "exact" or (level == "similar" and wanted == "similar")
+
+
+_LIVE_MEMBERS = """
+    SELECT m.id, m.dir, m.name, m.size, m.ext, hb.value AS hb, hi.value AS hi,
+           sj.file_id IS NOT NULL AS is_sidecar, {status} AS status
+    FROM files m
+    LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
+    LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
+    LEFT JOIN sidecar_json sj ON sj.file_id = m.id
+    WHERE (m.container_id = :top OR m.container_id IN (SELECT id FROM files WHERE container_id = :top))
+      AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id)
+"""
+
+
+def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None) -> dict:
+    """One archive file's coverage worked out from the index now (not the
+    saved counts): member statuses, its level, and the JSON files that are
+    not counted."""
+    a = conn.execute("SELECT error FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    counts: dict[str, int] = defaultdict(int)
+    members: list[sqlite3.Row] = []
+    json_files = 0
+    for r in conn.execute(_LIVE_MEMBERS.format(status=member_status_sql(":top", threshold)), {"top": file_id}):
+        if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
+            json_files += 1
+            continue
+        counts[r["status"]] += 1
+        members.append(r)
+    n = len(members)
+    errors = 1 if a is None or a["error"] else 0
+    return {"counts": dict(counts), "members": n, "rows": members, "json_files": json_files,
+            "level": level_of(counts, n, errors), "error": bool(errors)}
+
+
+def _loose_copies(conn: sqlite3.Connection, member: sqlite3.Row, status: str, threshold: int | None) -> list:
+    """Loose files that make ``member`` count as on disk, with their paths."""
+    base = """SELECT f.size, f.mtime_ns, f.dir, f.name, r.path AS root_path FROM files f JOIN roots r ON r.id = f.root_id
+              WHERE f.container_id = 0 AND f.state = 'present' AND r.enabled = 1 AND """
+    if status == "exact":
+        return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'blake3' AND value = ?)",
+                            (member["hb"],)).fetchall()
+    if status == "image":
+        return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'img_exact' AND value = ?)",
+                            (member["hi"],)).fetchall()
+    if status == "similar" and threshold is not None:
+        return conn.execute(base + """f.id IN (SELECT CASE WHEN sp.a = ? THEN sp.b ELSE sp.a END FROM similar_pairs sp
+                                               WHERE (sp.a = ? OR sp.b = ?) AND sp.pdist <= ?)""",
+                            (member["id"], member["id"], member["id"], int(threshold))).fetchall()
+    return []
+
+
+def _unchanged(r) -> bool:
+    path = f"{r['root_path']}/{r['dir']}/{r['name']}" if r["dir"] else f"{r['root_path']}/{r['name']}"
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == r["size"] and st.st_mtime_ns == r["mtime_ns"]
+
+
+def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, threshold: int | None,
+                     checkpoint=lambda: None, json_only_ok: bool = False) -> str | None:
+    """Checked again just before an archive is removed: the first member that
+    has no unchanged copy on disk at ``level``, as a reason, or None when
+    every member has one. Each copy is looked at on disk, not only in the
+    index: it must still be a regular file with the size and modified time
+    of the scan."""
+    cov = live_coverage(conn, file_id, threshold if level == "similar" else None)
+    if cov["error"]:
+        return "the archive could not be read completely"
+    if not cov["members"]:
+        # A Takeout part with only Google's JSON files goes with its set.
+        return None if json_only_ok and cov["json_files"] else "no files inside to compare"
+    allowed = LEVEL_STATUSES[level]
+    for m in cov["rows"]:
+        checkpoint()
+        where = f"{m['dir']}/{m['name']}" if m["dir"] else m["name"]
+        if m["status"] not in allowed:
+            return f"{where} is not on disk any more"
+        if not any(_unchanged(r) for r in _loose_copies(conn, m, m["status"], threshold)):
+            return f"{where}: its copy on disk changed or is gone"
+    return None

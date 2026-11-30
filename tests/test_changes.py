@@ -250,7 +250,7 @@ def test_review_decisions_become_marks(unraid, conn, photos):  # noqa: F811
     assert changes.mark_groups(conn, gids, "suggested")["files"] == 0
 
 
-# -- every copy: "Mark all for removal" and "Remove both" (v0.20.0) -----------------
+# -- every copy: "Mark all for removal" and "Remove both" (v0.24.0) -----------------
 # Found live: an old podcast stored twice that Steve wants none of. Marking every
 # copy has no kept copy to check against, so the Changes screen says so plainly
 # and quarantine still lets it be undone.

@@ -1,0 +1,176 @@
+"""Archives already fully on disk: the two coverage levels and their removal
+through the Changes flow (quarantine, checked again just before)."""
+
+import os
+import time
+
+import pytest
+
+from deedoop import changes, db, queries
+from deedoop.archive_index import level_of
+from tests.conftest import scan, write
+from tests.test_archives import make_zip, sidecar
+from tests.test_changes import allow, run
+from tests.test_images import jpeg, photo
+
+GP = "Takeout/Google Photos/Trip/"
+
+
+@pytest.fixture
+def hoard(unraid, conn):
+    """Three Takeouts on disk2 (shown with what is already on disk1):
+    - takeout-…A: two parts; part 1 holds a photo and a document, both
+      unzipped on disk1 byte for byte; part 2 holds only Google's JSON.
+    - takeout-…B: a photo that is on disk1 only with other metadata.
+    - takeout-…C: one file not on disk at all."""
+    m = unraid.mnt
+    pic, doc = jpeg(photo(41), exif={0x010F: "Canon"}), os.urandom(80_000)
+    img = photo(42)
+    write(m / "disk1/Photos/Trip/IMG_1.JPG", pic)
+    write(m / "disk1/Photos/Trip/notes.pdf", doc)
+    write(m / "disk1/Photos/Trip/IMG_2.JPG", jpeg(img, exif={0x010F: "Canon", 0x0132: "2019:05:05 10:00:00"}))
+    t = m / "disk2/Backups/Takeout"
+    write(t / "takeout-20240101T000000Z-001.zip", make_zip({GP + "IMG_1.JPG": pic, GP + "notes.pdf": doc}))
+    write(t / "takeout-20240101T000000Z-002.zip", make_zip({GP + "IMG_1.JPG.json": sidecar("IMG_1.JPG")}))
+    write(t / "takeout-20240202T000000Z-001.zip", make_zip({GP + "IMG_2.JPG": jpeg(img, exif={0x010F: "Canon"})}))
+    write(t / "takeout-20240303T000000Z-001.zip", make_zip({GP + "new.bin": os.urandom(5000)}))
+    for share in ("Photos", "Backups"):
+        (m / "user" / share).mkdir(parents=True, exist_ok=True)
+    db.set_settings(conn, {"shares": ["Photos", "Backups"]})
+    scan(unraid)
+    return m
+
+
+def by_label(conn):
+    return {e["label"]: e for e in queries.archive_list(conn)}
+
+
+def test_level_of_rules():
+    assert level_of({"exact": 3}, 3) == "exact"
+    assert level_of({"exact": 2, "image": 1}, 3) == "similar"
+    assert level_of({"exact": 2, "similar": 1}, 3) == "similar"
+    assert level_of({"exact": 2, "archive": 1}, 3) is None  # only in another archive does not count
+    assert level_of({"exact": 2, "new": 1}, 3) is None
+    assert level_of({"exact": 3}, 3, errors=1) is None  # a part could not be read
+    assert level_of({}, 0) is None
+
+
+def test_two_levels_on_the_archives_tab(unraid, conn, hoard):
+    arcs = by_label(conn)
+    a, b, c = (arcs[f"takeout-2024{d}T000000Z"] for d in ("0101", "0202", "0303"))
+    assert (a["level"], a["exact_pct"], a["any_pct"]) == ("exact", 100, 100)
+    assert (b["level"], b["exact_pct"], b["any_pct"]) == ("similar", 0, 100)
+    assert (c["level"], c["exact_pct"], c["any_pct"]) == (None, 0, 0)
+    assert [p["name"] for p in changes.covered_archives(conn, "exact", None)] == [
+        "takeout-20240101T000000Z-001.zip", "takeout-20240101T000000Z-002.zip"]  # the JSON-only part goes with it
+    assert len(changes.covered_archives(conn, "similar", 8)) == 3  # exact ones count at the similar level too
+
+
+def test_remove_exact_archive_to_quarantine_and_undo(unraid, conn, hoard):
+    m = hoard
+    with pytest.raises(changes.ChangeError, match="turned off"):
+        changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    allow(conn)
+    with pytest.raises(changes.ChangeError, match="hardlinks"):
+        changes.create_archive_removal(conn, m, "hardlink", "exact", None)
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    assert run(unraid, aid)["done"] == 2
+    t = m / "disk2/Backups/Takeout"
+    q = m / f"disk2/Backups/.deedoop-quarantine/{aid}/Takeout"
+    assert not (t / "takeout-20240101T000000Z-001.zip").exists()
+    assert (q / "takeout-20240101T000000Z-001.zip").exists() and (q / "takeout-20240101T000000Z-002.zip").exists()
+    assert (t / "takeout-20240202T000000Z-001.zip").exists()  # 100% only with the similar level: left alone
+    assert (m / "disk1/Photos/Trip/IMG_1.JPG").exists()  # the copies on disk are never touched
+    assert "takeout-20240101T000000Z" not in by_label(conn)
+    # its members no longer count as copies of anything
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE container_id != 0 AND state = 'present' AND name = 'notes.pdf'"
+                        ).fetchone()[0] == 0
+
+    assert run(unraid, aid, changes.run_undo) == {"undone": 2, "failed": 0}
+    assert (t / "takeout-20240101T000000Z-001.zip").exists()
+    assert by_label(conn)["takeout-20240101T000000Z"]["level"] == "exact"
+
+
+def test_similar_level_is_separate(unraid, conn, hoard):
+    allow(conn)
+    with pytest.raises(changes.ChangeError, match="matching is off"):
+        changes.create_archive_removal(conn, hoard, "quarantine", "similar", None)
+    b = [p["file_id"] for p in changes.covered_archives(conn, "similar", 8) if p["name"].startswith("takeout-20240202")]
+    with pytest.raises(changes.ChangeError, match="any more"):
+        changes.create_archive_removal(conn, hoard, "quarantine", "exact", None, b)  # not 100% exact
+    aid = changes.create_archive_removal(conn, hoard, "quarantine", "similar", 8, b)
+    assert run(unraid, aid)["done"] == 1
+    assert not (hoard / "disk2/Backups/Takeout/takeout-20240202T000000Z-001.zip").exists()
+
+
+def test_each_archive_is_checked_again_before_removal(unraid, conn, hoard):
+    m = hoard
+    allow(conn)
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    # after you confirmed, the unzipped copy of one file changed
+    pdf = m / "disk1/Photos/Trip/notes.pdf"
+    pdf.write_bytes(os.urandom(80_000))
+    os.utime(pdf, (time.time() + 5, time.time() + 5))
+    run(unraid, aid)
+    items = {r["src_user"].rsplit("/", 1)[1]: r for r in conn.execute(
+        "SELECT * FROM action_items WHERE action_id = ?", (aid,))}
+    part1 = items["takeout-20240101T000000Z-001.zip"]
+    assert part1["status"] == "skipped" and "notes.pdf" in part1["note"]
+    assert (m / "disk2/Backups/Takeout/takeout-20240101T000000Z-001.zip").exists()
+
+
+def test_archive_itself_changed_is_skipped(unraid, conn, hoard):
+    m = hoard
+    allow(conn)
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    zp = m / "disk2/Backups/Takeout/takeout-20240101T000000Z-001.zip"
+    os.utime(zp, (time.time() + 9, time.time() + 9))
+    run(unraid, aid)
+    r = conn.execute("SELECT status, note FROM action_items WHERE action_id = ? AND src_user LIKE '%-001.zip'",
+                     (aid,)).fetchone()
+    assert r["status"] == "skipped" and "changed" in r["note"] and zp.exists()
+
+
+def test_removed_disk_copy_drops_the_archive_below_100(unraid, conn, hoard):
+    """Removing the loose copy an archive counted on refreshes its coverage."""
+    m = hoard
+    allow(conn)
+    write(m / "disk1/Photos/Old/notes.pdf", (m / "disk1/Photos/Trip/notes.pdf").read_bytes())
+    scan(unraid)
+    gid = conn.execute("""SELECT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id
+                          JOIN files f ON f.id = gm.file_id WHERE f.name = 'notes.pdf' AND f.dir = 'Old'""").fetchone()[0]
+    keep = conn.execute("SELECT id FROM files WHERE name = 'notes.pdf' AND dir = 'Old'").fetchone()[0]
+    changes.mark_group(conn, gid, keep)
+    run(unraid, changes.create_removal(conn, m, "quarantine"))
+    assert by_label(conn)["takeout-20240101T000000Z"]["level"] == "exact"  # Old/notes.pdf still holds it
+    (m / "disk1/Photos/Old/notes.pdf").unlink()
+    scan(unraid)
+    assert by_label(conn)["takeout-20240101T000000Z"]["level"] is None
+
+
+def test_archive_removal_pages(unraid, conn, hoard):
+    from tests.test_web import make_client
+
+    with make_client(unraid) as client:
+        r = client.get("/archives")
+        assert "100% exact · remove…" in r.text and "100% with similar · review…" in r.text
+        assert "/archives/remove?level=exact" in r.text
+        r = client.get("/archives/remove")
+        assert r.status_code == 200 and "Changes are off" in r.text and "takeout-20240101T000000Z" in r.text
+        assert "takeout-20240202T000000Z" not in r.text.split("<table")[1]  # not at the exact level
+        assert "1 JSON file goes with it" in " ".join(r.text.split())
+        ids = [p["file_id"] for p in changes.covered_archives(conn, "exact", None)]
+        r = client.post("/archives/remove", data={"level": "exact", "file_id": ids, "mode": "quarantine"}, follow_redirects=False)
+        assert r.status_code == 303 and "turned+off" in r.headers["location"]
+        allow(conn)
+        pid = ids[0]
+        r = client.get(f"/archives/{pid}")
+        assert "Remove this archive…" in r.text and "100%</strong> exact" in r.text
+        r = client.get(f"/archives/remove?id={pid}")
+        assert "takeout-20240101T000000Z-002.zip" in r.text  # both parts listed
+        r = client.post("/archives/remove", data={"level": "exact", "file_id": ids, "mode": "quarantine", "one": pid},
+                        follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"].startswith("/changes/")
+        r = client.get(r.headers["location"])
+        assert r.status_code == 200 and "Remove 2 archives (100% exact)" in r.text
+        assert client.get("/archives/remove?level=similar").status_code == 200

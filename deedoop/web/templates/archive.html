@@ -11,6 +11,19 @@
     {% if counts.similar %}<strong>{{ "{:,}".format(counts.similar) }}</strong> as a similar photo (recompressed or resized),{% endif %}
     <strong>{{ "{:,}".format(counts.new + counts.unreadable) }}</strong> ({{ new_bytes | bytes }}) not on disk yet.
     {% if counts.archive %}{{ "{:,}".format(counts.archive) }} exist only in another archive.{% endif %}</p>
+  <p class="small"><strong>{{ exact_pct }}%</strong> exact · <strong>{{ any_pct }}%</strong> exact or similar</p>
+  {% if level %}
+  <div class="row between" style="margin-top:8px">
+    {% if level == "exact" %}
+    <p style="margin:0"><span class="pill ok">100% exact</span> Every file inside has a byte-for-byte copy on your disks.</p>
+    <a class="button" href="/archives/remove?id={{ file_id }}">Remove this archive…</a>
+    {% else %}
+    <p style="margin:0"><span class="pill dup">100% exact or similar</span> Every file is on your disks, {{ "{:,}".format(counts.image + counts.similar) }}
+      only as the same photo with other metadata or a similar photo.</p>
+    <a class="button secondary" href="/archives/remove?id={{ file_id }}&level=similar">Review removal…</a>
+    {% endif %}
+  </div>
+  {% endif %}
   <details>
     <summary class="small">{{ parts | length }} {{ "part" if parts | length == 1 else "parts" }}</summary>
     <table class="members">
