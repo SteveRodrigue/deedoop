@@ -182,6 +182,17 @@
     The same start and end time means no end time. Scans you start yourself are never stopped.</p>
   <button>Save settings</button>
 </section>
+
+<section class="card" id="restart">
+  <h2>After a restart</h2>
+  <label class="radio"><input type="checkbox" name="resume_after_restart" value="1" {{ "checked" if settings.resume_after_restart }}>
+    Resume after a restart</label>
+  <p class="muted small">Unticked, a scan or change that was running when deedoop stopped (an update, a reboot, a crash)
+    waits on the Dashboard until you press <strong>Resume</strong> or <strong>Dismiss</strong>. Ticked, it carries on by
+    itself when deedoop starts again. Either way it picks up where it stopped, and if deedoop stopped without shutting
+    down cleanly (a crash, a forced stop, a power cut), the Dashboard and the job's log say so.</p>
+  <button>Save settings</button>
+</section>
 </form>
 
 <section class="card" id="access">

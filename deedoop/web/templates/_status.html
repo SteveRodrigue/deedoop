@@ -101,7 +101,8 @@
     <div>
       {% if last %}
         Last {{ last.type }} #{{ last.id }}: <span class="pill {{ 'ok' if last.state == 'done' else 'warn' }}">{{ last.state }}</span>
-        <span class="muted">finished {{ last.finished_at | time }}{% if last_took %} · took {{ last_took }}{% endif %}</span>
+        {% if last.state == "interrupted" %}<span class="muted">stopped by a restart{% if last_took %} after {{ last_took }}{% endif %}; it waits for Resume above</span>
+        {% else %}<span class="muted">finished {{ last.finished_at | time }}{% if last_took %} · took {{ last_took }}{% endif %}</span>{% endif %}
         <a class="small" href="/log?job={{ last.id }}">log</a>
         {% if last.error %}<p class="flash {{ 'err' if last.state == 'failed' else 'warn' }} small" role="status">{{ last.error.splitlines()[0] }}{% if last.state == 'failed' and 'Setup' in last.error %} <a href="/setup">Go to Setup</a>{% endif %}</p>{% endif %}
         {% set r = last_progress.get("result", {}) %}

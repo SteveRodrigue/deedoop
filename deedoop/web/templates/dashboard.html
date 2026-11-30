@@ -34,6 +34,7 @@
 {% if raw_only %}
 <p class="flash ok">Raw content only: every scanner is off on the <a href="/setup#scanners">Setup</a> screen, so deedoop finds byte-identical files and nothing else.</p>
 {% endif %}
+{% include "_restart_notice.html" %}
 <section class="card">
   <h2>Scan</h2>
   {% include "_status.html" %}

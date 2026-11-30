@@ -23,7 +23,21 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
-from .. import __version__, auth, av, benchmark, changes, db, media_similar, pace, plans, queries, scanners, similar
+from .. import (
+    __version__,
+    auth,
+    av,
+    benchmark,
+    changes,
+    db,
+    media_similar,
+    pace,
+    plans,
+    queries,
+    restarts,
+    scanners,
+    similar,
+)
 from .. import summaries as summaries_mod
 from ..archive_index import refresh_coverage
 from ..archives import read_member_bytes
@@ -190,17 +204,22 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     app.state.summaries = sums
     app.add_middleware(ChangeCounter, on_change=sums.changed)
 
-    def jobbar_view() -> dict | None:
+    def jobbar_view() -> tuple[dict | None, list[dict]]:
         """The running job for the status bar at the bottom of every page: what,
-        which phase, how far, how fast. No file names or paths, so it can show
-        to signed-out visitors of the read-only view too (SC8)."""
+        which phase, how far, how fast; and any restart notice (restarts.py). No
+        file names or paths, so it can show to signed-out visitors of the
+        read-only view too (SC8)."""
         c = conn()
         try:
             active = db.active_job(c)
             queued_scan = c.execute("SELECT id FROM jobs WHERE type = 'scan' AND state = 'queued' "
                                     "ORDER BY id LIMIT 1").fetchone()
+            notices = restarts.open_notices(c)
         finally:
             c.close()
+        return _jobbar(active, queued_scan), notices
+
+    def _jobbar(active, queued_scan) -> dict | None:
         if active is None:
             return None
         live = worker.status.snapshot() if worker.current_job == active["id"] else {}
@@ -211,7 +230,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     def auth_context(request: Request) -> dict:
         sess = getattr(request.state, "session", None)
-        return {"session": sess, "signed_in": sess is not None, "jobbar": jobbar_view(),
+        jobbar, notices = jobbar_view()
+        return {"session": sess, "signed_in": sess is not None, "jobbar": jobbar, "restart_notices": notices,
                 "needs_confirm": sess is not None and not sess.recently_confirmed(),
                 "legacy_password": cfg.legacy_password_set,
                 "public_view": getattr(request.state, "public_view", False)}
@@ -657,6 +677,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         schedule_enabled: str = Form(""),
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
+        resume_after_restart: str = Form(""),
         image_matching: str = Form(""),
         metadata: str = Form(""),
         archives_everywhere: str = Form(""),
@@ -695,6 +716,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "schedule_enabled": bool(schedule_enabled),
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,
+                "resume_after_restart": bool(resume_after_restart),
                 "image_matching": bool(image_matching),
                 "metadata": bool(metadata),
                 "archives_everywhere": bool(archives_everywhere),
@@ -1497,6 +1519,26 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     @app.post("/scan/resume")
     def scan_resume():
         worker.resume()
+        return RedirectResponse("/", status_code=303)
+
+    # A job interrupted by a restart (restarts.py): carry on, or leave it stopped.
+    @app.post("/notice/{notice_id}/resume")
+    def notice_resume(notice_id: int):
+        c = conn()
+        try:
+            restarts.resume(c, notice_id)
+        finally:
+            c.close()
+        worker.wake()
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/notice/{notice_id}/dismiss")
+    def notice_dismiss(notice_id: int):
+        c = conn()
+        try:
+            restarts.dismiss(c, notice_id)
+        finally:
+            c.close()
         return RedirectResponse("/", status_code=303)
 
     @app.post("/scan/stop")

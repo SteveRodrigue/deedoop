@@ -1,0 +1,15 @@
+{# A job stopped by a restart, or deedoop stopped without shutting down cleanly (restarts.py). No paths: the
+   read-only view shows it to signed-out visitors too (SC8). #}
+{% for n in restart_notices %}
+<section class="card restart-notice {{ n.level }}" id="notice-{{ n.id }}" role="status">
+  <h2>{{ n.title }}</h2>
+  <p>{{ n.text }}</p>
+  <p class="muted small">Noticed when deedoop started again, {{ n.at | time }}.{% if n.job_id %} <a href="/log?job={{ n.job_id }}">Log of #{{ n.job_id }}</a>{% endif %}</p>
+  <div class="row">
+    {% if n.can_resume %}<form method="post" action="/notice/{{ n.id }}/resume">{% include "_csrf.html" %}<button>Resume</button></form>{% endif %}
+    <form method="post" action="/notice/{{ n.id }}/dismiss">{% include "_csrf.html" %}<button class="secondary">Dismiss</button></form>
+  </div>
+  {% if n.can_resume %}<p class="muted small">To have jobs carry on by themselves after a restart, tick
+    <a href="/setup#restart">Resume after a restart</a> in Setup.</p>{% endif %}
+</section>
+{% endfor %}
