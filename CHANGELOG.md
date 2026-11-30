@@ -11,7 +11,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.17.1] - 2026-11-30
 
-One disk's error no longer stalls the scan ([#PR](https://github.com/SteveRodrigue/deedoop/pull/PR)).
+One disk's error no longer stalls the scan ([#47](https://github.com/SteveRodrigue/deedoop/pull/47)).
 
 ### Fixed
 
