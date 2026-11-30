@@ -49,7 +49,8 @@
       <td class="move">
         <div class="path" title="{{ i.src_path }}">{{ i.src_user }}</div>
         {% if a.kind == "move" %}<div class="path to" title="{{ i.dst_path }}">→ {{ i.dst_user }}</div>
-        {% elif i.keep_path %}<div class="path muted small" title="{{ i.keep_path }}">kept: {{ i.keep_path }}</div>{% endif %}
+        {% elif i.keep_path %}<div class="path muted small" title="{{ i.keep_path }}">kept: {{ i.keep_path }}</div>
+        {% else %}<div class="small"><span class="pill warn">no copy kept</span></div>{% endif %}
         {% if i.note %}<div class="muted small">{{ i.note }}</div>{% endif %}
       </td>
       <td><span class="pill {{ 'ok' if i.status == 'done' else 'warn' if i.status in ('skipped', 'failed') else '' }}">{{ statuses[i.status] }}</span></td>

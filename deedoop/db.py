@@ -447,6 +447,20 @@ MIGRATIONS: list[str] = [
         closed_at   REAL                -- Resume or Dismiss pressed
     );
     """,
+    # "Mark all for removal" and Review's "Remove both": a mark can have no copy
+    # that is kept (keep_id NULL), when you want none of the copies.
+    """
+    CREATE TABLE marks_new (
+        file_id    INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+        keep_id    INTEGER REFERENCES files(id) ON DELETE CASCADE,  -- NULL: no copy is kept
+        method     TEXT NOT NULL,
+        marked_at  REAL NOT NULL
+    );
+    INSERT INTO marks_new(file_id, keep_id, method, marked_at) SELECT file_id, keep_id, method, marked_at FROM marks;
+    DROP TABLE marks;
+    ALTER TABLE marks_new RENAME TO marks;
+    CREATE INDEX marks_keep ON marks(keep_id);
+    """,
 ]
 
 DEFAULT_SETTINGS: dict[str, Any] = {

@@ -9,6 +9,30 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.18.0] - 2026-11-30
+
+Remove every copy of a file you don't want at all, such as an old podcast stored twice (#PR).
+
+### Added
+
+- **Mark all for removal** on each group in Duplicates, next to "Keep the
+  selected copy, mark the others for removal": every copy outside archives is
+  marked and none is kept. The group shows a "no copy kept" pill.
+- **Remove both** in Review, for photos and for songs and videos, with the
+  keyboard shortcut **R**: both files are marked for removal when you send your
+  Review decisions to the Changes screen, unless another decision keeps one of
+  them.
+- The Changes screen says plainly when no copy will be kept: a warning above the
+  Remove button gives how many files and how much space, and each such file
+  shows "no copy kept" instead of the kept copy. Quarantine and Undo work as
+  before.
+
+### Changed
+
+- A mark can now have no kept copy (database upgrade, quick). Those files are
+  still checked just before the change (unchanged since the scan) and skipped
+  otherwise; "Replace with a hardlink" skips them, as there is nothing to link to.
+
 ## [0.17.0] - 2026-11-30
 
 Every video gets a thumbnail, even one the browser can't play ([#46](https://github.com/SteveRodrigue/deedoop/pull/46)).
