@@ -1,0 +1,4 @@
+{# The poll's answer: both parts of the header monitor, swapped in place so an open panel stays open. #}
+{% from "_resources.html" import mini, panel %}
+<span id="res-mini" hx-swap-oob="innerHTML">{{ mini(r) }}</span>
+<div id="res-panel" hx-swap-oob="innerHTML">{{ panel(r) }}</div>
