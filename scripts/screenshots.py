@@ -315,7 +315,7 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
         snap("phone-dark.png", "/duplicates?method=similar", "dark", PHONE, scale=2, mobile=True,
              scroll_to="details.group")
         client.post("/scan/stop")
-        if extra:  # not in the README: removing every copy (v0.18.0), for a pull request
+        if extra:  # not in the README: removing every copy (v0.19.0), for a pull request
             import sqlite3
             dbc = sqlite3.connect(work / "config/deedoop.db")
             gid = dbc.execute("SELECT g.id FROM groups g WHERE g.method = 'exact' ORDER BY g.wasted DESC LIMIT 1"
