@@ -5,8 +5,10 @@ All notable changes to deedoop are listed here, newest first. The format follows
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version is a new
 feature set and a patch version is a fix or a small improvement).
 
-The version is the one in `pyproject.toml` and in the footer of every page. Each
-pull request that changes behaviour adds its entry under its version here.
+The version is the one in `pyproject.toml` and in the footer of every page.
+Pull requests don't edit this file: each adds a fragment in
+[changelog.d/](changelog.d/README.md), and the entry and version are written
+here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
 ## [0.24.0] - 2026-11-30

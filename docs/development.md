@@ -20,7 +20,33 @@ DEEDOOP_CONFIG=./data DEEDOOP_MNT=/path/to/test/mnt python -m deedoop
 4. **Trivy** scan of the image for known High and Critical vulnerabilities with a fix.
 5. **Smoke test**: starts the image locked down (read-only root filesystem, no capabilities) with an empty read-only `/mnt`, loads every page, and checks the security headers, that a signed-out change is refused, that it runs as uid 99 without pip, and that the setup code is in the log.
 
-`make check` is the quick version: ruff and pytest with the Python on your machine, no Docker. GitHub's workflow (`.github/workflows/ci.yml`) calls `make ci` too, then pushes the image on `main`; CodeQL runs on every pull request and weekly. After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.lock`. Every pull request that changes behaviour adds an entry to [CHANGELOG.md](../CHANGELOG.md) under its version.
+`make check` is the quick version: ruff and pytest with the Python on your machine, no Docker. GitHub's workflow (`.github/workflows/ci.yml`) calls `make ci` too, then pushes the image on `main`; CodeQL runs on every pull request and weekly. After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.lock`.
+
+## Versions and the changelog
+
+Pull requests never change the version or [CHANGELOG.md](../CHANGELOG.md), so parallel pull requests don't conflict over them. Each one that changes behaviour or the image adds one fragment, `changelog.d/<change>.md`:
+
+```markdown
+---
+bump: minor
+---
+One sentence for the person updating: what this change gives them.
+
+### Added
+
+- ...
+```
+
+`bump` is `minor` for a new feature set and `patch` for a fix or a small improvement; the sections are Keep a Changelog's (Added, Changed, Deprecated, Removed, Fixed, Security). The tests and the pull request check validate every fragment (`python scripts/release.py --check`), and `--dry-run` prints the entry the next release adds.
+
+On every push to `main`, the `release` job in `.github/workflows/ci.yml`:
+
+1. checks out the newest `main` (one release at a time; a queued run picks up every merge that landed meanwhile),
+2. runs `scripts/release.py`: the largest bump among the fragments gives the new version, written to `pyproject.toml` and `deedoop/__init__.py`; one `CHANGELOG.md` entry gets every fragment's summary with the pull request number (from the merge or squash commit), then their sections merged; the fragments are deleted; the result is committed as "Release x.y.z",
+3. runs `make ci`, so the image and the footer label carry that version and commit,
+4. pushes the release commit to `main`, then the image to ghcr.io as `latest` and the version.
+
+With no fragments (a docs change, a Dependabot bump) the version stays and the image is rebuilt as before. If `main` moves while a release runs, its push is refused and the run stops; the run queued by that merge releases everything. A push made with the workflow's token starts no new run, so the release commit doesn't loop. There are no GitHub Releases or tags.
 
 ## Layout
 
