@@ -9,7 +9,7 @@ The version is the one in `pyproject.toml` and in the footer of every page. Each
 pull request that changes behaviour adds its entry under its version here.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
-## [0.19.0] - 2026-11-30
+## [0.20.0] - 2026-11-30
 
 Remove every copy of a file you don't want at all, such as an old podcast stored twice ([#50](https://github.com/SteveRodrigue/deedoop/pull/50)).
 
