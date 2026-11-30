@@ -27,10 +27,16 @@
         data-change="confirm-delete"> {{ v }}</label>
       {% endfor %}
     </div>
+    {% if summ.no_keep %}
+    <p class="flash err" id="no-copy-kept"><strong>No copy will be kept of {{ "{:,}".format(summ.no_keep) }} {{ "file" if summ.no_keep == 1 else "files" }}
+      ({{ summ.no_keep_bytes | bytes }}).</strong> You marked every copy of {{ "it" if summ.no_keep == 1 else "them" }} with “Mark all for removal”
+      or “Remove both”, so after this none is left in your shares{% if gate.direct_delete %} (moved to quarantine, it can still be undone; deleted permanently, it cannot){% else %}; quarantine can still undo it{% endif %}.
+      Press <em>Keep</em> on any of them below to leave it alone.</p>
+    {% endif %}
     <p id="confirm-delete" hidden><label>Type <strong>DELETE</strong> to confirm <input type="text" name="confirm" autocomplete="off" size="10"></label>
       {% if needs_confirm %}<label>and your password <input type="password" name="password" autocomplete="current-password" maxlength="1024" size="16"></label>{% endif %}</p>
     <p class="muted small">Just before each file, deedoop checks it and its kept copy again: both unchanged since the scan, the kept copy
-      still there and not the same file, and both copies are read again: exact copies must still hash the same, same photos must hold the same image data and same recordings the same audio and video streams (similar photos you checked yourself in Review). Anything that fails is skipped.
+      still there and not the same file (when a copy is kept), and both copies are read again: exact copies must still hash the same, same photos must hold the same image data and same recordings the same audio and video streams (similar photos you checked yourself in Review). Anything that fails is skipped.
       {% if gate.quarantine_days %}Quarantined files are deleted after {{ gate.quarantine_days }} days.{% else %}Quarantined files stay until you empty the quarantine.{% endif %}</p>
     {% if preview and preview.skipped %}
     <div class="skip-preview" id="skip-preview">
@@ -55,7 +61,7 @@
   {% if summ.files %}
   <p><strong>{{ "{:,}".format(summ.files) }}</strong> {{ "copy" if summ.files == 1 else "copies" }}, <strong>{{ summ.bytes | bytes }}</strong>.
     <span class="muted small">{% if summ.exact %}{{ "{:,}".format(summ.exact) }} exact copies{% endif %}{% if summ.image %}{{ ", " if summ.exact }}{{ "{:,}".format(summ.image) }} same photo with other metadata{% endif %}{% if summ.media %}{{ ", " if summ.exact or summ.image }}{{ "{:,}".format(summ.media) }} same recording with other tags{% endif %}{% if summ.similar %}{{ ", " if summ.exact or summ.image or summ.media }}{{ "{:,}".format(summ.similar) }} similar photos from Review{% endif %}{% if summ.media_similar %}{{ ", " if summ.exact or summ.image or summ.media or summ.similar }}{{ "{:,}".format(summ.media_similar) }} re-encoded songs and videos from Review{% endif %}.
-    Each one has a copy that is kept, shown under it.</span></p>
+    {% if summ.no_keep == summ.files %}No copy of any of them is kept.{% elif summ.no_keep %}Each one shows the copy that is kept under it, except {{ "{:,}".format(summ.no_keep) }} with no copy kept.{% else %}Each one has a copy that is kept, shown under it.{% endif %}</span></p>
   {% else %}
   <p class="muted">Nothing is marked. Choose the copy to keep in <a href="/duplicates">Duplicates</a>, or decide pairs in <a href="/review">Review</a>.</p>
   {% endif %}
@@ -73,8 +79,10 @@
     {% for r in rows %}
     <tr>
       <td><div class="path" title="{{ r.path }}"><a href="/file/{{ r.file_id }}">{{ r.user }}</a> <span class="muted small">{{ r.disk }}</span></div>
-        <div class="path muted small col-keep" title="{{ r.keep_path }}">keeps <a href="/file/{{ r.keep_id }}">{{ r.keep_user }}</a> · {{ r.keep_disk }}
-          · {{ {"exact": "exact copy", "image": "same photo", "media": "same recording", "similar": "similar photo", "media_similar": "re-encoded copy"}.get(r.method, r.method) }}</div>
+        {% set kind = {"exact": "exact copy", "image": "same photo", "media": "same recording", "similar": "similar photo", "media_similar": "re-encoded copy"}.get(r.method, r.method) %}
+        {% if r.keep_id %}<div class="path muted small col-keep" title="{{ r.keep_path }}">keeps <a href="/file/{{ r.keep_id }}">{{ r.keep_user }}</a> · {{ r.keep_disk }}
+          · {{ kind }}</div>
+        {% else %}<div class="small col-keep"><span class="pill warn">no copy kept</span> <span class="muted">every copy is marked · {{ kind }}</span></div>{% endif %}
         {% if not r.ok %}<span class="pill warn">changed since: will be skipped</span>
         {% elif r.why %}<span class="pill warn" title="{{ r.why }}">read-only here: will be skipped</span>{% endif %}</td>
       <td class="num">{{ r.size | bytes }}</td>

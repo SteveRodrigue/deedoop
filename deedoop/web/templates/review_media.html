@@ -74,12 +74,14 @@
       <input type="hidden" name="a" value="{{ pr.a.id }}"><input type="hidden" name="b" value="{{ pr.b.id }}">
       <button name="decision" value="keep_a" data-key="k">Keep left<kbd>K</kbd></button>
       <button name="decision" value="keep_b" data-key="j">Keep right<kbd>J</kbd></button>
+      <button name="decision" value="remove_both" data-key="r" class="danger" title="You want neither copy: both are marked for removal and no copy is kept">Remove both<kbd>R</kbd></button>
       <button name="decision" value="both" data-key="b" class="secondary">Same, keep both<kbd>B</kbd></button>
       <button name="decision" value="not_dup" data-key="n" class="danger">Not the same<kbd>N</kbd></button>
       <button name="decision" value="later" data-key="s" class="secondary">Decide later<kbd>S</kbd></button>
     </form>
     <p class="muted small" style="margin-bottom:0">“Keep” records your choice; the other copy can then be removed from the
-      <a href="/changes">Changes</a> screen, after you confirm there. “Not the same” hides this pair for good.</p>
+      <a href="/changes">Changes</a> screen, after you confirm there. “Remove both” is for files you want
+      no copy of: both can be removed and none is kept. “Not the same” hides this pair for good.</p>
   </section>
   {% else %}
   <section class="card" id="review-empty"><p class="muted">{% if counts is none %}Nothing to review right now.{% elif counts.pairs %}All {{ "{:,}".format(counts.pairs) }} pairs are reviewed.{% else %}No re-encoded songs or videos found{% if media_on %} yet. They appear after a scan{% endif %}.{% endif %}</p></section>
