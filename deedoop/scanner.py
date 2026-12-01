@@ -65,11 +65,12 @@ class _Writer:
         self.inserts: list[tuple] = []
         self.updates: list[tuple] = []
         self.touches: list[tuple] = []
+        self.moves: list[tuple] = []  # same file, new device number
         self.touch_dirs: list[str] = []
         self.last = time.monotonic()
 
     def pending(self) -> int:
-        return len(self.inserts) + len(self.updates) + len(self.touches)
+        return len(self.inserts) + len(self.updates) + len(self.touches) + len(self.moves)
 
     def maybe_flush(self) -> None:
         if self.pending() >= self.batch_rows or time.monotonic() - self.last > self.batch_seconds:
@@ -98,6 +99,10 @@ class _Writer:
                 c.executemany(
                     "UPDATE files SET last_seen_run=?, state='present', nlink=? WHERE id=?", self.touches
                 )
+            if self.moves:
+                c.executemany(
+                    "UPDATE files SET dev=?, last_seen_run=?, state='present', nlink=? WHERE id=?", self.moves
+                )
             for d in self.touch_dirs:
                 # An unreadable folder: keep what we knew about it rather than
                 # reporting its files as gone.
@@ -112,7 +117,7 @@ class _Writer:
                         "UPDATE files SET last_seen_run=? WHERE root_id=? AND state='present' AND container_id=0",
                         (self.run_id, self.root_id),
                     )
-        self.inserts, self.updates, self.touches, self.touch_dirs = [], [], [], []
+        self.inserts, self.updates, self.touches, self.moves, self.touch_dirs = [], [], [], [], []
         self.last = time.monotonic()
 
 
@@ -186,14 +191,17 @@ def walk_root(
                         (root["id"], rel_dir, e.name, st.st_size, st.st_mtime_ns, st.st_dev,
                          st.st_ino, st.st_nlink, ext_of(e.name), run_id)
                     )
-                elif (k["size"], k["mtime_ns"], k["inode"], k["dev"]) != (
-                    st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev
-                ):
+                elif (k["size"], k["mtime_ns"], k["inode"]) != (st.st_size, st.st_mtime_ns, st.st_ino):
                     res.changed += 1
                     w.updates.append(
                         (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_nlink,
                          ext_of(e.name), run_id, k["id"])
                     )
+                elif k["dev"] != st.st_dev:
+                    # Same size, time and inode on a disk that came back with another
+                    # device number (btrfs, ZFS): the same file. Keep its hashes and
+                    # archive contents, only note the new number (hard links use it).
+                    w.moves.append((st.st_dev, run_id, st.st_nlink, k["id"]))
                 else:
                     w.touches.append((run_id, st.st_nlink, k["id"]))
             stack.extend(sorted(subdirs, reverse=True))

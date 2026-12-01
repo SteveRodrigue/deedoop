@@ -49,7 +49,8 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
     exts = sorted(ARCHIVE_EXTS)
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path,
-                   r.user_path, r.id AS root_id
+                   r.user_path, r.id AS root_id,
+                   (SELECT COALESCE(a.error, '') FROM archives a WHERE a.file_id = f.id) AS before
             FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
               AND f.ext IN ({",".join("?" * len(exts))})
@@ -107,6 +108,10 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             st.disk(disk, current=path)
+            if row["before"] is not None:  # opened before: say why it is read again
+                st.log("info", f"{path}: opening it again, " + (
+                    "the last try failed on the photo EXIF bug fixed in 0.26.1" if row["before"]
+                    else "it was indexed before photos inside archives were compared"))
             error = None
             size = row["size"]
 
@@ -131,7 +136,7 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
                                f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
                                f"(first: {odd[0]})")
             try:
-                skipped = store_archive(conn, row, members, ctx.job_id, error)
+                skipped = _store_patiently(conn, row, members, ctx.job_id, error, st, path)
                 for name in skipped[:20]:
                     st.log("warn", f"{path}: skipped {name}: it cannot be saved in the index")
             except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
@@ -173,6 +178,22 @@ def json_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dic
             ctx.status.add(disk, "done_files", 1)
     finally:
         conn.close()
+
+
+# A fully read archive (hours for a big Takeout zip) is not lost to a busy index:
+# saving it waits the connection's whole busy timeout this many more times.
+STORE_TRIES = 4
+
+
+def _store_patiently(conn, row, members, run_id, error, st, path) -> list[str]:
+    for attempt in range(1, STORE_TRIES + 1):
+        try:
+            return store_archive(conn, row, members, run_id, error)
+        except sqlite3.OperationalError as e:
+            if attempt == STORE_TRIES or not ("locked" in str(e) or "busy" in str(e)):
+                raise
+            st.log("warn", f"{path}: the index is busy, saving what was read again ({attempt + 1} of {STORE_TRIES})")
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Member], run_id: int,

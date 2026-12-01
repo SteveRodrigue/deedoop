@@ -461,6 +461,18 @@ MIGRATIONS: list[str] = [
     ALTER TABLE marks_new RENAME TO marks;
     CREATE INDEX marks_keep ON marks(keep_id);
     """,
+    # A disk that comes back with another device number (btrfs and ZFS hand them
+    # out when they mount) holds the same files: an archive on it is not opened
+    # again. Only its size, time or inode (a replaced file) count as a change.
+    """
+    DROP TRIGGER files_changed_archive;
+    CREATE TRIGGER files_changed_archive AFTER UPDATE OF size, mtime_ns, inode ON files
+    BEGIN
+        DELETE FROM files WHERE container_id = NEW.id;
+        DELETE FROM archives WHERE file_id = NEW.id;
+        DELETE FROM sidecar_json WHERE file_id = NEW.id;
+    END;
+    """,
 ]
 
 DEFAULT_SETTINGS: dict[str, Any] = {
