@@ -452,3 +452,108 @@ def test_an_archive_that_failed_on_odd_exif_is_opened_again(unraid, conn, takeou
     assert fid in {r["id"] for r in archive_candidates(conn, settings)}
     conn.execute("UPDATE archives SET error = 'BadZipFile: File is not a zip file' WHERE file_id = ?", (fid,))
     assert fid not in {r["id"] for r in archive_candidates(conn, settings)}  # really damaged: not read again
+
+
+def _scan_log(cfg) -> list[str]:
+    from deedoop.control import Control, Status
+    from deedoop.engine import ScanContext, run_scan
+
+    c = db.connect(cfg.db_path)
+    try:
+        jid = db.enqueue_job(c, "scan")
+    finally:
+        c.close()
+    st = Status()
+    run_scan(ScanContext(cfg.db_path, cfg.mnt, jid, Control(), st))
+    return [m for _, _, m in st.recent_log(500)]
+
+
+def _count_opens(monkeypatch):
+    from deedoop import archive_index
+
+    real, opened = archive_index.read_archive, []
+
+    def spy(path, *a, **k):
+        opened.append(os.path.basename(path))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(archive_index, "read_archive", spy)
+    return opened
+
+
+def test_each_archive_is_opened_once_and_not_again_while_unchanged(unraid, conn, monkeypatch):
+    # a Takeout download inside a listed Takeout folder, with "every archive" on:
+    # three reasons to open it, one opening
+    write(unraid.mnt / "disk2/Photos/Takeout/takeout-20240526T212350Z-001.zip",
+          make_zip({"Takeout/Google Photos/a.jpg": jpeg(photo(3))}))
+    write(unraid.mnt / "disk1/Photos/other.zip", make_zip({"x.txt": b"hello"}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True, "takeout_paths": ["/mnt/user/Photos"]})
+    opened = _count_opens(monkeypatch)
+    scan(unraid)
+    assert sorted(opened) == ["other.zip", "takeout-20240526T212350Z-001.zip"]
+    opened.clear()
+    scan(unraid)
+    assert opened == []
+
+
+def test_a_new_device_number_is_not_a_changed_file(unraid, conn, monkeypatch):
+    # btrfs and ZFS give a disk a device number when it mounts; after a reboot
+    # it can differ. The files are the same: keep their archive contents and hashes.
+    write(unraid.mnt / "disk1/Photos/other.zip", make_zip({"x.txt": b"hello"}))
+    write(unraid.mnt / "disk2/Photos/copy.zip", make_zip({"x.txt": b"hello"}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    hashes = conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
+    assert hashes
+    real_dev = conn.execute("SELECT dev FROM files WHERE name = 'other.zip'").fetchone()[0]
+    conn.execute("UPDATE files SET dev = dev + 1 WHERE container_id = 0")  # as the index knew it before a reboot
+    opened = _count_opens(monkeypatch)
+    scan(unraid)
+    assert opened == []
+    assert conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0] == hashes
+    assert conn.execute("SELECT dev FROM files WHERE name = 'other.zip'").fetchone()[0] == real_dev
+    assert conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 2
+
+
+def test_a_size_change_still_opens_the_archive_again(unraid, conn, monkeypatch):
+    z = unraid.mnt / "disk1/Photos/other.zip"
+    write(z, make_zip({"x.txt": b"hello"}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    write(z, make_zip({"x.txt": b"hello", "y.txt": b"more"}))
+    opened = _count_opens(monkeypatch)
+    scan(unraid)
+    assert opened == ["other.zip"]
+    assert conn.execute("SELECT members FROM archives").fetchone()[0] == 2
+
+
+def test_a_busy_index_does_not_lose_an_archive_that_was_read(unraid, conn, monkeypatch):
+    import sqlite3
+
+    from deedoop import archive_index
+
+    write(unraid.mnt / "disk1/Photos/other.zip", make_zip({"x.txt": b"hello"}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    real, calls = archive_index.store_archive, []
+
+    def busy_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+
+    monkeypatch.setattr(archive_index, "store_archive", busy_once)
+    opened = _count_opens(monkeypatch)
+    log = _scan_log(unraid)
+    assert opened == ["other.zip"] and len(calls) == 2
+    assert tuple(conn.execute("SELECT members, error FROM archives").fetchone()) == (1, None)
+    assert any("index is busy" in m for m in log)
+
+
+def test_the_scan_log_says_why_an_archive_is_opened_again(unraid, conn, monkeypatch):
+    write(unraid.mnt / "disk1/Photos/other.zip", make_zip({"x.txt": b"hello"}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    conn.execute("UPDATE archives SET error = ?", ("TypeError: bad operand type for abs(): 'bytes'",))
+    log = _scan_log(unraid)
+    assert any("opening it again, the last try failed on the photo EXIF bug" in m for m in log)
