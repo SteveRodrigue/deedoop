@@ -132,7 +132,8 @@ def fp_candidates(conn: sqlite3.Connection, kind: str, disk: str | None = None) 
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, r.disk, r.path AS root_path, av.duration
             {_LOOSE} AND av.kind = ? AND av.duration >= ?
-              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind IN (?, ?))
+              AND NOT EXISTS (SELECT 1 FROM fingerprints fp WHERE fp.file_id = f.id AND fp.kind = ?)
+              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = ?)
               {"AND r.disk = ?" if disk is not None else ""}
             ORDER BY r.disk, f.dev, f.inode""",  # SC5: placeholders only
         (kind, least, hk, hk + "_none", *([disk] if disk is not None else [])),
@@ -193,8 +194,12 @@ def fp_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict)
     def flush() -> None:
         nonlocal pending
         if pending:
+            # the fingerprint itself in its own table, its key and the reasons there is none in hashes (db.py)
             with db.Tx(conn):
-                conn.executemany("INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)", pending)
+                conn.executemany("INSERT OR REPLACE INTO fingerprints(file_id, kind, value) VALUES (?, ?, ?)",
+                                 [p for p in pending if p[1] in db.FINGERPRINT_KINDS])
+                conn.executemany("INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
+                                 [p for p in pending if p[1] not in db.FINGERPRINT_KINDS])
         pending = []
 
     st.disk(disk, state="listening" if kind == "audio" else "watching")
@@ -234,7 +239,7 @@ def _items(conn: sqlite3.Connection, kind: str) -> list[sqlite3.Row]:
                   (SELECT value FROM hashes WHERE file_id = f.id AND kind = 'blake3') AS b3,
                   (SELECT value FROM hashes WHERE file_id = f.id AND kind = 'stream') AS sh
            FROM files f JOIN roots r ON r.id = f.root_id JOIN av ON av.file_id = f.id
-           JOIN hashes fp ON fp.file_id = f.id AND fp.kind = ?
+           JOIN fingerprints fp ON fp.file_id = f.id AND fp.kind = ?
            WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND av.error IS NULL
              AND av.kind = ?""",
         (hk, kind),

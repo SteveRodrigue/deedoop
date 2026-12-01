@@ -3,7 +3,8 @@
 The walk only calls ``stat``; it never opens a file. A file whose size,
 mtime and inode are unchanged keeps its stored hashes, so a rescan of an
 unchanged disk is a directory walk and nothing else. Files that disappeared
-are marked ``gone`` once their root was walked completely.
+are marked ``gone`` once their root was walked completely, then dropped from
+the index with everything known about them (prune.py).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import stat
 import time
 from dataclasses import dataclass
 
+from . import prune
 from .control import Control, Status
 from .db import Tx
 from .names import escaped, is_clean
@@ -31,6 +33,8 @@ class WalkResult:
     new: int = 0
     changed: int = 0
     unreadable_dirs: int = 0
+    dropped: int = 0      # files no longer on disk, dropped from the index
+    kept_empty: bool = False  # the folder was empty: its files were kept (an unmounted disk?)
     complete: bool = False
 
 
@@ -151,6 +155,19 @@ def walk_root(
                 status.log("warn", f"{abs_dir}: cannot open folder ({e.strerror or type(e).__name__})")
                 w.touch_dirs.append(rel_dir)
                 continue
+            if not rel_dir and not entries and root["source"] == "custom" and _knows_files(conn, root["id"]):
+                # A custom folder (often a whole unassigned device or remote share)
+                # is empty but the index has files in it. A device that is not
+                # mounted leaves its empty mount folder behind, and forgetting its
+                # files would mean reading them all again when it comes back: they
+                # are kept until the folder holds something. (A share folder of an
+                # unmounted Unraid disk is not there at all, so it cannot be opened
+                # and its files are kept above; an empty one really was emptied.)
+                res.kept_empty = True
+                status.log("warn", f"{abs_dir}: the folder is empty, so its files stay in the index in case "
+                                   "its disk is not mounted; they are dropped once it holds files again or is deleted")
+                w.touch_dirs.append(rel_dir)
+                continue
             known = {
                 r["name"]: r
                 for r in conn.execute(
@@ -222,11 +239,20 @@ def walk_root(
                 "AND container_id=0",
                 (root["id"], run_id),
             )
+        # Only after the whole root was walked: a folder that could not be opened
+        # kept its files above, and a stopped walk drops nothing.
+        res.dropped = prune.drop_gone(conn, root["id"])
+        with Tx(conn):
             conn.execute(
                 "UPDATE roots SET last_scan_job=?, last_scan_at=? WHERE id=?",
                 (run_id, time.time(), root["id"]),
             )
     return res
+
+
+def _knows_files(conn: sqlite3.Connection, root_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM files WHERE root_id = ? AND state = 'present' AND container_id = 0 LIMIT 1",
+                        (root_id,)).fetchone() is not None
 
 
 REPORT_EVERY = 500

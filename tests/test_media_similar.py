@@ -160,9 +160,9 @@ def test_re_encoded_copies_are_paired_and_grouped(unraid, conn, library):
     assert next(m for m in members if m["keeper"])["user_path"].endswith("VID_0001.mp4")
     assert {"dims", "kbps"} <= members[0]["differs"]
     # Fingerprints are made once: a second scan reads nothing again.
-    before = conn.execute("SELECT COUNT(*) FROM hashes WHERE kind IN ('afp', 'vfp')").fetchone()[0]
+    before = conn.execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0]
     scan(unraid)
-    assert conn.execute("SELECT COUNT(*) FROM hashes WHERE kind IN ('afp', 'vfp')").fetchone()[0] == before
+    assert conn.execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0] == before
 
 
 @needs_ffmpeg

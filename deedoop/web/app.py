@@ -192,7 +192,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # Every route runs the guard first: sign-in, CSRF, origin and host checks (SC1).
     app = FastAPI(title="deedoop", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
-                  openapi_url=None, dependencies=[Depends(security.Guard(pool.get, network))])
+                  openapi_url=None, dependencies=[Depends(security.Guard(pool.get, network, worker.make_way))])
     app.state.cfg = cfg
     app.state.worker = worker
     app.state.pool = pool

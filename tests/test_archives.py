@@ -184,7 +184,8 @@ def test_changed_and_deleted_archives(unraid, conn, takeout):
     assert conn.execute("SELECT COUNT(*) FROM files WHERE name = 'e.bin'").fetchone()[0] == 0  # nested ones too
     tgz.unlink()
     scan(unraid)
-    assert conn.execute("SELECT state FROM files WHERE name = 'only.txt'").fetchone()[0] == "gone"
+    # the archive and its members are dropped from the index (prune.py)
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE name IN ('only.txt', 'laptop.tar.gz')").fetchone()[0] == 0
 
 
 def test_archives_everywhere_and_broken_archives(unraid, conn, takeout):

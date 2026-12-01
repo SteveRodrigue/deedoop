@@ -115,7 +115,8 @@ def test_migration_fills_keys_of_existing_pairs(unraid):
             c.execute(f"DROP INDEX {t}_{suffix}")
         for col in ("sort_size", "sort_name", "sort_folder", "sort_date"):
             c.execute(f"ALTER TABLE {t} DROP COLUMN {col}")
-    c.execute(f"PRAGMA user_version={len(db.MIGRATIONS) - 1}")
+    version = next(i for i, m in enumerate(db.MIGRATIONS) if "sort_size" in m)  # just before that upgrade
+    c.execute(f"PRAGMA user_version={version}")
     c.execute("INSERT INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/mnt/disk1/P', 'disk1', '/mnt/user/P', 0)")
     for i in (1, 2):
         c.execute("INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
