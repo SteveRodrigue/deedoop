@@ -469,7 +469,8 @@ table.checks td:last-child { width: 1%; white-space: nowrap; }
 .res-item { display: inline-flex; align-items: center; gap: 4px; }
 .res-k { color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .05em; }
 .res-v { min-width: 2.4em; }
-.res-item:last-child .res-v { min-width: 4.6em; }
+.res-io .res-v { min-width: 4.6em; }
+.res-server, .res-dots { display: none; }
 .meter { display: inline-block; width: 22px; height: 6px; background: var(--line); overflow: hidden; vertical-align: middle; }
 .meter > span { display: block; width: var(--v, 0); height: 100%; background: var(--accent); transition: width .4s ease, height .4s ease; }
 .meter.hot > span { background: var(--warn); }
@@ -497,14 +498,41 @@ table.checks td:last-child { width: 1%; white-space: nowrap; }
   .res .res-mini .meter { display: flex; align-items: flex-end; width: 6px; height: 18px; }
   .res .res-mini .meter > span { width: 100%; height: max(var(--v, 0), 1px); }
 }
+/* Burger menu (app.js): only on phones. On wider screens the menu box is invisible to layout. */
+.menu { display: contents; }
+header.top > .brand { order: -2; }
+.menu > nav { order: -1; }  /* nav right after the logo, as before the menu wrapped it */
+.burger { display: none; }
+header.top:has(.res) .ro { margin-left: 0; }
+
+/* Phones: one header row (logo, four load dots, burger at the top right); the nav, the
+   changes badge, the account and the theme switch live in the menu it opens. */
 @media (max-width: 640px) {
-  .res-mini { gap: 8px; }
-  .res .meter { width: 18px; }
-  .res-v { min-width: 0; }
-  .res-item:last-child .res-v { min-width: 0; }
-  .res[open] { flex-basis: 100%; order: 10; }
-  .res-panel { position: static; width: auto; max-width: none; margin-top: 8px; box-shadow: none; }
+  header.top { flex-wrap: wrap; row-gap: 0; }
+  .res { position: static; }
+  .res > summary { padding: 5px 9px; }
+  .res .res-item { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .res-dots { display: inline-flex; gap: 5px; align-items: center; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; box-sizing: border-box; border: 1.5px solid var(--muted);
+    background: linear-gradient(to top, var(--accent) var(--v, 0%), transparent var(--v, 0%)); }
+  .dot.hot { border-color: var(--warn); background: linear-gradient(to top, var(--warn) var(--v, 0%), transparent var(--v, 0%)); }
+  .res-panel { left: 12px; right: 12px; top: calc(100% + 4px); width: auto; max-width: none; }
   .res-table { display: table; }
+  header.top.menu-ready .burger { display: inline-flex; align-items: center; justify-content: center;
+    width: 40px; height: 40px; padding: 0; margin-left: -2px; background: transparent; color: var(--ink);
+    border: 1px solid var(--line); clip-path: none; }
+  header.top.menu-ready .burger:hover, header.top.menu-ready .burger[aria-expanded="true"] { border-color: var(--muted); background: var(--bg); }
+  .burger svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  header.top.menu-ready:not(:has(.res)) .burger { margin-left: auto; }
+  header.top.menu-ready .menu { display: none; }
+  header.top.menu-ready .menu.open { display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    flex-basis: 100%; padding: 8px 0 6px; border-top: 1px solid var(--line); margin-top: 10px; }
+  .menu nav { flex-basis: 100%; flex-direction: column; gap: 0; }
+  .menu nav a { padding: 11px 12px; font-size: 16px; }
+  .menu nav a.on { box-shadow: inset 3px 0 0 var(--accent); }
+  .menu .ro { margin-left: 0; font-size: 13px; padding: 3px 12px; }
+  .menu .theme { margin-left: auto; }
+  .menu .theme button { padding: 8px 10px; }
 }
 
 /* Review: the queue's order sits under the intro text. */

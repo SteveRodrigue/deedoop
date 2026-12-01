@@ -179,3 +179,28 @@ def test_signed_out_without_public_view_sees_no_numbers(unraid):
 def test_module_uses_no_subprocess():
     src = Path(resources.__file__).read_text()
     assert "import subprocess" not in src and "import sqlite3" not in src and " db" not in src
+
+
+def test_phone_menu_and_load_dots(unraid, tmp_path):
+    """Phones: a burger button (aria-controls/aria-expanded) folds the nav, badge, account and
+    theme into one menu; the monitor shows four dots whose fill carries the level."""
+    import re
+    cg, proc = tmp_path / "cg", tmp_path / "proc"
+    v2_tree(cg)
+    proc_tree(proc)
+    with make_client(unraid) as client:
+        client.app.state.monitor = Monitor(cg, proc, cpus=4, sleep=lambda s: None)
+        page = client.get("/duplicates").text
+        btn = re.search(r'<button[^>]*id="menu-btn"[^>]*>', page).group(0)
+        assert 'aria-controls="menu"' in btn and 'aria-expanded="false"' in btn and "hidden" in btn
+        menu = page[page.index('<div class="menu" id="menu">'):page.index("</header>")]
+        assert '<nav aria-label="Main">' in menu and 'class="ro' in menu and 'class="theme"' in menu
+        assert "Sign out" in menu
+        assert "<script" not in page.split("</head>", 1)[1]  # behaviour stays in app.js (CSP)
+        dots = re.search(r'<span class="res-dots" aria-hidden="true">(.*?)</span>\s*$', client.get(
+            "/partials/resources").text.split('<div id="res-panel"')[0], re.S)
+        assert dots and dots.group(1).count('class="dot') == 4
+        assert "Server CPU" in page  # the fourth dot's reading, for screen readers
+    with make_client(unraid, signed_in=False) as client:
+        page = client.get("/login").text
+        assert 'id="menu-btn"' in page and 'class="theme"' in page
