@@ -1,0 +1,10 @@
+{# The order of the Review queue, remembered per kind (review_sort.py). The
+   select submits itself (static/app.js, data-change="submit", SC6). #}
+<form method="post" action="/review/sort" class="row filters review-sort">{% include "_csrf.html" %}
+  <input type="hidden" name="kind" value="{{ sort_kind }}">
+  <label class="small">Order
+    <select name="sort" data-change="submit">
+      {% for k, label in sorts.items() %}<option value="{{ k }}"{% if k == sort %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></label>
+  <span class="muted small">Size is the larger file; name, folder and date are the left file's{% if sort_kind == "photos" %} (date taken when the camera recorded one){% endif %}.</span>
+</form>

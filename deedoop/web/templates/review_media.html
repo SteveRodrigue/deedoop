@@ -55,6 +55,7 @@
   <p style="margin:0">Songs and videos that sound or look the same but were encoded again: a FLAC and its MP3, a phone video and
     the copy a messaging app or Google Photos made, a resized export. Listen to or watch both, then decide. Your decisions are only
     recorded; removing the copies you did not keep is confirmed on the <a href="/changes">Changes</a> screen.</p>
+  {% if view == "queue" %}{% set sort_kind = "media" %}{% include "_review_sort.html" %}{% endif %}
   {% if not media_on %}<p class="flash err">Re-encoded songs and videos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
 </section>
 

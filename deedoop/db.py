@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import review_sort
+
 MIGRATIONS: list[str] = [
     # v1: milestone 1
     """
@@ -473,6 +475,19 @@ MIGRATIONS: list[str] = [
         DELETE FROM sidecar_json WHERE file_id = NEW.id;
     END;
     """,
+    # Review sorting: each pair carries its sort keys, read in order from an
+    # index so the next pair comes at once in any order (review_sort.py).
+    """
+    ALTER TABLE similar_pairs ADD COLUMN sort_size INTEGER;   -- the larger file
+    ALTER TABLE similar_pairs ADD COLUMN sort_name TEXT;      -- left file's name
+    ALTER TABLE similar_pairs ADD COLUMN sort_folder TEXT;    -- left file's folder
+    ALTER TABLE similar_pairs ADD COLUMN sort_date TEXT;      -- left file's date taken, else modified
+    ALTER TABLE media_pairs ADD COLUMN sort_size INTEGER;
+    ALTER TABLE media_pairs ADD COLUMN sort_name TEXT;
+    ALTER TABLE media_pairs ADD COLUMN sort_folder TEXT;
+    ALTER TABLE media_pairs ADD COLUMN sort_date TEXT;
+    """ + review_sort.FILL_SIMILAR + ";\n" + review_sort.FILL_MEDIA + ";\n"
+    + review_sort.index_sql("similar_pairs") + review_sort.index_sql("media_pairs"),
 ]
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -501,6 +516,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "metadata": True,         # read date taken, camera, size, GPS with ExifTool
     "similar_matching": True,  # similar photos: recompressed or resized copies, reviewed by you
     "similar_threshold": 8,
+    # The order of the Review queue, per kind (review_sort.SORTS); kept until changed.
+    "review_sort": "close",
+    "review_media_sort": "close",
     "similar_media": True,     # re-encoded songs and videos (fingerprints), reviewed by you    # largest pHash distance (0-10) shown as similar
     # Files smaller than this are ignored by the duplicate finder.
     "min_size": 1,

@@ -225,6 +225,8 @@ def test_review_pages_and_poster(unraid, conn, library):
     from tests.test_web import make_client
 
     scan(unraid)
+    assert conn.execute("SELECT COUNT(*) FROM media_pairs").fetchone()[0]
+    assert not conn.execute("SELECT 1 FROM media_pairs WHERE sort_size IS NULL OR sort_date IS NULL").fetchone()
     with make_client(unraid) as client:
         r = client.get("/review?kind=media")
         assert r.status_code == 200 and "Songs and videos" in r.text and 'action="/review/media/decide"' in r.text

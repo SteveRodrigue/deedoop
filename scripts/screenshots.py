@@ -387,6 +387,17 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("review-remove-both-dark.png", "/review", "dark", scroll_to="form.decide")
             snap("review-remove-both-phone.png", "/review", "light", PHONE, scale=2, mobile=True,
                  scroll_to="form.decide")
+            # Review's order menu (photos sorted largest first, songs and videos by name).
+            client.post("/review/sort", data={"sort": "large"})
+            snap("review-sort-light.png", "/review", "light", scroll_to=".review-sort")
+            snap("review-sort-dark.png", "/review", "dark", scroll_to=".review-sort")
+            snap("review-sort-phone.png", "/review", "dark", PHONE, scale=2, mobile=True, scroll_to=".review-sort")
+            client.post("/review/sort", data={"sort": "name", "kind": "media"})
+            snap("review-media-sort-light.png", "/review?kind=media", "light", scroll_to=".review-sort")
+            snap("review-media-sort-phone.png", "/review?kind=media", "light", PHONE, scale=2, mobile=True,
+                 scroll_to=".review-sort")
+            client.post("/review/sort", data={"sort": "close"})
+            client.post("/review/sort", data={"sort": "close", "kind": "media"})
             client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates"})
             snap("group-no-copy-kept-dark.png", "/duplicates", "dark")
             snap("changes-no-copy-kept-light.png", "/changes", "light")

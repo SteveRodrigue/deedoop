@@ -506,3 +506,7 @@ table.checks td:last-child { width: 1%; white-space: nowrap; }
   .res-panel { position: static; width: auto; max-width: none; margin-top: 8px; box-shadow: none; }
   .res-table { display: table; }
 }
+
+/* Review: the queue's order sits under the intro text. */
+.review-sort { margin-top: 0; }  /* its label already has 8px above */
+.review-sort select { max-width: 100%; }

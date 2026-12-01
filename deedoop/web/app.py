@@ -37,6 +37,7 @@ from .. import (
     queries,
     resources,
     restarts,
+    review_sort,
     scanners,
     similar,
 )
@@ -1094,22 +1095,40 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             photo_counts, media_counts = rc.get("photos"), rc.get("media")
             heavy = ([rsnap], ["review-tabs", "review-empty"])
             if kind == "media":
+                sort = review_sort.valid(s.get("review_media_sort"))
                 pairs = [p for p in (queries.media_pair_view(c, r) for r in media_similar.queue(
-                    c, decided=decided, limit=100 if decided else 2)) if p]
+                    c, decided=decided, limit=100 if decided else 2, sort=sort)) if p]
                 for p in pairs:
                     for side in (p["a"], p["b"]):
                         side["play"] = av.plays_in_browser(side["ext"], side["vcodec"])
                 return render(request, "review_media.html", pairs=pairs, view="decided" if decided else "queue",
                               counts=media_counts, photo_counts=photo_counts, settings=s, heavy=heavy,
-                              decisions=media_similar.DECISIONS, done=done, msg=msg,
-                              media_on="media_similar" in scanners.methods(s))
-            pairs = [p for p in (queries.pair_view(c, r) for r in similar.queue(c, t, decided=decided,
-                                                                                  limit=100 if decided else 2)) if p]
+                              decisions=media_similar.DECISIONS, done=done, msg=msg, sort=sort,
+                              sorts=review_sort.SORTS, media_on="media_similar" in scanners.methods(s))
+            sort = review_sort.valid(s.get("review_sort"))
+            pairs = [p for p in (queries.pair_view(c, r) for r in similar.queue(
+                c, t, decided=decided, limit=100 if decided else 2, sort=sort)) if p]
             return render(request, "review.html", pairs=pairs, view="decided" if decided else "queue",
+                          sort=sort, sorts=review_sort.SORTS,
                           counts=photo_counts, threshold=t, settings=s, decisions=similar.DECISIONS, heavy=heavy,
                           done=done, msg=msg, max_distance=similar.MAX_DISTANCE, media_counts=media_counts)
         finally:
             c.close()
+
+    @app.post("/review/sort")
+    def review_sort_set(sort: str = Form(...), kind: str = Form("photos")):
+        """Remember the order of the Review queue for this kind (a setting, so it
+        stays until changed). SC7: only names from our own lists are stored or
+        put in the redirect."""
+        media = kind == "media"
+        chosen = review_sort.valid(sort)
+        c = conn()
+        try:
+            db.set_settings(c, {"review_media_sort" if media else "review_sort": chosen})
+        finally:
+            c.close()
+        return RedirectResponse(_with_msg("/review?kind=media" if media else "/review",
+                                          f"Sorted: {review_sort.SORTS[chosen]}"), status_code=303)
 
     @app.post("/review/media/decide")
     def review_media_decide(a: int = Form(...), b: int = Form(...), decision: str = Form(...)):
