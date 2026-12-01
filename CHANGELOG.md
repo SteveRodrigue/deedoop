@@ -11,6 +11,15 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.29.1] - 2026-12-01
+
+The line that shows while page numbers are refreshed now says, in plain words, how old they are, when the new ones should be ready and that there is nothing to do. ([#61](https://github.com/SteveRodrigue/deedoop/pull/61))
+
+### Changed
+
+- "Updating in the background. Numbers below are from 22:53" is now "The numbers on this page are from 22:53 (8 h ago). Newer ones are being worked out since 23:10 and should be ready around 23:35 (the last count took 25 min). They replace these on their own; nothing to do."
+- When a count takes longer than last time, the line says so, and that the scan is keeping the disks busy when one runs; while it waits for another page's count, it says it is next in line.
+
 ## [0.29.0] - 2026-12-01
 
 On a phone the header is one short row again: the menu folds behind a button at the top right and the server load shows as four small dots. ([#60](https://github.com/SteveRodrigue/deedoop/pull/60))
