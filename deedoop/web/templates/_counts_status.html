@@ -1,18 +1,22 @@
 {# Heavy counts show at once from the last time they were worked out
-   (summaries.py). While one is outdated or missing, this line says so and
-   htmx fetches the page again every 2 s, swapping in only this line and the
-   regions that show the counts (hx-select-oob), until they are fresh. #}
+   (summaries.py). While one is outdated or missing, this line says so in
+   plain words (which numbers, how old, when the new ones should be ready,
+   and that nothing needs doing) and htmx fetches the page again every 2 s,
+   swapping in only this line and the regions that show the counts
+   (hx-select-oob), until they are fresh. #}
 {% if heavy and heavy.updating %}
 <p id="counts-status" class="updating small" role="status"
    hx-get="{{ request.url.path }}{{ '?' ~ request.url.query if request.url.query }}" hx-trigger="load delay:2s"
    hx-select="#counts-status" hx-swap="outerHTML"{% if heavy.ids %} hx-select-oob="{% for i in heavy.ids %}#{{ i }}{{ ',' if not loop.last }}{% endfor %}"{% endif %}>
   <span class="spinner" aria-hidden="true"></span>
-  {% if heavy.since %}Updating in the background. Numbers below are from {{ heavy.since | clock }}.
-  {% if heavy.started %}Counting again since {{ heavy.started | clock }}{% if heavy.took >= 60 %}; the last count took {{ heavy.took | seconds }}{% endif %}.
-  {% elif heavy.waiting %}Waiting for another count to finish first{% if heavy.took >= 60 %}; the last one took {{ heavy.took | seconds }}{% endif %}.{% endif %}
-  {% if heavy.took >= 60 and jobbar and jobbar.running %}The scan keeps the disk busy, so counts are slower while it runs.{% endif %}
-  {% else %}Counting in the background. This page fills in when it is done. The first count reads much of the index:
-  on a big one on an array disk it can take a few minutes. After that, pages show the last numbers at once.{% endif %}</p>
+  <span>{% if heavy.since %}The numbers on this page are from <b>{{ heavy.since | clock }}</b>{% if heavy.now - heavy.since >= 60 %} ({{ (heavy.now - heavy.since) | seconds }} ago){% endif %}.
+  {% if heavy.eta and not heavy.late %}Newer ones are being worked out since {{ heavy.started | clock }} and should be ready around <b>{{ heavy.eta | clock }}</b> (the last count took {{ heavy.took | seconds }}).
+  {% elif heavy.eta %}Newer ones are being worked out since {{ heavy.started | clock }}. This takes longer than last time ({{ heavy.took | seconds }}){% if jobbar and jobbar.running %} because the scan keeps the disks busy{% endif %}.
+  {% elif heavy.started %}Newer ones are being worked out now.
+  {% else %}Newer ones are next in line, after another page's count{% if heavy.took >= 60 %} (the last one took {{ heavy.took | seconds }}){% endif %}.{% endif %}
+  They replace these on their own; nothing to do.
+  {% else %}Working out the numbers for this page for the first time. They appear here on their own; nothing to do.
+  On a big index on an array disk this can take a few minutes. After that, pages show the last numbers at once.{% endif %}</span></p>
 {% elif heavy and heavy.failed %}
 <p id="counts-status" class="updating small err" role="status">Some numbers could not be worked out. The container log says why; they are tried again after the next change.</p>
 {% else %}<p id="counts-status" hidden></p>{% endif %}
