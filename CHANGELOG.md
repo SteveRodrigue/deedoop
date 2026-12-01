@@ -11,6 +11,18 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.28.0] - 2026-12-01
+
+The Review queues can be sorted by size, name, folder or date as well as by closeness, and remember the order you pick. ([#58](https://github.com/SteveRodrigue/deedoop/pull/58))
+
+### Added
+
+- **Order** menu on Review's photo and song/video queues: closest match first (the default), largest or smallest first, name or folder A to Z, newest or oldest first. The choice is saved per queue, and the keyboard keys (K, J, R, B, N, S) follow it.
+
+### Changed
+
+- Similar and re-encoded pairs carry their sort keys and an index per order, so the next pair still comes at once on a big index. Updating fills them in once (a few seconds per 100,000 pairs).
+
 ## [0.27.1] - 2026-12-01
 
 Archives that were already read are no longer opened again by mistake, and the scan log says why one is. ([#56](https://github.com/SteveRodrigue/deedoop/pull/56))
