@@ -10,6 +10,13 @@ can change after testing on a real array. What has shipped is in
 
 ## Later
 
+- **Other versions of the same song.** Free more space from music by finding
+  near-duplicate songs that re-encode matching misses: leading silence, other
+  lengths, remasters and compilation copies. First by widening matching on the
+  fingerprints deedoop already has (offline), then, opt-in, by looking songs up
+  on AcoustID and MusicBrainz so copies of the same recording pair up and
+  untagged songs get names. Pitch:
+  [docs/pitches/song-identification.md](docs/pitches/song-identification.md).
 - **Community Applications package.** A public Unraid template so deedoop can be
   installed from Community Applications.
 
