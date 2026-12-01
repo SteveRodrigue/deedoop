@@ -231,3 +231,91 @@ def test_rebuilt_groups_are_counted_again_while_the_scan_still_runs(unraid, conn
     assert s.get(conn, "k", lambda c: 1).value == 0  # still fresh
     rev[0] = 1234.5  # the groups were rebuilt
     assert s.get(conn, "k", lambda c: 7).value == 7
+
+
+def test_a_finished_count_stays_fresh_while_the_scan_runs_even_when_its_duration_changes(unraid, conn):
+    # Found live (scan #11, archive phase): the "fresh for a while" window was
+    # worked out from the last count's duration, so a count that took longer or
+    # shorter than the one before was outdated the moment it finished; the
+    # counts went round for hours and the page said "Numbers from 18:06" at 20:26.
+    s = summaries.Summaries(unraid.db_path, wait=5, running_every=0.3)
+    jid = db.enqueue_job(conn, "scan")
+    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+    calls = []
+
+    def count(c):
+        calls.append(1)
+        time.sleep(0.05 * len(calls))  # each count takes a different time
+        return len(calls)
+
+    assert s.get(conn, "k", count).value == 1
+    for _ in range(4):
+        snap = s.get(conn, "k", count)
+        assert snap.fresh and snap.value == 1  # not counted again straight away
+    time.sleep(0.35)
+    assert s.get(conn, "k", count).value == 2  # after the window: counted again
+
+
+def test_a_slow_count_stays_fresh_four_times_as_long_as_it_took(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=5, running_every=0.05)
+    jid = db.enqueue_job(conn, "scan")
+    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+    calls = []
+
+    def slow(c):
+        calls.append(1)
+        time.sleep(0.15)
+        return len(calls)
+
+    assert s.get(conn, "k", slow).value == 1
+    time.sleep(0.2)
+    assert s.get(conn, "k", slow).fresh  # 0.2 s < 4 x 0.15 s
+    time.sleep(0.5)
+    assert not s.get(conn, "k", slow, wait=0).fresh
+
+
+def test_the_updating_line_says_when_the_count_now_running_started(unraid, conn):
+    s = summaries.Summaries(unraid.db_path, wait=0)
+    first = threading.Event()
+    gate = threading.Event()
+    assert s.get(conn, "k", lambda c: 1, wait=5).fresh
+    s.changed()
+
+    def slow(c):
+        first.set()
+        gate.wait(5)
+        return 2
+
+    s.get(conn, "k", slow)
+    assert first.wait(5)
+    snap = s.get(conn, "k", slow)
+    assert not snap.fresh and snap.started is not None and snap.value == 1
+    v = summaries.view([snap], ["x"])
+    assert v["updating"] and v["since"] == snap.at and v["started"] == snap.started and not v["waiting"]
+    gate.set()
+
+
+def test_the_updating_line_names_the_running_count_and_how_long_the_last_took():
+    import jinja2
+
+    from deedoop.control import fmt_seconds
+    from deedoop.web.app import HERE
+
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(HERE / "templates"), autoescape=True)
+    env.filters["clock"] = lambda ts: time.strftime("%H:%M:%S", time.localtime(ts))
+    env.filters["seconds"] = fmt_seconds
+
+    class Req:
+        class url:
+            path, query = "/", ""
+
+    now = time.time()
+    snap = summaries.Snap("k", 1, now - 8400, False, took=1500, started=now - 900)
+    text = " ".join(env.get_template("_counts_status.html").render(
+        heavy=summaries.view([snap], ["x"]), request=Req, jobbar={"running": True}).split())
+    assert "Counting again since " + time.strftime("%H:%M:%S", time.localtime(now - 900)) in text
+    assert "the last count took 25 min" in text and "The scan keeps the disk busy" in text
+    queued = summaries.Snap("k", 1, now - 60, False, took=5)
+    text = " ".join(env.get_template("_counts_status.html").render(
+        heavy=summaries.view([queued], ["x"]), request=Req, jobbar=None).split())
+    assert "Waiting for another count to finish first." in text and "disk busy" not in text

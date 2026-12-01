@@ -47,7 +47,7 @@ from ..buildinfo import REPO_URL, build_info, build_label
 from ..categories import CATEGORIES
 from ..config import AppConfig
 from ..config import load as load_config
-from ..control import PHASE_NAMES, progress_view
+from ..control import PHASE_NAMES, fmt_seconds, progress_view
 from ..control import fmt_bytes as human_bytes
 from ..discovery import RootError, add_custom_root, list_disks, list_shares, remove_root, sync_share_roots
 from ..engine import slots as engine_slots
@@ -252,6 +252,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     templates.env.globals["repo_url"] = REPO_URL
     templates.env.globals["phase_names"] = PHASE_NAMES
     templates.env.globals["lengths"] = queries.LENGTHS
+    templates.env.filters["seconds"] = fmt_seconds
     templates.env.filters["clock"] = lambda ts: dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
 
     def conn():

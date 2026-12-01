@@ -8,6 +8,9 @@
    hx-select="#counts-status" hx-swap="outerHTML"{% if heavy.ids %} hx-select-oob="{% for i in heavy.ids %}#{{ i }}{{ ',' if not loop.last }}{% endfor %}"{% endif %}>
   <span class="spinner" aria-hidden="true"></span>
   {% if heavy.since %}Updating in the background. Numbers below are from {{ heavy.since | clock }}.
+  {% if heavy.started %}Counting again since {{ heavy.started | clock }}{% if heavy.took >= 60 %}; the last count took {{ heavy.took | seconds }}{% endif %}.
+  {% elif heavy.waiting %}Waiting for another count to finish first{% if heavy.took >= 60 %}; the last one took {{ heavy.took | seconds }}{% endif %}.{% endif %}
+  {% if heavy.took >= 60 and jobbar and jobbar.running %}The scan keeps the disk busy, so counts are slower while it runs.{% endif %}
   {% else %}Counting in the background. This page fills in when it is done. The first count reads much of the index:
   on a big one on an array disk it can take a few minutes. After that, pages show the last numbers at once.{% endif %}</p>
 {% elif heavy and heavy.failed %}
