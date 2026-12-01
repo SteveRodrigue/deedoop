@@ -152,7 +152,7 @@ def test_every_tab_answers_while_its_counts_are_worked_out(unraid, monkeypatch):
                 r = client.get(path)
                 assert r.status_code == 200, path
                 assert time.perf_counter() - t0 < 2, path
-            assert "Counting in the background" in client.get("/").text
+            assert "Working out the numbers for this page for the first time" in client.get("/").text
             assert client.get("/api/status").json()["fresh"] is False
     finally:
         gate.set()
@@ -295,7 +295,9 @@ def test_the_updating_line_says_when_the_count_now_running_started(unraid, conn)
     gate.set()
 
 
-def test_the_updating_line_names_the_running_count_and_how_long_the_last_took():
+def test_the_updating_line_says_how_old_the_numbers_are_when_new_ones_come_and_that_nothing_needs_doing():
+    """Found live: "Updating in the background. Numbers below are from 22:53:28."
+    for hours read as stuck and gave nothing to act on."""
     import jinja2
 
     from deedoop.control import fmt_seconds
@@ -309,13 +311,27 @@ def test_the_updating_line_names_the_running_count_and_how_long_the_last_took():
         class url:
             path, query = "/", ""
 
+    def render(snap, running=False):
+        return " ".join(env.get_template("_counts_status.html").render(
+            heavy=summaries.view([snap], ["x"]), request=Req, jobbar={"running": running}).split())
+
+    def clock(ts):
+        return time.strftime("%H:%M:%S", time.localtime(ts))
+
     now = time.time()
-    snap = summaries.Snap("k", 1, now - 8400, False, took=1500, started=now - 900)
-    text = " ".join(env.get_template("_counts_status.html").render(
-        heavy=summaries.view([snap], ["x"]), request=Req, jobbar={"running": True}).split())
-    assert "Counting again since " + time.strftime("%H:%M:%S", time.localtime(now - 900)) in text
-    assert "the last count took 25 min" in text and "The scan keeps the disk busy" in text
-    queued = summaries.Snap("k", 1, now - 60, False, took=5)
-    text = " ".join(env.get_template("_counts_status.html").render(
-        heavy=summaries.view([queued], ["x"]), request=Req, jobbar=None).split())
-    assert "Waiting for another count to finish first." in text and "disk busy" not in text
+    # A count that took 25 min last time started 15 min ago: ready in about 10 min.
+    text = render(summaries.Snap("k", 1, now - 8 * 3600, False, took=1500, started=now - 900), running=True)
+    assert "The numbers on this page are from <b>" + clock(now - 8 * 3600) + "</b> (8 h 00 min ago)." in text
+    assert "being worked out since " + clock(now - 900) in text
+    assert "should be ready around <b>" + clock(now + 600) + "</b> (the last count took 25 min)" in text
+    assert "nothing to do" in text and "Updating in the background" not in text
+    # Past the time it took last time: say so, and why when a scan runs.
+    text = render(summaries.Snap("k", 1, now - 3600, False, took=600, started=now - 900), running=True)
+    assert "takes longer than last time (10 min) because the scan keeps the disks busy" in text
+    assert "ready around" not in text
+    # Waiting for the one slot.
+    text = render(summaries.Snap("k", 1, now - 30, False, took=5))
+    assert "next in line, after another page's count." in text and "ago" not in text
+    # A quick count running now: no time estimate.
+    text = render(summaries.Snap("k", 1, now - 300, False, took=2, started=now - 1))
+    assert "Newer ones are being worked out now." in text and "(5 min ago)" in text

@@ -350,6 +350,11 @@ def view(snaps: list[Snap], ids: list[str]) -> dict:
     pending = [s for s in snaps if not s.fresh and not s.failed]
     shown_at = [s.at for s in snaps if s.at is not None]
     started = [s.started for s in pending if s.started is not None]
+    took = max((s.took for s in pending), default=0.0)
+    now = time.time()
+    # When the count now running should be done, going by how long it took
+    # last time: a time to come back, instead of a spinner with no end.
+    eta = min(started) + took if started and took >= 60 else None
     return {"updating": bool(pending), "failed": any(s.failed for s in snaps), "ids": ids,
             "since": min(shown_at) if pending and shown_at and all(s.ready for s in pending) else None,
             # What the page is waiting on, so a long count does not look stuck:
@@ -357,4 +362,4 @@ def view(snaps: list[Snap], ids: list[str]) -> dict:
             # for the slot, and how long the slowest of them took last time.
             "started": min(started) if started else None,
             "waiting": any(s.started is None for s in pending),
-            "took": max((s.took for s in pending), default=0.0)}
+            "took": took, "now": now, "eta": eta, "late": eta is not None and now > eta}
