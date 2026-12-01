@@ -13,7 +13,12 @@ for each heavy part here instead of running the query:
 
 A result is fresh while nothing it depends on has changed: the jobs table
 (a scan, a removal or a move started or ended), any change made from the web
-UI (every POST), and while a job runs, a few minutes.
+UI (every POST), and while a job runs, for ``RUNNING_EVERY`` or four times as
+long as it took to work out, whichever is longer. That window is measured from
+when the result was worked out, so a count that took 25 minutes while a scan
+kept the disk busy is not started again at once (found live: the window used
+to move with each count's duration, so every finished count was already
+outdated and the counts went round for hours, one at a time).
 
 When a job ends (a scan, a removal), every summary is worked out again right
 away and saved in the ``summaries`` table: the numbers are ready before anyone
@@ -53,6 +58,8 @@ WORKERS = 1
 """Background counts at a time. Each one reads much of the index; two at once
 on a spinning disk that a scan keeps busy left the pages' own small reads
 waiting behind them (seconds for the status bar of a second browser)."""
+SLOW_LOG = 30.0
+"""A count that takes at least this long (seconds) is noted in the container log."""
 TRANSIENT_KEEP = 16
 """Results that depend on what was asked (a plan preview) are kept in memory only, the last few."""
 
@@ -68,6 +75,8 @@ class Snap:
     at: float | None      # when the value was worked out (time.time())
     fresh: bool
     failed: bool = False  # the last try raised; the page stops asking until the next change
+    took: float = 0.0     # how long the shown value took to work out (seconds)
+    started: float | None = None  # when the count now running started; None while it waits for the slot
 
     @property
     def ready(self) -> bool:
@@ -96,7 +105,8 @@ class Summaries:
         self._mem: dict[str, _Entry] = {}
         self._transient: OrderedDict[str, _Entry] = OrderedDict()
         self._pending: dict[str, threading.Event] = {}
-        self._failed: dict[str, str] = {}  # key -> signature it failed at
+        self._started: dict[str, float] = {}  # key -> when its count got the slot (time.time())
+        self._failed: dict[str, tuple[str, float]] = {}  # key -> signature it failed at, and when
         self._computes: dict[str, Callable[[sqlite3.Connection], Any]] = {}  # saved after each job
         self._save: set[str] = set()
         self._lock = threading.Lock()
@@ -111,16 +121,35 @@ class Summaries:
 
     def signature(self, conn: sqlite3.Connection, key: str = "") -> str:
         """Cheap (the jobs table is small): which data version a result belongs to."""
+        return self._state(conn)[0]
+
+    def _state(self, conn: sqlite3.Connection) -> tuple[str, bool]:
+        """The signature, and whether a job is running (results then also age out)."""
         top, running, finished = conn.execute(
             "SELECT MAX(id), COALESCE(SUM(state = 'running'), 0), MAX(finished_at) FROM jobs").fetchone()
         sig = f"{self._boot}.{self._rev}:{top}:{finished}"
         if running:
-            took = self._mem.get(key).took if key in self._mem else 0.0
-            every = max(self.running_every, 4 * took)
-            sig += f":{int(time.time() // every)}"
+            sig += ":running"
             if self.running_rev is not None:
                 sig += f":{self.running_rev()}"
-        return sig
+        return sig, bool(running)
+
+    def every(self, took: float) -> float:
+        """While a job runs: how long a result that took ``took`` seconds stays fresh."""
+        return max(self.running_every, 4 * took)
+
+    def _fresh(self, entry: _Entry | None, sig: str, running: bool) -> bool:
+        if entry is None or entry.sig != sig:
+            return False
+        return not running or time.time() - entry.at < self.every(entry.took)
+
+    def _has_failed(self, key: str, sig: str, running: bool) -> bool:
+        """The last try at this signature raised: no endless retries (or page
+        refreshes); while a job runs it is tried again after a while."""
+        failed = self._failed.get(key)
+        if failed is None or failed[0] != sig:
+            return False
+        return not running or time.time() - failed[1] < self.running_every
 
     def register(self, key: str, compute: Callable[[sqlite3.Connection], Any]) -> None:
         """A summary to work out and save after every job, even before a page asks for it."""
@@ -185,21 +214,29 @@ class Summaries:
         if persist:
             with self._lock:
                 self._computes.setdefault(key, compute)
-        sig = self.signature(conn, key)
+        sig, running = self._state(conn)
         entry = self._lookup(conn, key, persist)
-        if entry is not None and entry.sig == sig:
-            return Snap(key, entry.value, entry.at, True)
-        if self._failed.get(key) == sig:
-            return Snap(key, entry.value if entry else MISSING, entry.at if entry else None, False, failed=True)
+        if self._fresh(entry, sig, running):
+            return Snap(key, entry.value, entry.at, True, took=entry.took)
+        if self._has_failed(key, sig, running):
+            return self._snap(key, entry, failed=True)
         done = self._refresh(key, compute, sig, persist)
         wait = (self.wait if self.wait is not None else WAIT) if wait is None else wait
         if wait > 0 and done.wait(wait):
             fresh = self._lookup(conn, key, persist, from_db=False)
-            if fresh is not None and fresh.sig == sig:
-                return Snap(key, fresh.value, fresh.at, True)
-            if self._failed.get(key) == sig:
-                return Snap(key, entry.value if entry else MISSING, entry.at if entry else None, False, failed=True)
-        return Snap(key, entry.value if entry else MISSING, entry.at if entry else None, False)
+            if self._fresh(fresh, sig, running):
+                return Snap(key, fresh.value, fresh.at, True, took=fresh.took)
+            if self._has_failed(key, sig, running):
+                return self._snap(key, entry, failed=True)
+        return self._snap(key, entry)
+
+    def _snap(self, key: str, entry: _Entry | None, failed: bool = False) -> Snap:
+        """The last result (or none), marked outdated, with when its new count started."""
+        with self._lock:
+            started = self._started.get(key) if key in self._pending else None
+        if entry is None:
+            return Snap(key, MISSING, None, False, failed=failed, started=started)
+        return Snap(key, entry.value, entry.at, False, failed=failed, took=entry.took, started=started)
 
     def get_many(self, conn: sqlite3.Connection, parts: list[tuple[str, Callable[[sqlite3.Connection], Any]]],
                  wait: float | None = None) -> list[Snap]:
@@ -260,11 +297,15 @@ class Summaries:
     def _run(self, key: str, compute, sig: str, persist: bool, ev: threading.Event) -> None:
         try:
             with self._slots:
+                with self._lock:
+                    self._started[key] = time.time()
                 c = db.connect(self.db_path)
                 try:
                     t0 = time.monotonic()
                     value = compute(c)
                     took = time.monotonic() - t0
+                    if took >= SLOW_LOG:  # the container log says what a page was waiting on
+                        log.info("Worked out the %s summary in %.0f s", key.split(":")[0], took)
                     entry = _Entry(sig, time.time(), value, took)
                     if persist:
                         text = json.dumps(value, separators=(",", ":"))
@@ -290,10 +331,11 @@ class Summaries:
         except Exception:
             log.exception("Could not work out the %s summary", key.split(":")[0])
             with self._lock:
-                self._failed[key] = sig
+                self._failed[key] = (sig, time.time())
         finally:
             with self._lock:
                 self._pending.pop(key, None)
+                self._started.pop(key, None)
             ev.set()
 
 
@@ -307,5 +349,12 @@ def view(snaps: list[Snap], ids: list[str]) -> dict:
     (htmx, ``hx-select-oob``) into the regions ``ids`` until every part is fresh."""
     pending = [s for s in snaps if not s.fresh and not s.failed]
     shown_at = [s.at for s in snaps if s.at is not None]
+    started = [s.started for s in pending if s.started is not None]
     return {"updating": bool(pending), "failed": any(s.failed for s in snaps), "ids": ids,
-            "since": min(shown_at) if pending and shown_at and all(s.ready for s in pending) else None}
+            "since": min(shown_at) if pending and shown_at and all(s.ready for s in pending) else None,
+            # What the page is waiting on, so a long count does not look stuck:
+            # when the oldest count now running started, whether another one waits
+            # for the slot, and how long the slowest of them took last time.
+            "started": min(started) if started else None,
+            "waiting": any(s.started is None for s in pending),
+            "took": max((s.took for s in pending), default=0.0)}
