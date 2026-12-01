@@ -380,6 +380,10 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("monitor-light.png", "/duplicates", "light", scale=2, click="#res > summary", clip=top)
             snap("monitor-dark.png", "/duplicates", "dark", scale=2, click="#res > summary", clip=top)
             snap("monitor-phone.png", "/duplicates", "dark", PHONE, scale=2, mobile=True, click="#res > summary")
+            # Phones: the burger menu, closed and opened.
+            snap("header-phone-light.png", "/duplicates", "light", PHONE, scale=2, mobile=True)
+            snap("menu-phone-light.png", "/duplicates", "light", PHONE, scale=2, mobile=True, click="#menu-btn")
+            snap("menu-phone-dark.png", "/duplicates", "dark", PHONE, scale=2, mobile=True, click="#menu-btn")
             dbc = sqlite3.connect(work / "config/deedoop.db")
             gid = dbc.execute("SELECT g.id FROM groups g WHERE g.method = 'exact' ORDER BY g.wasted DESC LIMIT 1"
                               ).fetchone()[0]

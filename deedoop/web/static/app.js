@@ -179,3 +179,34 @@ document.addEventListener("keydown", function (ev) {
   var res = document.getElementById("res");
   if (ev.key === "Escape" && res && res.open) { res.open = false; res.querySelector("summary").focus(); }
 });
+
+// Burger menu on phones: the button only appears once this script runs, so without
+// JavaScript the menu stays open. Closes on Escape, a click elsewhere, or a wider screen.
+(function () {
+  var btn = document.getElementById("menu-btn");
+  var menu = document.getElementById("menu");
+  if (!btn || !menu) return;
+  var header = btn.closest("header");
+  function set(open) {
+    menu.classList.toggle("open", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  btn.hidden = false;
+  header.classList.add("menu-ready");
+  btn.addEventListener("click", function () {
+    var open = btn.getAttribute("aria-expanded") !== "true";
+    set(open);
+    var res = document.getElementById("res");
+    if (open && res) res.open = false;
+    if (open) { var first = menu.querySelector("a, button"); if (first) first.focus(); }
+  });
+  document.addEventListener("click", function (ev) {
+    if (menu.classList.contains("open") && !menu.contains(ev.target) && !btn.contains(ev.target)) set(false);
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && menu.classList.contains("open")) { set(false); btn.focus(); }
+  });
+  var wide = window.matchMedia("(min-width: 641px)");
+  var onWide = function () { if (wide.matches) set(false); };
+  if (wide.addEventListener) wide.addEventListener("change", onWide);
+})();

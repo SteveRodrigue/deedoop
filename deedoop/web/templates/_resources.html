@@ -1,6 +1,7 @@
 {# The resource monitor in the header (resources.py): small meters, and the details
    behind a click. No file names or paths, so the read-only public view may show it (SC8). #}
 {% macro meter(pct) %}<span class="meter{{ ' hot' if (pct or 0) >= 85 }}" aria-hidden="true"><span style="--v:{{ (pct or 0) | round(1) }}%"></span></span>{% endmacro %}
+{% macro dot(pct, label) %}<span class="dot{{ ' hot' if (pct or 0) >= 85 }}" title="{{ label }}" style="--v:{{ [(pct or 0), 100] | min | round(1) }}%"></span>{% endmacro %}
 {% macro pct(v) %}{% if v is none or v is undefined %}–{% elif v < 10 %}{{ v | round(1) }}%{% else %}{{ v | round | int }}%{% endif %}{% endmacro %}
 {% macro short_rate(v) %}{% if v is none or v is undefined %}–{% elif v < 1024 %}0 B/s{% elif v >= 10000000 %}{{ (v / 1000000) | round | int }} MB/s{% else %}{{ v | bytes }}/s{% endif %}{% endmacro %}
 {% macro rate(v) %}{% if v is none or v is undefined %}–{% elif v < 1024 %}0 B/s{% else %}{{ v | bytes }}/s{% endif %}{% endmacro %}
@@ -8,7 +9,12 @@
 {% macro mini(r) %}{% set a = r.app if r else {} %}{% set busy = r.busiest if r else none %}
 <span class="res-item" title="CPU used by deedoop: {{ pct(a.cpu_pct) }} of {{ a.cpus or '?' }} CPU{{ 's' if (a.cpus or 0) != 1 }}"><span class="res-k">CPU</span>{{ meter(a.cpu_pct) }}<span class="res-v">{{ pct(a.cpu_pct) }}</span></span>
 <span class="res-item" title="Memory used by deedoop{% if a.mem_used is number %}: {{ a.mem_used | bytes }}{% if a.mem_limit %} of {{ a.mem_limit | bytes }}{% endif %}{% endif %}"><span class="res-k">RAM</span>{{ meter(a.mem_pct) }}<span class="res-v">{{ pct(a.mem_pct) }}</span></span>
-<span class="res-item" title="Disk read and write by deedoop: {{ rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}{% if busy %}. Busiest disk: {{ busy.label }}, {{ pct(busy.busy_pct) }} busy{% endif %}"><span class="res-k">I/O</span>{{ meter(busy.busy_pct if busy else 0) }}<span class="res-v">{{ short_rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}</span></span>
+<span class="res-item res-io" title="Disk read and write by deedoop: {{ rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}{% if busy %}. Busiest disk: {{ busy.label }}, {{ pct(busy.busy_pct) }} busy{% endif %}"><span class="res-k">I/O</span>{{ meter(busy.busy_pct if busy else 0) }}<span class="res-v">{{ short_rate((a.read_bps or 0) + (a.write_bps or 0) if a.read_bps is defined else none) }}</span></span>
+{% set h = r.host if r else {} %}
+<span class="res-item res-server" title="Whole server CPU: {{ pct(h.cpu_pct) }}"><span class="res-k">Server CPU</span><span class="res-v">{{ pct(h.cpu_pct) }}</span></span>
+{# Phones: the same four readings as small dots that fill from the bottom. The fill, not the
+   colour, carries the level, so it reads without colour vision; the text above stays for screen readers. #}
+<span class="res-dots" aria-hidden="true">{{ dot(a.cpu_pct, 'CPU') }}{{ dot(a.mem_pct, 'RAM') }}{{ dot(busy.busy_pct if busy else 0, 'Disk') }}{{ dot(h.cpu_pct, 'Server') }}</span>
 {% endmacro %}
 
 {% macro panel(r) %}
