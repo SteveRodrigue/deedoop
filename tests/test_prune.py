@@ -47,9 +47,9 @@ def test_a_deleted_file_is_dropped_with_everything_known_about_it(unraid, conn):
     scan_log(unraid)
     a_id, b_id = fid(conn, "a.jpg"), fid(conn, "b.jpg")
     # what other scanners and Review would have stored about b
-    conn.execute("INSERT INTO media(file_id, extracted_at) VALUES (?, 0)", (b_id,))
-    conn.execute("INSERT INTO av(file_id, kind, probed_at) VALUES (?, 'audio', 0)", (b_id,))
-    conn.execute("INSERT INTO fingerprints(file_id, kind, value) VALUES (?, 'afp', x'00')", (b_id,))
+    conn.execute("INSERT OR REPLACE INTO media(file_id, extracted_at) VALUES (?, 0)", (b_id,))  # ExifTool may have made one
+    conn.execute("INSERT OR REPLACE INTO av(file_id, kind, probed_at) VALUES (?, 'audio', 0)", (b_id,))
+    conn.execute("INSERT OR REPLACE INTO fingerprints(file_id, kind, value) VALUES (?, 'afp', x'00')", (b_id,))
     conn.execute("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, 1, 1)", (a_id, b_id))
     conn.execute("INSERT INTO media_pairs(a, b, kind, score) VALUES (?, ?, 'audio', 0.9)", (a_id, b_id))
     conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, 'exact', 0)", (b_id, a_id))
