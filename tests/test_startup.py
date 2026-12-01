@@ -73,6 +73,12 @@ def test_init_folds_a_large_write_ahead_log_in_and_logs_each_step(tmp_path, capl
         c.execute("DROP INDEX similar_pairs_dist")
         c.execute("DROP INDEX media_pairs_score")
         c.execute("DROP TABLE notices")
+        for t in ("similar_pairs", "media_pairs"):  # Review sort keys (review_sort.py)
+            keys = ("size", "name", "folder", "date")
+            for k in keys:
+                c.execute(f"DROP INDEX {t}_{k}")
+            for k in keys:
+                c.execute(f"ALTER TABLE {t} DROP COLUMN sort_{k}")
         c.execute("PRAGMA user_version=11")
         db.init(path)
     text = caplog.text

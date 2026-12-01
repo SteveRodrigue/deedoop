@@ -36,7 +36,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from . import av, db, scanners
+from . import av, db, review_sort, scanners
 from .categories import group_category
 from .similar import _DCT32
 
@@ -360,6 +360,7 @@ def rebuild_pairs(conn: sqlite3.Connection, kinds: list[str], progress: Callable
     with db.Tx(conn):
         conn.execute("DELETE FROM media_pairs")
         conn.executemany("INSERT OR IGNORE INTO media_pairs(a, b, kind, score, offset) VALUES (?, ?, ?, ?, ?)", rows)
+        review_sort.fill(conn, "media_pairs")
     return len(rows)
 
 
@@ -477,21 +478,23 @@ def rebuild_groups(conn: sqlite3.Connection) -> dict:
     return {"groups": groups, "wasted": wasted}
 
 
-def queue(conn: sqlite3.Connection, decided: bool = False, limit: int = 200) -> list[sqlite3.Row]:
-    """Pairs to review (closest first), or the decided ones (latest first)."""
+def queue(conn: sqlite3.Connection, decided: bool = False, limit: int = 200,
+          sort: str = review_sort.DEFAULT) -> list[sqlite3.Row]:
+    """Pairs to review (closest first, or in ``sort`` order, see review_sort),
+    or the decided ones (latest first)."""
     if decided:
         sql = PAIRS_WITH_DECISION + " AND rv.decision IS NOT NULL AND rv.decision != 'later' ORDER BY rv.decided_at DESC LIMIT ?"
-    else:
-        # Not yet decided first, then "later", each closest first: two queries
-        # that read media_pairs_score in order and stop early (see similar.queue).
-        # Without INDEXED BY, SQLite starts from files_size and reads every file.
-        base = PAIRS_WITH_DECISION.replace("FROM media_pairs mp", "FROM media_pairs mp INDEXED BY media_pairs_score")
-        order = " ORDER BY mp.score DESC, mp.a, mp.b LIMIT ?"
-        out = conn.execute(base + " AND rv.decision IS NULL" + order, (limit,)).fetchall()
-        if len(out) < limit:
-            out += conn.execute(base + " AND rv.decision = 'later'" + order, (limit - len(out),)).fetchall()
-        return out
-    return conn.execute(sql, (limit,)).fetchall()
+        return conn.execute(sql, (limit,)).fetchall()
+    # Not yet decided first, then "later", each in order: two queries that read
+    # an index in order and stop early (see similar.queue). Without INDEXED BY,
+    # SQLite starts from files_size and reads every file.
+    index, order = review_sort.order(sort, "media_pairs", "mp") or ("media_pairs_score", "mp.score DESC, mp.a, mp.b")
+    base = PAIRS_WITH_DECISION.replace("FROM media_pairs mp", f"FROM media_pairs mp INDEXED BY {index}")
+    tail = f" ORDER BY {order} LIMIT ?"
+    out = conn.execute(base + " AND rv.decision IS NULL" + tail, (limit,)).fetchall()
+    if len(out) < limit:
+        out += conn.execute(base + " AND rv.decision = 'later'" + tail, (limit - len(out),)).fetchall()
+    return out
 
 
 def counts(conn: sqlite3.Connection) -> dict:

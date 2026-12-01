@@ -1,0 +1,95 @@
+"""The order of the Review queue (similar photos and re-encoded songs and videos).
+
+The queue shows one pair at a time and asks the database for the next two, so
+an order must be read from an index and stop early: sorting every pair on each
+key press took about three seconds on 300,000 pairs. Each pair table carries
+its sort keys, filled when the pairs are rebuilt at the end of a scan (and once
+by the migration), with one index per order:
+
+- ``sort_size``: the larger of the two files, the space a decision frees;
+- ``sort_name`` and ``sort_folder``: the left file's name and folder;
+- ``sort_date``: the left file's date taken (photos) or modified (all files).
+
+The keys describe the files as of the last scan, like the pairs themselves.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+# Orders offered in the Review tab, in menu order. "close" is each kind's own
+# closeness order (similar.queue and media_similar.queue).
+SORTS: dict[str, str] = {
+    "close": "Closest match first",
+    "large": "Largest first",
+    "small": "Smallest first",
+    "name": "Name, A to Z",
+    "folder": "Folder, A to Z",
+    "new": "Newest first",
+    "old": "Oldest first",
+}
+DEFAULT = "close"
+
+# (index suffix, ORDER BY). Ascending and descending use the same index read
+# backwards, so each ORDER BY is the exact reverse of the other's terms.
+_ORDERS: dict[str, tuple[str, str]] = {
+    "large": ("size", "{p}.sort_size DESC, {p}.a, {p}.b"),
+    "small": ("size", "{p}.sort_size, {p}.a DESC, {p}.b DESC"),
+    "name": ("name", "{p}.sort_name COLLATE NOCASE, {p}.a, {p}.b"),
+    "folder": ("folder", "{p}.sort_folder COLLATE NOCASE, {p}.sort_name COLLATE NOCASE, {p}.a, {p}.b"),
+    "new": ("date", "{p}.sort_date DESC, {p}.a, {p}.b"),
+    "old": ("date", "{p}.sort_date, {p}.a DESC, {p}.b DESC"),
+}
+
+
+def valid(sort: object) -> str:
+    """A sort name from our own list, else the default (SC7: never the posted text)."""
+    return next((k for k in SORTS if k == sort), DEFAULT)
+
+
+def order(sort: str, table: str, alias: str) -> tuple[str, str] | None:
+    """(index name, ORDER BY) for ``sort`` on ``table`` (similar_pairs or
+    media_pairs), or None for the closeness order. Both are built from our own
+    constants only, never from request text (SC2)."""
+    entry = _ORDERS.get(valid(sort))
+    if entry is None:
+        return None
+    suffix, by = entry
+    return f"{table}_{suffix}", by.format(p=alias)
+
+
+def index_sql(table: str) -> str:
+    return (f"CREATE INDEX IF NOT EXISTS {table}_size ON {table}(sort_size DESC, a, b);\n"
+            f"CREATE INDEX IF NOT EXISTS {table}_name ON {table}(sort_name COLLATE NOCASE, a, b);\n"
+            f"CREATE INDEX IF NOT EXISTS {table}_folder ON {table}"
+            f"(sort_folder COLLATE NOCASE, sort_name COLLATE NOCASE, a, b);\n"
+            f"CREATE INDEX IF NOT EXISTS {table}_date ON {table}(sort_date DESC, a, b);\n")
+
+
+# One pass over the pairs, filling every key. Photos sort by date taken when
+# the camera recorded one, else by the file's date.
+FILL_SIMILAR = """
+    UPDATE similar_pairs SET
+        sort_size = MAX(fa.size, fb.size),
+        sort_name = fa.name,
+        sort_folder = r.user_path || '/' || fa.dir,
+        sort_date = COALESCE(ma.taken_at, datetime(fa.mtime_ns / 1000000000, 'unixepoch'))
+    FROM files fa JOIN roots r ON r.id = fa.root_id
+    LEFT JOIN media ma ON ma.file_id = fa.id, files fb
+    WHERE fa.id = similar_pairs.a AND fb.id = similar_pairs.b
+"""
+
+FILL_MEDIA = """
+    UPDATE media_pairs SET
+        sort_size = MAX(fa.size, fb.size),
+        sort_name = fa.name,
+        sort_folder = r.user_path || '/' || fa.dir,
+        sort_date = datetime(fa.mtime_ns / 1000000000, 'unixepoch')
+    FROM files fa JOIN roots r ON r.id = fa.root_id, files fb
+    WHERE fa.id = media_pairs.a AND fb.id = media_pairs.b
+"""
+
+
+def fill(conn: sqlite3.Connection, table: str) -> None:
+    """Work out the sort keys after the pairs were rebuilt (inside the same transaction)."""
+    conn.execute(FILL_SIMILAR if table == "similar_pairs" else FILL_MEDIA)

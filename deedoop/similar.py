@@ -35,7 +35,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from . import db
+from . import db, review_sort
 from .imaging import upright
 
 try:
@@ -236,6 +236,7 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
     with db.Tx(conn):
         conn.execute("DELETE FROM similar_pairs")
         conn.executemany("INSERT OR IGNORE INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, ?)", out)
+        review_sort.fill(conn, "similar_pairs")
     return len(out)
 
 
@@ -360,22 +361,26 @@ def keeper_rank(r) -> tuple:
     return (pixels, r["size"], [-ord(c) for c in taken])
 
 
-def queue(conn: sqlite3.Connection, threshold: int, decided: bool = False, limit: int = 200) -> list[sqlite3.Row]:
-    """Pairs to review (closest first), or the decided ones (latest first)."""
+def queue(conn: sqlite3.Connection, threshold: int, decided: bool = False, limit: int = 200,
+          sort: str = review_sort.DEFAULT) -> list[sqlite3.Row]:
+    """Pairs to review (closest first, or in ``sort`` order, see review_sort),
+    or the decided ones (latest first)."""
     if decided:
         sql = PAIRS_WITH_DECISION + " AND rv.decision IS NOT NULL AND rv.decision != 'later' ORDER BY rv.decided_at DESC LIMIT :n"
-    else:
-        # Not yet decided first, then "later", each closest first. Two queries,
-        # so each walks similar_pairs_dist in order and stops after ``limit``
-        # rows, instead of sorting every pair (a second on a big index).
-        order = " ORDER BY sp.pdist, sp.ddist, sp.a, sp.b LIMIT :n"
-        out = conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IS NULL" + order,
-                           {"t": threshold, "n": limit}).fetchall()
-        if len(out) < limit:
-            out += conn.execute(PAIRS_WITH_DECISION + " AND rv.decision = 'later'" + order,
-                                {"t": threshold, "n": limit - len(out)}).fetchall()
-        return out
-    return conn.execute(sql, {"t": threshold, "n": limit}).fetchall()
+        return conn.execute(sql, {"t": threshold, "n": limit}).fetchall()
+    # Not yet decided first, then "later", each in order. Two queries, so each
+    # walks an index in order and stops after ``limit`` rows, instead of sorting
+    # every pair (a second or more on a big index).
+    base, order = PAIRS_WITH_DECISION, "sp.pdist, sp.ddist, sp.a, sp.b"
+    chosen = review_sort.order(sort, "similar_pairs", "sp")
+    if chosen:
+        index, order = chosen
+        base = base.replace("FROM similar_pairs sp", f"FROM similar_pairs sp INDEXED BY {index}")
+    tail = f" ORDER BY {order} LIMIT :n"
+    out = conn.execute(base + " AND rv.decision IS NULL" + tail, {"t": threshold, "n": limit}).fetchall()
+    if len(out) < limit:
+        out += conn.execute(base + " AND rv.decision = 'later'" + tail, {"t": threshold, "n": limit - len(out)}).fetchall()
+    return out
 
 
 def counts(conn: sqlite3.Connection, threshold: int) -> dict:

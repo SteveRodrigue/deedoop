@@ -46,6 +46,7 @@
     <button class="secondary small">Apply</button>
     <span class="muted small">Lower is stricter. 8 is the default; above 8 brings more pairs that are not the same photo.</span>
   </form>
+  {% if view == "queue" %}{% set sort_kind = "photos" %}{% include "_review_sort.html" %}{% endif %}
   {% if not settings.similar_matching %}<p class="flash err">Similar photos are turned off on the <a href="/setup#methods">Setup</a> screen.</p>{% endif %}
 </section>
 
