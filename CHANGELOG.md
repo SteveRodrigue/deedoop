@@ -11,6 +11,29 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.30.4] - 2026-12-02
+
+Undo failures keep their files, "Mark all" can't hit the wrong group, and large chunked requests are turned away. ([#97](https://github.com/SteveRodrigue/deedoop/pull/97))
+
+Less work and less memory for scans, changes and Review, and archive percentages that count every file of a non-Takeout archive. ([#97](https://github.com/SteveRodrigue/deedoop/pull/97))
+
+### Fixed
+
+- A file that Undo could not put back (say, a new file now sits at its old path) is no longer deleted when the quarantine is emptied automatically after 30 days. The change shows "undo failed" on the Changes screen, and the file stays until you undo again or empty the quarantine yourself.
+- "Mark all for removal" on a Duplicates page loaded before the groups were rebuilt (for example after a Review decision) could mark the copies of another group. It now checks that the group still holds the copies the page showed, and marks nothing if it doesn't.
+- A change stopped by a container restart and then dismissed on the Dashboard can still be undone, including the file it was moving when it stopped.
+- In an archive that isn't a Google Takeout, small JSON files are now counted like every other file, so a project zip whose only file found nowhere else is `settings.json` no longer shows as 100% exact. Inside a Takeout, Google's JSON files are still not counted.
+- Hardlinking a duplicate no longer makes the next scan read its photo details, fingerprint or archive contents again: the bytes are the same, so what the index knew is kept. The same goes for Undo and copies checked across disks.
+- A Review decision, or its Undo, rebuilds only the similar-photo groups it changes, not all of them, so clicks stay quick on a large library.
+- The Changes page no longer looks at the folder of every marked copy while it loads. That check, which can spin up every disk, runs in the background, and the page says "Checking…" until it is done.
+- A share with folders deedoop can't open no longer makes every scan go through all the share's files once per such folder.
+- Dropping the contents of archives that are gone now happens in small steps, so pages don't wait for the end of a scan.
+- Reading archives uses less memory: an archive inside an archive is opened from memory only up to 256 MB (was 512 MB), and a file kept in memory to be read is held once instead of twice. Pictures over 250 million pixels are refused instead of being decoded up to 500 million.
+
+### Security
+
+- The 1 MB limit on request bodies now also applies to bodies sent in chunks without a length, so a large sign-in request can't fill the memory.
+
 ## [0.30.3] - 2026-12-02
 
 The database upgrade after an update is much faster on a big index, shows its progress, and picks up where it stopped after a restart. ([#96](https://github.com/SteveRodrigue/deedoop/pull/96))
