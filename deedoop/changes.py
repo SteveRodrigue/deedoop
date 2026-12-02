@@ -61,6 +61,7 @@ MODES = {
 }
 ITEM_STATUS = {
     "pending": "Waiting",
+    "running": "Interrupted (checked again by Resume, Undo or emptying the quarantine)",
     "done": "Done",
     "skipped": "Skipped",
     "failed": "Failed",
@@ -545,7 +546,7 @@ def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None
                      file_ids: list[int] | None = None) -> list[dict]:
     """Archive files (each part of a Takeout on its own) that reach ``level``
     now, worked out from the index rather than the saved counts."""
-    from .archive_index import live_coverage, reaches
+    from .archive_index import live_coverage, reaches, unreviewed_similar
 
     rows = conn.execute(
         """SELECT a.file_id, a.takeout_set, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
@@ -558,6 +559,8 @@ def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None
     sets: dict[str, list[dict]] = {}
     for r in rows:
         cov = live_coverage(conn, r["file_id"], threshold if level == "similar" else None)
+        if level == "similar" and cov["level"] == "similar" and unreviewed_similar(conn, cov["rows"], threshold):
+            cov = {**cov, "level": None}  # a similar photo nobody chose in Review (issue #66)
         sets.setdefault(r["takeout_set"] or f"file:{r['file_id']}", []).append(
             {**dict(r), "level": cov["level"], "members": cov["members"], "counts": cov["counts"],
              "json_files": cov["json_files"], "error": cov["error"], "path": _join(r["root_path"], r["dir"], r["name"]),
@@ -709,7 +712,7 @@ def _action_row(conn, r) -> dict:
     a["total"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ?", (a["id"],)).fetchone()[0]
     a["done_bytes"] = conn.execute("SELECT COALESCE(SUM(size), 0) FROM action_items WHERE action_id = ? "
                                    "AND status IN ('done', 'purged')", (a["id"],)).fetchone()[0]
-    has_done = conn.execute("SELECT 1 FROM action_items WHERE action_id = ? AND status = 'done' LIMIT 1",
+    has_done = conn.execute("SELECT 1 FROM action_items WHERE action_id = ? AND status IN ('done', 'running') LIMIT 1",
                             (a["id"],)).fetchone() is not None
     a["can_undo"] = has_done and a["mode"] != "delete" and a["state"] in ("done", "stopped", "failed")
     a["busy"] = conn.execute(
@@ -1083,15 +1086,76 @@ def _threshold(settings: dict) -> int | None:
         return DEFAULT_THRESHOLD
 
 
-def _refresh_groups(conn) -> None:
-    from .archive_index import refresh_coverage
-    from .engine import regroup
+def _refresh_groups(conn, file_ids: set[int]) -> None:
+    """Bring the groups and the archive coverage up to date with the files a
+    change touched (removed, moved, linked or put back).
 
+    Only what those files take part in is worked out again: the exact and
+    same-photo groups of their hashes, the archives holding the same content,
+    and the similar and re-encoded groups when one of the files is in them.
+    A full regroup and coverage pass (minutes on a big index, part of it
+    holding the write lock) used to run after every change, even of one file,
+    and after every Undo (issue #76)."""
+    from . import scanners
+    from .archive_index import archives_sharing, refresh_coverage
+    from .engine import rebuild_exact_groups, rebuild_image_groups
+
+    if not file_ids:
+        return
     s = db.get_settings(conn)
-    regroup(conn, s, pairs=False)
+    ids = set(file_ids)
+    # an archive's members (and those of archives inside it) went with it
+    ids |= _ids(conn, "SELECT id FROM files WHERE container_id != 0 AND container_id IN ({0})", ids)
+    ids |= _ids(conn, "SELECT id FROM files WHERE container_id != 0 AND container_id IN ({0})", ids)
+    blake = set(_values(conn, ids, "blake3"))
+    members = scanners.active(s, "archive")
+    min_size = max(1, int(s["min_size"]))
+    if blake:
+        rebuild_exact_groups(conn, min_size, members=members, only=blake)
+    photo = scanners.active(s, "photo")
+    if photo and s["image_matching"]:
+        imgs = set(_values(conn, ids, "img_exact"))
+        if imgs:
+            rebuild_image_groups(conn, min_size, members=members, only=imgs)
+    if photo and s["similar_matching"] and _ids(
+            conn, "SELECT a FROM similar_pairs WHERE a IN ({0}) UNION SELECT b FROM similar_pairs WHERE b IN ({0})", ids):
+        from .similar import rebuild_similar_groups
+
+        rebuild_similar_groups(conn, _threshold(s) or 0)
+    if scanners.media_kinds(s) and _ids(
+            conn, "SELECT gm.file_id FROM group_members gm JOIN groups g ON g.id = gm.group_id "
+                  "WHERE g.method IN ('media', 'media_similar') AND gm.file_id IN ({0})", ids):
+        from . import media_similar
+        from .media_index import rebuild_media_groups
+
+        rebuild_media_groups(conn, scanners.media_exts(s), min_size)
+        media_similar.rebuild_groups(conn)
     # A removed copy can be the one an archive counted on: its coverage is
     # worked out again, so the Archives tab never shows a stale 100%.
-    refresh_coverage(conn, _threshold(s))
+    archives = archives_sharing(conn, ids) | (ids & {r[0] for r in conn.execute("SELECT file_id FROM archives")})
+    if archives:
+        refresh_coverage(conn, _threshold(s), only=archives)
+
+
+def _ids(conn, sql: str, ids: set[int], extra: tuple = ()) -> set[int]:
+    """Run ``sql`` over ``ids`` in chunks: each ``{0}`` becomes a list of
+    placeholders for the chunk (SC5), after the ``extra`` parameters."""
+    out: set = set()
+    lst = list(ids)
+    for i in range(0, len(lst), 400):
+        chunk = lst[i:i + 400]
+        q = sql.format(",".join("?" * len(chunk)))
+        out.update(r[0] for r in conn.execute(q, [*extra, *(chunk * sql.count("{0}"))]))
+    return out
+
+
+def _values(conn, ids: set[int], kind: str) -> set[bytes]:
+    return _ids(conn, "SELECT value FROM hashes WHERE kind = ? AND file_id IN ({0})", ids, (kind,))
+
+
+def _touched(conn, action_id: int, status: str) -> set[int]:
+    return {r[0] for r in conn.execute("SELECT file_id FROM action_items WHERE action_id = ? AND status = ?",
+                                       (action_id, status))}
 
 
 def _finish(conn, action_id: int, state: str | None = None) -> dict:
@@ -1105,17 +1169,160 @@ def _finish(conn, action_id: int, state: str | None = None) -> dict:
     return counts
 
 
+def close_action(conn: sqlite3.Connection, action_id: int | None) -> None:
+    """A change job ended without recording its end (its process was killed,
+    out of memory say, or its last step failed): mark the change failed, so it
+    gets its Undo button and its quarantine is emptied on time. Items it left
+    half-way stay 'running' until Undo, Resume or emptying looks at them (issue #68)."""
+    if action_id is None:
+        return
+    with db.Tx(conn):
+        cur = conn.execute("UPDATE actions SET state = 'failed', finished_at = COALESCE(finished_at, ?) "
+                           "WHERE id = ? AND state IN ('queued', 'running')", (time.time(), action_id))
+        if cur.rowcount:
+            _finish(conn, action_id)
+
+
+def _journal_connection(path: Path) -> sqlite3.Connection:
+    """A change job's connection: each commit reaches the disk before the next
+    file is touched, so a power cut cannot take back a journal entry for a file
+    already moved (WAL with synchronous=NORMAL may lose the last commits; issue #69)."""
+    conn = db.connect(path)
+    conn.execute("PRAGMA synchronous=FULL")
+    return conn
+
+
+def _record_done(conn, a, it, note: str, made_dirs: list[str]) -> None:
+    """The item is done on disk: say so in the journal and the index, together."""
+    with db.Tx(conn):
+        conn.execute("UPDATE action_items SET status = 'done', note = ?, made_dirs = ?, done_at = ? "
+                     "WHERE action_id = ? AND seq = ?",
+                     (note, json.dumps(made_dirs), time.time(), a["id"], it["seq"]))
+        if a["kind"] == "move":
+            _index_moved(conn, it["file_id"], it["dst_path"])
+            if it["note"] == "copy":
+                _index_stat(conn, it["file_id"], it["dst_path"])
+        elif a["mode"] == "hardlink":
+            _index_stat(conn, it["file_id"], it["src_path"])
+        else:
+            conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (it["file_id"],))
+            if it["method"] in ARCHIVE_METHODS:
+                _set_members_state(conn, it["file_id"], "gone")
+
+
+def _ino(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _set_status(conn, a, it, status: str, note: str) -> None:
+    conn.execute("UPDATE action_items SET status = ?, note = ? WHERE action_id = ? AND seq = ?",
+                 (status, note, a["id"], it["seq"]))
+
+
+def reconcile(conn: sqlite3.Connection, a, mnt: Path) -> int:
+    """Finish the items a run left 'running': the disk may or may not have
+    changed before it stopped (a crash, a forced stop, a power cut). Each one
+    is looked at on disk and either recorded as done, put back as it was, or
+    left to run again. Returns how many were looked at (issue #69)."""
+    items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'running'",
+                         (a["id"],)).fetchall()
+    for it in items:
+        try:
+            _reconcile_item(conn, a, it, mnt)
+        except (Skip, OSError) as e:
+            _set_status(conn, a, it, "failed", f"interrupted, and could not be checked again: {e}")
+    return len(items)
+
+
+def _reconcile_item(conn, a, it, mnt: Path) -> None:
+    src = it["src_path"]
+    _inside(src, mnt)
+    later = "interrupted; finished when checked again"
+    if a["kind"] == "move":
+        dst = it["dst_path"]
+        _inside(dst, mnt)
+        if it["note"] == "copy":
+            q = it["quarantine"]
+            tmp = dst + ".deedoop-partial"
+            if os.path.lexists(tmp):
+                _unlink(tmp, missing_ok=True)  # deedoop's own half-written copy
+            if _ino(dst) is None:
+                _set_status(conn, a, it, "pending", "")
+            elif _ino(src) is not None and _ino(q) is None:
+                # the copy was checked before it got its name: only the original's move was left
+                _makedirs(q)
+                _rename_noclobber(src, q)
+                _record_done(conn, a, it, "copied and checked; original in quarantine (" + later + ")", [])
+            elif _ino(src) is None:
+                _record_done(conn, a, it, "copied and checked; original in quarantine (" + later + ")", [])
+            else:
+                _set_status(conn, a, it, "failed", "interrupted: the original, its copy and the quarantine all hold "
+                                                   "a file; nothing was changed")
+            return
+        s_ino, d_ino = _ino(src), _ino(dst)
+        if d_ino is None:
+            _set_status(conn, a, it, "pending", "")
+        elif s_ino is None:
+            _record_done(conn, a, it, later, [])
+        elif s_ino == d_ino:  # linked to its new name, the old one not yet removed
+            _unlink(src)
+            _record_done(conn, a, it, later, [])
+        else:
+            _set_status(conn, a, it, "pending", "")  # runs again; the taken destination makes it skip
+        return
+    if a["mode"] == "delete":
+        if _ino(src) is None:
+            _record_done(conn, a, it, "deleted (" + later + ")", [])
+        else:
+            _set_status(conn, a, it, "pending", "")
+        return
+    q = it["dst_path"]
+    _inside(q, mnt)
+    s_ino, q_ino = _ino(src), _ino(q)
+    if a["mode"] == "hardlink":
+        k_ino = _ino(it["keep_path"]) if it["keep_path"] else None
+        if q_ino is None:
+            _set_status(conn, a, it, "pending", "")
+        elif s_ino is None:
+            # moved to the quarantine, the link never made: put the original back
+            _rename_noclobber(q, src)
+            _set_status(conn, a, it, "skipped", "interrupted before the hardlink was made; put back as it was")
+        elif s_ino == k_ino:
+            _record_done(conn, a, it, "now a hardlink to the kept copy; original in quarantine (" + later + ")", [])
+        elif s_ino == q_ino:  # half-way through the move to the quarantine: undo it
+            _unlink(q)
+            _set_status(conn, a, it, "pending", "")
+        else:
+            _set_status(conn, a, it, "failed", "interrupted: another file is at its place; the original is in "
+                                               "the quarantine")
+        return
+    if q_ino is None:
+        _set_status(conn, a, it, "pending", "")
+    elif s_ino is None:
+        _record_done(conn, a, it, later, [])
+    elif s_ino == q_ino:  # linked into the quarantine, its old name not yet removed
+        _unlink(src)
+        _record_done(conn, a, it, later, [])
+    else:
+        _set_status(conn, a, it, "pending", "")
+
+
 WAITING_REFRESH = 30.0  # seconds: changes queued from the web UI while this one runs are seen this soon
 
 
 def run_action(ctx: RunContext) -> dict:
-    conn = db.connect(ctx.db_path)
+    conn = _journal_connection(ctx.db_path)
     try:
         a = conn.execute("SELECT * FROM actions WHERE id = ?", (ctx.action_id,)).fetchone()
         if a is None:
             raise ChangeError("No such action")
         require_open(conn, ctx.mnt)
         conn.execute("UPDATE actions SET state = 'running' WHERE id = ?", (a["id"],))
+        reconcile(conn, a, ctx.mnt)  # items an earlier run left half-way (issue #69)
         items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'pending' ORDER BY seq",
                              (a["id"],)).fetchall()
         total = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ?", (a["id"],)).fetchone()[0]
@@ -1129,6 +1336,11 @@ def run_action(ctx: RunContext) -> dict:
                 if time.monotonic() - w_at > WAITING_REFRESH:
                     w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
                 ctx.status.set(current=it["src_user"], done=done)
+                # Journal first, then the disk (issue #69): a crash or power cut
+                # between the two leaves the item 'running', and the next run, Undo
+                # or emptying of the quarantine looks at both paths to finish it.
+                conn.execute("UPDATE action_items SET status = 'running' WHERE action_id = ? AND seq = ?",
+                             (a["id"], it["seq"]))
                 try:
                     if a["kind"] == "move":
                         res = _move(it, ctx.mnt, ctx.control)
@@ -1136,21 +1348,12 @@ def run_action(ctx: RunContext) -> dict:
                         res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control, w)
                     else:
                         res = _remove(it, a["mode"], ctx.mnt, ctx.control, w)
-                    status, note = "done", res.get("note", "")
-                    with db.Tx(conn):
-                        conn.execute("UPDATE action_items SET status = ?, note = ?, made_dirs = ?, done_at = ? "
-                                     "WHERE action_id = ? AND seq = ?",
-                                     (status, note, json.dumps(res.get("made_dirs", [])), time.time(), a["id"], it["seq"]))
-                        if a["kind"] == "move":
-                            _index_moved(conn, it["file_id"], it["dst_path"])
-                            if it["note"] == "copy":
-                                _index_stat(conn, it["file_id"], it["dst_path"])
-                        elif a["mode"] == "hardlink":
-                            _index_stat(conn, it["file_id"], it["src_path"])
-                        else:
-                            conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (it["file_id"],))
-                            if it["method"] in ARCHIVE_METHODS:
-                                _set_members_state(conn, it["file_id"], "gone")
+                    _record_done(conn, a, it, res.get("note", ""), res.get("made_dirs", []))
+                except Stopped:
+                    # stopped before anything on disk changed (every checkpoint comes first)
+                    conn.execute("UPDATE action_items SET status = 'pending' WHERE action_id = ? AND seq = ?",
+                                 (a["id"], it["seq"]))
+                    raise
                 except Skip as e:
                     conn.execute("UPDATE action_items SET status = 'skipped', note = ? WHERE action_id = ? AND seq = ?",
                                  (str(e), a["id"], it["seq"]))
@@ -1168,7 +1371,7 @@ def run_action(ctx: RunContext) -> dict:
             raise
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn)
+            _refresh_groups(conn, _touched(conn, a["id"], "done"))
             conn.execute("UPDATE actions SET finished_at = ? WHERE id = ?", (time.time(), a["id"]))
             counts = _finish(conn, a["id"], state)
             if a["plan_id"]:
@@ -1181,10 +1384,11 @@ def run_action(ctx: RunContext) -> dict:
 
 
 def run_undo(ctx: RunContext) -> dict:
-    conn = db.connect(ctx.db_path)
+    conn = _journal_connection(ctx.db_path)
     try:
         a = conn.execute("SELECT * FROM actions WHERE id = ?", (ctx.action_id,)).fetchone()
         require_open(conn, ctx.mnt)
+        reconcile(conn, a, ctx.mnt)  # an interrupted run's items first (issue #69)
         if a["mode"] == "delete":
             raise ChangeError("Deleted files cannot be restored")
         items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done' ORDER BY seq DESC",
@@ -1217,7 +1421,7 @@ def run_undo(ctx: RunContext) -> dict:
                         if a["mode"] == "hardlink":
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:
-            _refresh_groups(conn)
+            _refresh_groups(conn, _touched(conn, a["id"], "undone"))
             left = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done'",
                                 (a["id"],)).fetchone()[0]
             if left == 0:
@@ -1270,10 +1474,11 @@ def _undo_item(a, it, mnt: Path) -> None:
 
 def run_purge(ctx: RunContext) -> dict:
     """Delete an action's quarantined files for good."""
-    conn = db.connect(ctx.db_path)
+    conn = _journal_connection(ctx.db_path)
     try:
         a = conn.execute("SELECT * FROM actions WHERE id = ?", (ctx.action_id,)).fetchone()
         require_open(conn, ctx.mnt)
+        reconcile(conn, a, ctx.mnt)  # an interrupted run's items first (issue #69)
         items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done'",
                              (a["id"],)).fetchall()
         purged = 0

@@ -406,6 +406,9 @@ class Worker:
                 "UPDATE jobs SET state = ?, error = ?, progress = ?, finished_at = ? WHERE id = ?",
                 (state, error, json.dumps(snap), None if state == "queued" else time.time(), job["id"]),
             )
+            if job["type"] == "action" and state != "queued":
+                # its process may have died before recording how it ended (issue #68)
+                changes.close_action(conn, params.get("action_id"))
             self.compactor.touch()  # after a quiet spell, see whether there is space to give back
             if self.on_finished is not None:
                 try:

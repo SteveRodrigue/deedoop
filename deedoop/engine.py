@@ -766,21 +766,29 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
             conn.close()
 
 
-def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: bool = True) -> dict:
+def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: bool = True,
+                         only: set[bytes] | None = None) -> dict:
     """Recompute the ``exact`` duplicate groups from stored BLAKE3 hashes.
 
     Archive members join groups, but only loose files count as reclaimable:
     a copy inside a zip cannot be deleted on its own, and the last loose
     copy is never counted because an archive also holds it. With the archive
     scanner off (``members=False``), archive members are left out.
+
+    ``only``: rebuild just the groups of these BLAKE3 values (after a change
+    touched a few files), reading them through the hash index instead of the
+    whole index (issue #76).
     """
+    src = ("_only o CROSS JOIN hashes h ON h.kind = 'blake3' AND h.value = o.v CROSS JOIN files f ON f.id = h.file_id"
+           if only is not None else "files f JOIN hashes h ON h.file_id = f.id AND h.kind = 'blake3'")
+    if only is not None:
+        _fill_only(conn, only)
     rows = conn.execute(
         f"""
         WITH live AS (
             SELECT f.id, f.size, f.ext, f.container_id, {PHYS} AS phys, h.value
-            FROM files f
+            FROM {src}
             JOIN roots r ON r.id = f.root_id
-            JOIN hashes h ON h.file_id = f.id AND h.kind = 'blake3'
             WHERE f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
         ),
         keys AS (
@@ -794,7 +802,10 @@ def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     now = time.time()
     groups = wasted = files = 0
     with db.Tx(conn):
-        conn.execute("DELETE FROM groups WHERE method = 'exact'")
+        if only is None:
+            conn.execute("DELETE FROM groups WHERE method = 'exact'")
+        else:
+            conn.executemany("DELETE FROM groups WHERE method = 'exact' AND key = ?", [(v.hex(),) for v in only])
         for (size, value), members in itertools.groupby(rows, key=lambda r: (r["size"], r["value"])):
             members = list(members)
             copies = len({m["phys"] for m in members})
@@ -815,12 +826,21 @@ def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     return {"groups": groups, "wasted": wasted, "files": files}
 
 
+def _fill_only(conn: sqlite3.Connection, values: set[bytes]) -> None:
+    """The hash values a partial rebuild reads, in a temporary table (no limit
+    on how many, unlike placeholders)."""
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _only (v BLOB PRIMARY KEY) WITHOUT ROWID")
+    conn.execute("DELETE FROM _only")
+    conn.executemany("INSERT OR IGNORE INTO _only(v) VALUES (?)", [(v,) for v in values])
+
+
 def _drop_groups(conn: sqlite3.Connection, method: str) -> dict:
     conn.execute("DELETE FROM groups WHERE method = ?", (method,))
     return {"groups": 0, "wasted": 0, "files": 0}
 
 
-def rebuild_image_groups(conn: sqlite3.Connection, min_size: int = 1, members: bool = True) -> dict:
+def rebuild_image_groups(conn: sqlite3.Connection, min_size: int = 1, members: bool = True,
+                         only: set[bytes] | None = None) -> dict:
     """Recompute the ``image`` groups: photos with the same image data but
     different bytes (so their metadata differs). Groups whose members are all
     byte-identical are left to the ``exact`` method.
@@ -828,13 +848,16 @@ def rebuild_image_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     Reclaimable space counts each physical copy once and keeps the largest
     file, which usually carries the most metadata.
     """
+    src = ("_only o CROSS JOIN hashes i ON i.kind = 'img_exact' AND i.value = o.v CROSS JOIN files f ON f.id = i.file_id"
+           if only is not None else "files f JOIN hashes i ON i.file_id = f.id AND i.kind = 'img_exact'")
+    if only is not None:
+        _fill_only(conn, only)  # ``only``: these image-data hashes (issue #76)
     rows = conn.execute(
         f"""
         WITH live AS (
             SELECT f.id, f.size, f.ext, f.container_id, {PHYS} AS phys, i.value AS img, b.value AS full
-            FROM files f
+            FROM {src}
             JOIN roots r ON r.id = f.root_id
-            JOIN hashes i ON i.file_id = f.id AND i.kind = 'img_exact'
             JOIN hashes b ON b.file_id = f.id AND b.kind = 'blake3'
             WHERE f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
         ),
@@ -846,7 +869,10 @@ def rebuild_image_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     now = time.time()
     groups = wasted = files = 0
     with db.Tx(conn):
-        conn.execute("DELETE FROM groups WHERE method = 'image'")
+        if only is None:
+            conn.execute("DELETE FROM groups WHERE method = 'image'")
+        else:
+            conn.executemany("DELETE FROM groups WHERE method = 'image' AND key = ?", [(v.hex(),) for v in only])
         for img, members in itertools.groupby(rows, key=lambda r: r["img"]):
             members = list(members)
             phys: dict[str, int] = {}

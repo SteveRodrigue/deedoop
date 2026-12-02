@@ -419,3 +419,142 @@ def test_two_waiting_changes_never_remove_every_copy(unraid, conn, dups):
     left = [p for p in (dups / "disk1/Photos/keep/a.bin", dups / "disk2/Photos/old/a copy.bin") if p.exists()]
     assert left == [dups / "disk2/Photos/old/a copy.bin"]
     assert other
+
+
+# -- issue #68: a change whose process died is not left "running" ---------------------
+
+
+def test_a_change_whose_process_died_gets_its_undo(unraid, conn, dups, monkeypatch):
+    from deedoop import worker as worker_mod
+
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    real = changes.run_action
+
+    def dies_before_its_end(ctx):
+        # the files are moved, then the process is killed before run_action's last step
+        monkeypatch.setattr(changes, "_finish", lambda *a, **k: (_ for _ in ()).throw(MemoryError()))
+        try:
+            real(ctx)
+        finally:
+            monkeypatch.undo()
+
+    monkeypatch.setattr(worker_mod.changes, "run_action", dies_before_its_end)
+    conn.execute("UPDATE jobs SET state = 'done' WHERE type = 'scan'")  # only the change is waiting
+    assert worker_mod.Worker(unraid)._run_next()
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "failed" and a["can_undo"]
+    assert a["finished_at"] is not None
+
+
+# -- issue #69: an item cut short between the disk and the journal ----------------------
+
+
+def _interrupted(conn, aid, seq=0):
+    conn.execute("UPDATE action_items SET status = 'running' WHERE action_id = ? AND seq = ?", (aid, seq))
+    conn.execute("UPDATE actions SET state = 'running' WHERE id = ?", (aid,))
+    return conn.execute("SELECT * FROM action_items WHERE action_id = ? AND seq = ?", (aid, seq)).fetchone()
+
+
+def test_a_quarantine_move_cut_short_is_recorded_on_resume(unraid, conn, dups):
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    it = _interrupted(conn, aid)
+    # the rename happened, the journal entry did not (a power cut)
+    Path(it["dst_path"]).parent.mkdir(parents=True)
+    os.rename(it["src_path"], it["dst_path"])
+    run(unraid, aid)
+    it = changes.action_items(conn, aid)[0][0]
+    assert it["status"] == "done" and "interrupted" in it["note"]
+    assert conn.execute("SELECT state FROM files WHERE id = ?", (it["file_id"],)).fetchone()[0] == "gone"
+    run(unraid, aid, changes.run_undo)  # and it can be undone
+    assert Path(it["src_path"]).exists()
+
+
+def test_a_hardlink_cut_short_puts_the_original_back(unraid, conn, dups):
+    m = dups
+    write(m / "disk1/Photos/keep/b.bin", DATA)  # same disk as a.bin
+    scan(unraid)
+    allow(conn)
+    gid = conn.execute("SELECT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                       "WHERE gm.file_id = ?", (fid(conn, "b.bin"),)).fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "hardlink", [fid(conn, "b.bin")])
+    it = _interrupted(conn, aid)
+    Path(it["dst_path"]).parent.mkdir(parents=True)
+    os.rename(it["src_path"], it["dst_path"])  # moved to the quarantine, the link never made
+    run(unraid, aid, changes.run_undo)
+    assert (m / "disk1/Photos/keep/b.bin").read_bytes() == DATA
+    it = changes.action_items(conn, aid)[0][0]
+    assert it["status"] == "skipped" and "put back" in it["note"]
+
+
+def test_a_journal_entry_comes_before_the_disk(unraid, conn, dups, monkeypatch):
+    """When the file is moved, its item already says 'running'."""
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    seen = []
+    real = changes._rename_noclobber
+
+    def spy(src, dst):
+        c = db.connect(unraid.db_path)
+        seen.append(c.execute("SELECT status FROM action_items WHERE action_id = ?", (aid,)).fetchone()[0])
+        c.close()
+        real(src, dst)
+
+    monkeypatch.setattr(changes, "_rename_noclobber", spy)
+    run(unraid, aid)
+    assert seen == ["running"]
+
+
+# -- issue #76: a change works out only what it touched ------------------------------
+
+
+def test_a_change_rebuilds_only_the_groups_it_touched(unraid, conn, dups):
+    m = dups
+    other = os.urandom(300_000)
+    write(m / "disk1/Photos/keep/b.bin", other)
+    write(m / "disk2/Photos/old/b copy.bin", other)
+    scan(unraid)
+    allow(conn)
+    groups = {r["key"]: r["id"] for r in conn.execute("SELECT id, key FROM groups WHERE method = 'exact'")}
+    assert len(groups) == 2
+    a_gid = conn.execute("SELECT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                         "WHERE gm.file_id = ?", (fid(conn, "a.bin"),)).fetchone()[0]
+    changes.mark_group(conn, a_gid, fid(conn, "a.bin"))
+    conn.execute("UPDATE groups SET built_at = 0")
+    run(unraid, changes.create_removal(conn, m, "quarantine"))
+    after = {r["key"]: r["built_at"] for r in conn.execute("SELECT key, built_at FROM groups WHERE method = 'exact'")}
+    untouched = next(k for k, v in groups.items() if v != a_gid)
+    assert after == {untouched: 0}  # the other group was left as it was, not rebuilt
+    from deedoop.engine import regroup
+
+    regroup(conn, db.get_settings(conn), pairs=False)  # a full rebuild agrees
+    assert {r["key"] for r in conn.execute("SELECT key FROM groups WHERE method = 'exact'")} == {untouched}
+
+
+# -- issue #77: coverage is worked out before the write lock is taken -----------------
+
+
+def test_coverage_reads_outside_the_write_transaction(unraid, conn, dups):
+    from deedoop.archive_index import refresh_coverage
+    from tests.test_archives import make_zip
+
+    write(dups / "disk1/Photos/a.zip", make_zip({"x/a.bin": DATA}))
+    db.set_settings(conn, {"archives_everywhere": True})
+    scan(unraid)
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    refresh_coverage(conn, None)
+    conn.set_trace_callback(None)
+    begin = next(i for i, s in enumerate(trace) if s.startswith("BEGIN IMMEDIATE"))
+    end = next(i for i, s in enumerate(trace) if s == "COMMIT")
+    inside = [s for s in trace[begin + 1:end]]
+    assert inside and all(s.lstrip().startswith("UPDATE archives") for s in inside), inside
+    assert any("SELECT m.size" in s for s in trace[:begin])
