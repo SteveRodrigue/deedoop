@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, pace, prune, restarts
+from . import changes, db, pace, parity, prune, restarts
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
@@ -30,6 +30,7 @@ log = logging.getLogger("deedoop.worker")
 PERSIST_SECONDS = 5.0
 ARRAY_PERSIST_SECONDS = 15.0  # the index on an array disk: fewer progress writes (each one updates parity)
 WAL_SHRINK_SECONDS = 60.0
+PARITY_POLL_SECONDS = 10.0  # var.ini is on Unraid's RAM disk: reading it wakes no disk
 
 
 def _parse_hhmm(s: str) -> dt.time:
@@ -240,6 +241,15 @@ class Worker:
         self._last_schedule_day: dt.date | None = None
         # Gives free space in the index back to the disk while nothing runs (compact.py).
         self.compactor = Compactor(cfg.db_path)
+        # Unraid's parity checks and rebuilds (parity.py): jobs wait while one runs.
+        self.array = parity.ArrayState(parity.MISSING)
+        self._parity_lock = threading.Lock()
+        self._pause_for_parity = True    # the Setup option, read again after a settings save (wake)
+        self._settings_dirty = True
+        self._user_paused = False        # Pause pressed: the end of a parity check doesn't undo it
+        self._parity_held = False        # the running job is paused for the array operation
+        self._parity_override = False    # "Run anyway": until this operation is over
+        self._watcher: threading.Thread | None = None
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -254,8 +264,11 @@ class Worker:
         if began["scheduled_today"]:
             self._last_schedule_day = dt.date.today()  # today's scheduled scan was interrupted: no second one
         logging.getLogger("deedoop").addHandler(self._log_handler)
+        self._check_parity()  # before the first job: one queued during a parity check waits
         self._thread = threading.Thread(target=self._loop, name="deedoop-worker", daemon=True)
         self._thread.start()
+        self._watcher = threading.Thread(target=self._watch_parity, name="deedoop-parity", daemon=True)
+        self._watcher.start()
 
     def shutdown(self, timeout: float = 10) -> None:
         restarts.end(self.cfg.config_dir)  # a clean stop, even if the job takes a while to wind down
@@ -269,6 +282,7 @@ class Worker:
         logging.getLogger("deedoop").removeHandler(self._log_handler)
 
     def wake(self) -> None:
+        self._settings_dirty = True  # a form was saved: the parity option may have changed
         self._wake.set()
 
     def make_way(self) -> None:
@@ -283,22 +297,93 @@ class Worker:
     # -- controls -----------------------------------------------------------
 
     def pause(self) -> None:
-        if self.current_job is not None and not self.control.paused:
-            self.status.log("info", "Paused")
-        self.control.pause()
-        self.status.paused(True)
+        with self._parity_lock:
+            self._user_paused = True
+            if self.current_job is not None and not self.control.paused:
+                self.status.log("info", "Paused")
+            self.control.pause()
+            self.status.paused(True)
 
     def resume(self) -> None:
-        if self.current_job is not None and self.control.paused:
-            self.status.log("info", "Resumed")
-        self.status.paused(False)
-        self.control.resume()
+        with self._parity_lock:
+            self._user_paused = False
+            if self.array.running and (self._parity_held or self.holding):
+                # "Run anyway": the admin chose to share the disks with Unraid this time.
+                self._parity_override = True
+                self._parity_held = False
+                self.status.log("info", f"Running anyway during the {self.array.op.label.lower()}")
+            elif self.current_job is not None and self.control.paused:
+                self.status.log("info", "Resumed")
+            self.status.paused(False)
+            self.control.resume()
+        self._wake.set()
 
     def stop(self) -> None:
         if self.current_job is not None:
             self.status.log("info", "Stop requested")
         self.status.paused(False)
         self.control.stop("stopped by user")
+
+    # -- Unraid parity checks (parity.py) -------------------------------------
+
+    @property
+    def holding(self) -> bool:
+        """Jobs wait now: Unraid runs a parity check, sync, rebuild or clear, the
+        Setup option is on, and nobody pressed Run anyway for this one."""
+        return self._pause_for_parity and self.array.running and not self._parity_override
+
+    def parity_view(self) -> dict:
+        """For the pages: what Unraid is doing and whether jobs wait for it. No
+        paths or other fields of var.ini (SC8), so signed-out visitors may see it."""
+        a = self.array
+        return {"state": a.state, "op": a.op.as_dict() if a.op else None, "enabled": self._pause_for_parity,
+                "holding": self.holding, "held": self._parity_held,
+                "overridden": self._parity_override and a.running}
+
+    def _watch_parity(self) -> None:
+        while not self._quit.wait(PARITY_POLL_SECONDS):
+            try:
+                self._check_parity()
+            except Exception:  # never let the watcher die
+                log.exception("checking Unraid's array state failed")
+
+    def _check_parity(self) -> None:
+        if self._settings_dirty:
+            self._settings_dirty = False
+            conn = db.connect(self.cfg.db_path)
+            try:
+                self._pause_for_parity = bool(db.get_settings(conn)["pause_for_parity"])
+            finally:
+                conn.close()
+        state = parity.read()
+        with self._parity_lock:
+            before = self.array
+            self.array = state
+            if state.running and self.current_job is not None and self.status.value("type") == "benchmark" \
+                    and not self.control.stopping:
+                # Its numbers would include Unraid's reads: stop it, whatever the Setup option says.
+                self.status.log("warning", f"Unraid started a {state.op.label.lower()}: the benchmark stopped, "
+                                           "its numbers would be wrong. Run it again when that ends.")
+                self.control.stop(f"Unraid started a {state.op.label.lower()}")
+            if state.op is None:
+                self._parity_override = False  # the operation is over: the next one waits again
+            if self.holding and not self._parity_held and self.current_job is not None \
+                    and not self.control.stopping:
+                self._parity_held = True
+                self.status.log("info", f"Unraid started a {state.op.label.lower()}: paused until it ends "
+                                        f"(Setup, Unraid parity checks)")
+                self.control.pause()
+                self.status.paused(True)
+            elif not self.holding and self._parity_held:
+                self._parity_held = False
+                if self.current_job is not None and not self._user_paused:
+                    what = (before.op.label if before.op else "Parity check")
+                    self.status.log("info", f"{what} {'paused by Unraid' if state.op else 'over'}: carrying on"
+                                    if self._pause_for_parity else "Waiting for parity checks turned off: carrying on")
+                    self.status.paused(False)
+                    self.control.resume()
+        if before.running and not self.holding:
+            self._wake.set()  # a job that waited in the queue starts now
 
     # -- loop ---------------------------------------------------------------
 
@@ -345,8 +430,8 @@ class Worker:
 
     def _housekeeping(self) -> None:
         """Nothing to run: compact the index if it has been quiet for a while (compact.py)."""
-        if self.current_job is not None or self._quit.is_set():
-            return
+        if self.current_job is not None or self._quit.is_set() or self.holding:
+            return  # compacting writes the index: not during a parity check either
         conn = db.connect(self.cfg.db_path)
         try:
             if db.active_job(conn) is not None:
@@ -380,12 +465,16 @@ class Worker:
         conn = db.connect(self.cfg.db_path)
         try:
             job = conn.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
-            if job is None:
-                return False
+            if job is None or self.holding:
+                return False  # during a parity check the job waits in the queue (parity.py)
+            if job["type"] == "benchmark" and self.array.running:
+                return False  # it would measure the parity check too, even with "Run anyway"
             params = json.loads(job["params"])
             self._clear_the_way()  # a compaction of the index stops for the job
-            self.control = Control(self._mp)
-            self.current_job = job["id"]
+            with self._parity_lock:
+                self.control = Control(self._mp)
+                self._user_paused = self._parity_held = False
+                self.current_job = job["id"]
             self._job_is_scheduled = bool(params.get("scheduled"))
             self.status.reset(job=job["id"], type=job["type"], phase="starting")
             db.prune_logs(conn)
@@ -426,7 +515,9 @@ class Worker:
                     log.exception("refreshing the page summaries failed")
             return state != "queued"
         finally:
-            self.current_job = None
+            with self._parity_lock:
+                self.current_job = None
+                self._parity_held = False
             self._job_is_scheduled = False
             conn.close()
 

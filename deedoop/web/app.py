@@ -241,6 +241,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         sess = getattr(request.state, "session", None)
         jobbar, notices = jobbar_view()
         return {"session": sess, "signed_in": sess is not None, "jobbar": jobbar, "restart_notices": notices,
+                "parity": worker.parity_view(),
                 "needs_confirm": sess is not None and not sess.recently_confirmed(),
                 "legacy_password": cfg.legacy_password_set, "sysload": request.app.state.monitor.recent(),
                 "public_view": getattr(request.state, "public_view", False)}
@@ -707,6 +708,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
         resume_after_restart: str = Form(""),
+        pause_for_parity: str = Form(""),
         image_matching: str = Form(""),
         metadata: str = Form(""),
         archives_everywhere: str = Form(""),
@@ -757,6 +759,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,
                 "resume_after_restart": bool(resume_after_restart),
+                "pause_for_parity": bool(pause_for_parity),
                 "image_matching": bool(image_matching),
                 "metadata": bool(metadata),
                 "archives_everywhere": everywhere,
@@ -801,6 +804,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             if db.active_job(c) is not None:
                 # It reads the same disks as a scan, so the numbers would be wrong.
                 err = "The benchmark cannot run while a scan or another job is running. Run it when that finishes."
+                return RedirectResponse(f"/setup?error={_q(err)}#benchmark", status_code=303)
+            if worker.array.running:
+                # A parity check reads every disk too: the benchmark would measure it (parity.py).
+                err = (f"Unraid is running a {worker.array.op.label.lower()}, which reads every disk, so the "
+                       "benchmark's numbers would be wrong. Run it when that ends.")
                 return RedirectResponse(f"/setup?error={_q(err)}#benchmark", status_code=303)
             db.enqueue_job(c, "benchmark")
         finally:

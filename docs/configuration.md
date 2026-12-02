@@ -14,7 +14,10 @@ The template maps:
 | `/mnt` | `/mnt` | **read-only**, always |
 | `/mnt/diskN/<folder>` (optional, one per folder) | the same path | read-write: the folders deedoop may change (see below) |
 | `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
+| `/var/local/emhttp` | `/var/local/emhttp` | **read-only**: Unraid's array status, so jobs wait during a parity check ([Parity checks](install-unraid.md#parity-checks)) |
 | `8080` | `8080` | web UI |
+
+**Add `/var/local/emhttp` on Unraid.** Without it deedoop can't tell whether a parity check, parity sync or data rebuild is running, so it never waits: a scan during one can make both very slow and deedoop's pages unresponsive. The Dashboard and Setup warn until the path is added; outside Unraid, untick **Setup > Unraid parity checks** to hide the warning. A container created before this option existed doesn't get the path from the template: add it by hand (see [Parity checks](install-unraid.md#parity-checks)).
 
 Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity (no pool: see [No cache pool](install-unraid.md#no-cache-pool)). Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
 
@@ -49,6 +52,7 @@ See [`docker-compose.yml`](../docker-compose.yml) for a Compose example.
 | `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and video frame cache (one frame per video, made with ffmpeg the first time it is shown). `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
 | `DEEDOOP_THUMB_CACHE_MB` | `1024` | Size limit of the thumbnail cache, checked once a day; the ones looked at least recently go first |
 | `DEEDOOP_UMASK` | `000` | Octal umask for folders deedoop creates in writable folders (quarantine, plan destinations): `000` gives 777 like Unraid's shares, `002` gives 775. Files keep their own mode |
+| `DEEDOOP_UNRAID_VAR` | `/var/local/emhttp/var.ini` | Where deedoop reads Unraid's array status, for an unusual mount. Only the `mdResync…` fields are read |
 | `DEEDOOP_TLS_NAMES` | (none) | Comma-separated extra host names and IP addresses for the self-signed certificate, for example `tower.local,192.168.1.10` |
 
 With HTTPS on, deedoop serves `https://` on the web UI port. Plain `http://` on the same port gets only a redirect to `https://` (no page, no cookie), so Unraid's **WebUI** link and old bookmarks keep working. You can still change the template's **WebUI** link to `https://[IP]:[PORT:8080]/` to skip the redirect. The self-signed certificate is valid for about 13 months and is renewed on a container restart within its last 30 days. deedoop does not send HSTS: with a self-signed certificate it would make the browser warning impossible to pass.
