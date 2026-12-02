@@ -31,7 +31,11 @@ from .hashing import EDGE, SMALL, Expected, FileChanged, _check, _drop_cache, _o
 try:
     from PIL import Image
 
-    Image.MAX_IMAGE_PIXELS = 250_000_000
+    # Pillow refuses a picture over twice this many pixels and only warns below
+    # that, so pictures up to 250 million pixels (750 MB of RGB, 200 MP phone
+    # photos included) are read and bigger ones are refused. It was 250 million,
+    # which let pictures of up to 500 million through (SC4, issue #86).
+    Image.MAX_IMAGE_PIXELS = 125_000_000
 except ImportError:  # pragma: no cover - Pillow is a hard dependency in the image
     Image = None
 

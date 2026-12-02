@@ -252,3 +252,27 @@ def test_upgrade_moves_fingerprints_out_of_hashes(unraid):
     c.execute("UPDATE files SET size = 11 WHERE id = 1")
     assert c.execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0] == 0
     c.close()
+
+
+def test_orphan_members_go_in_small_transactions_level_by_level(unraid, conn, monkeypatch):
+    """Issue #81: the members of a deleted archive are dropped in batches like
+    gone files, never in one transaction over every member; members of an
+    archive inside it go in the next round."""
+    write(unraid.mnt / "disk1/Photos/a.jpg", b"a")
+    select(conn, "Photos")
+    scan_log(unraid)
+    a_id = fid(conn, "a.jpg")
+    add = ("INSERT INTO files(id, root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
+           "last_seen_run) SELECT ?, root_id, 'z', ?, ?, 1, 0, 0, 0, 1, 'zip', 1 FROM files WHERE id = ?")
+    for i in range(5):
+        conn.execute(add, (900_000 + i, f"m{i}.zip", 999_999, a_id))  # their archive is gone
+    conn.execute(add, (910_000, "inner.jpg", 900_000, a_id))  # inside m0.zip
+    monkeypatch.setattr(prune, "BATCH", 2)
+    monkeypatch.setattr(prune._delete_ids, "__defaults__", (2,))
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    out = prune.drop_orphans(conn)
+    conn.set_trace_callback(None)
+    assert out["members"] >= 5  # the inner one goes with m0.zip or in the next round
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) >= 3  # 2 + 2 + 1
+    assert count(conn, "SELECT COUNT(*) FROM files WHERE container_id != 0") == 0

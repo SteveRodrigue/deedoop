@@ -296,10 +296,63 @@ PAIRS_WITH_DECISION = f"""
 def rebuild_similar_groups(conn: sqlite3.Connection, threshold: int) -> dict:
     """Group loose photos joined by similar pairs within the threshold, leaving
     out pairs marked "not the same photo" or "keep both"."""
-    from .categories import group_category
-
     edges = [r for r in conn.execute(PAIRS_WITH_DECISION, {"t": threshold})
              if r["decision"] not in _UNLINKED]
+    with db.Tx(conn):
+        conn.execute("DELETE FROM groups WHERE method = 'similar'")
+        return _write_groups(conn, edges)
+
+
+def rebuild_similar_around(conn: sqlite3.Connection, threshold: int, a: int, b: int) -> dict:
+    """After a decision on the pair (a, b), or its undo: rebuild only the groups
+    it can change, not every similar group (issue #78). A decision is stored
+    against the two photos' image data, so it applies to every copy of either;
+    the groups those copies were in, and what they link to now, are rebuilt."""
+    key = pair_key(conn, a, b)
+    seeds = {a, b}
+    if key:
+        seeds |= {r[0] for r in conn.execute(
+            "SELECT h.file_id FROM hashes h JOIN files f ON f.id = h.file_id "
+            "WHERE h.kind IN ('img_exact', 'blake3') AND h.value IN (?, ?) AND f.container_id = 0", key)}
+    seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm JOIN groups g ON g.id = gm.group_id "
+                            "AND g.method = 'similar' JOIN group_members gm2 ON gm2.group_id = g.id "
+                            "WHERE gm.file_id IN ({0})", seeds))
+    by_a, by_b = PAIRS_WITH_DECISION + " AND sp.a = :x", PAIRS_WITH_DECISION + " AND sp.b = :x"
+    nodes, todo, edges, seen = set(seeds), list(seeds), [], set()
+    while todo:
+        x = todo.pop()
+        for q in (by_a, by_b):
+            for r in conn.execute(q, {"t": threshold, "x": x}):
+                if r["decision"] in _UNLINKED or (r["a"], r["b"]) in seen:
+                    continue
+                seen.add((r["a"], r["b"]))
+                edges.append(r)
+                for y in (r["a"], r["b"]):
+                    if y not in nodes:
+                        nodes.add(y)
+                        todo.append(y)
+    with db.Tx(conn):
+        old = _ids(conn, "SELECT DISTINCT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                         "WHERE g.method = 'similar' AND gm.file_id IN ({0})", nodes)
+        for i in range(0, len(old), 500):
+            chunk = old[i:i + 500]
+            conn.execute(f"DELETE FROM groups WHERE id IN ({','.join('?' * len(chunk))})", chunk)  # noqa: S608 - SC5: placeholders only
+        return _write_groups(conn, edges)
+
+
+def _ids(conn: sqlite3.Connection, sql: str, ids) -> list[int]:
+    """``sql`` over ``ids`` in chunks of placeholders (``{0}``)."""
+    ids, out = list(ids), []
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        out += [r[0] for r in conn.execute(sql.format(",".join("?" * len(chunk))), chunk)]
+    return out
+
+
+def _write_groups(conn: sqlite3.Connection, edges: list) -> dict:
+    """Insert one similar group per connected set of ``edges`` (inside a Tx)."""
+    from .categories import group_category
+
     parent: dict[int, int] = {}
 
     def find(x: int) -> int:
@@ -324,32 +377,30 @@ def rebuild_similar_groups(conn: sqlite3.Connection, threshold: int) -> dict:
         best_by_comp[c] = min(best_by_comp.get(c, 99), e["pdist"])
     now = time.time()
     groups = wasted = files = 0
-    with db.Tx(conn):
-        conn.execute("DELETE FROM groups WHERE method = 'similar'")
-        for root, members in comps.items():
-            if len(members) < 2:
-                continue
-            marks = ",".join("?" * len(members))
-            info = conn.execute(
-                f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, md.width, md.height, md.taken_at
-                    FROM files f LEFT JOIN media md ON md.file_id = f.id WHERE f.id IN ({marks})""",
-                members,
-            ).fetchall()
-            phys = {(r["dev"], r["inode"]): r for r in info}
-            keeper = max(info, key=keeper_rank)
-            w = sum(r["size"] for r in phys.values()) - keeper["size"]
-            cur = conn.execute(
-                "INSERT INTO groups(method, key, size, file_count, copies, wasted, category, built_at, score, "
-                "pending) VALUES ('similar', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (f"s{root}", keeper["size"], len(info), len(phys), max(w, 0),
-                 group_category([r["ext"] for r in info]), now, best_by_comp.get(root, 0),
-                 open_by_comp.get(root, 0)),
-            )
-            conn.executemany("INSERT INTO group_members(group_id, file_id) VALUES (?, ?)",
-                             [(cur.lastrowid, r["id"]) for r in info])
-            groups += 1
-            wasted += max(w, 0)
-            files += len(info)
+    for root, members in comps.items():
+        if len(members) < 2:
+            continue
+        marks = ",".join("?" * len(members))
+        info = conn.execute(
+            f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, md.width, md.height, md.taken_at
+                FROM files f LEFT JOIN media md ON md.file_id = f.id WHERE f.id IN ({marks})""",
+            members,
+        ).fetchall()
+        phys = {(r["dev"], r["inode"]): r for r in info}
+        keeper = max(info, key=keeper_rank)
+        w = sum(r["size"] for r in phys.values()) - keeper["size"]
+        cur = conn.execute(
+            "INSERT INTO groups(method, key, size, file_count, copies, wasted, category, built_at, score, "
+            "pending) VALUES ('similar', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (f"s{root}", keeper["size"], len(info), len(phys), max(w, 0),
+             group_category([r["ext"] for r in info]), now, best_by_comp.get(root, 0),
+             open_by_comp.get(root, 0)),
+        )
+        conn.executemany("INSERT INTO group_members(group_id, file_id) VALUES (?, ?)",
+                         [(cur.lastrowid, r["id"]) for r in info])
+        groups += 1
+        wasted += max(w, 0)
+        files += len(info)
     return {"groups": groups, "wasted": wasted, "files": files}
 
 

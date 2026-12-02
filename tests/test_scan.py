@@ -202,3 +202,34 @@ def test_unreadable_folder_keeps_its_files(unraid, conn):
         assert scan(unraid)["groups"] == 1
     finally:
         os.chmod(m / "disk1/Photos/locked", 0o755)
+
+
+def test_an_unreadable_folder_keeps_its_files_and_reads_only_its_part(unraid, conn, monkeypatch):
+    """Issue #80: the files of a folder that can't be opened are found with a
+    range of the index, not by scanning every file of the share."""
+    from deedoop import scanner
+
+    m = unraid.mnt
+    data = os.urandom(10_000)
+    write(m / "disk1/Photos/locked/a.jpg", data)
+    write(m / "disk1/Photos/locked/deeper/c.jpg", b"c")
+    write(m / "disk1/Photos/locked-not/d.jpg", b"d")  # a neighbour whose name starts the same
+    write(m / "disk2/Photos/b.jpg", data)
+    select(conn, "Photos")
+    assert scan(unraid)["groups"] == 1
+    real = os.scandir
+    locked = str(m / "disk1/Photos/locked")
+
+    def scandir(path="."):
+        if str(path) == locked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(scanner.os, "scandir", scandir)
+    (m / "disk1/Photos/locked-not/d.jpg").unlink()
+    assert scan(unraid)["groups"] == 1
+    names = {r[0] for r in conn.execute("SELECT name FROM files WHERE state = 'present' AND container_id = 0")}
+    assert {"a.jpg", "c.jpg", "b.jpg"} <= names and "d.jpg" not in names
+    sql = scanner.UNREADABLE_SQL
+    plans = " | ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", (1, 1, "x", "x0", "x", "x/")))
+    assert "SEARCH files USING INDEX" in plans and "dir>? AND dir<?" in plans, plans

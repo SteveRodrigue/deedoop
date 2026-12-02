@@ -247,13 +247,29 @@ class SecurityHeaders:
             return await self.app(scope, receive, send)
         for k, v in scope.get("headers", []):
             if k == b"content-length" and v.isdigit() and int(v) > MAX_BODY:
-                await send({"type": "http.response.start", "status": 413,
-                            "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
-                await send({"type": "http.response.body", "body": b"Request too large"})
+                await _too_large(send)
                 return
+        # A chunked body has no length up front: count it as it arrives, so it
+        # can't fill the memory either (issue #87).
+        state = {"read": 0, "too_large": False, "started": False}
+
+        async def limited_receive():
+            msg = await receive()
+            if msg["type"] == "http.request":
+                state["read"] += len(msg.get("body", b""))
+                if state["read"] > MAX_BODY:
+                    state["too_large"] = True
+                    if not state["started"]:
+                        state["started"] = True
+                        await _too_large(send)
+                    return {"type": "http.disconnect"}  # the app reads no further
+            return msg
 
         async def send_with_headers(msg):
+            if state["too_large"]:
+                return  # the 413 has been sent instead
             if msg["type"] == "http.response.start":
+                state["started"] = True
                 h = MutableHeaders(scope=msg)
                 for k, v in self.headers.items():
                     h[k] = v
@@ -261,4 +277,14 @@ class SecurityHeaders:
                     h["cache-control"] = "no-store"
             await send(msg)
 
-        await self.app(scope, receive, send_with_headers)
+        try:
+            await self.app(scope, limited_receive, send_with_headers)
+        except Exception:
+            if not state["too_large"]:
+                raise  # only the cut-off read's own error is expected here
+
+
+async def _too_large(send) -> None:
+    await send({"type": "http.response.start", "status": 413,
+                "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+    await send({"type": "http.response.body", "body": b"Request too large"})

@@ -402,7 +402,10 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
                  scroll_to=".review-sort")
             client.post("/review/sort", data={"sort": "close"})
             client.post("/review/sort", data={"sort": "close", "kind": "media"})
-            client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates"})
+            loose = ",".join(str(r[0]) for r in dbc.execute(
+                "SELECT gm.file_id FROM group_members gm JOIN files f ON f.id = gm.file_id "
+                "WHERE gm.group_id = ? AND f.container_id = 0", (gid,)))
+            client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates", "files": loose})
             snap("group-no-copy-kept-dark.png", "/duplicates", "dark")
             snap("changes-no-copy-kept-light.png", "/changes", "light")
             snap("changes-no-copy-kept-dark.png", "/changes", "dark")

@@ -38,6 +38,8 @@
     <p class="muted small">Just before each file, deedoop checks it and its kept copy again: both unchanged since the scan, the kept copy
       still there and not the same file (when a copy is kept), and both copies are read again: exact copies must still hash the same, same photos must hold the same image data and same recordings the same audio and video streams (similar photos you checked yourself in Review). Anything that fails is skipped.
       {% if gate.quarantine_days %}Quarantined files are deleted after {{ gate.quarantine_days }} days.{% else %}Quarantined files stay until you empty the quarantine.{% endif %}</p>
+    <div id="remove-go">
+    {% if checking %}<p class="muted small" id="skip-checking">Checking which marked copies are in folders deedoop can change…</p>{% endif %}
     {% if preview and preview.skipped %}
     <div class="skip-preview" id="skip-preview">
       <p><span class="pill warn">{{ "{:,}".format(preview.skipped) }} will be skipped</span> and stay marked:</p>
@@ -49,6 +51,7 @@
     {% set b_go = summ.bytes - ((preview.skips.values() | sum(attribute="bytes")) if preview else 0) %}
     <button {{ "disabled" if not gate.open or active or n_go <= 0 }}>Remove {{ "{:,}".format(n_go) }} {{ "copy" if n_go == 1 else "copies" }} ({{ b_go | bytes }})</button>
     {% if active %}<span class="muted small">Wait for the current job to finish.</span>{% endif %}
+    </div>
   </form>
 </section>
 {% endif %}
@@ -111,7 +114,7 @@
       <td><a href="/changes/{{ a.id }}">{{ a.label }}</a><div class="muted small">{{ modes.get(a.mode, "Move files") if a.kind == "remove" else "Move files" }}</div></td>
       <td><span class="pill {{ 'ok' if a.state == 'done' else 'warn' if a.state in ('failed', 'stopped') else '' }}">{{ a.state }}</span>{% if a.busy %} <span class="pill">working</span>{% endif %}</td>
       <td class="num hide-phone">{{ "{:,}".format(a.counts.get("done", 0) + a.counts.get("purged", 0)) }} of {{ "{:,}".format(a.total) }}</td>
-      <td class="small hide-phone">{% if a.quarantined %}{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}{% elif a.purged_at %}<span class="muted">emptied</span>{% else %}<span class="muted">none</span>{% endif %}</td>
+      <td class="small hide-phone">{% if a.quarantined %}{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}{% if a.undo_failed %} <span class="pill warn">undo failed</span>{% endif %}{% elif a.purged_at %}<span class="muted">emptied</span>{% else %}<span class="muted">none</span>{% endif %}</td>
       <td class="muted small col-mtime">{{ a.created_at | time }}</td>
     </tr>
     {% endfor %}

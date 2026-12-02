@@ -199,6 +199,39 @@ def test_security_headers(unraid):
         assert big.status_code == 413
 
 
+def test_sc7_a_chunked_body_is_cut_off_at_the_limit_too(unraid):
+    """Issue #87: a body sent in chunks has no Content-Length, so it is counted
+    as it arrives, and the rest is never read."""
+    import asyncio
+
+    from deedoop.web import security
+
+    with make_client(unraid, signed_in=False) as client:
+        r = client.post("/login", content=(b"x" * 65536 for _ in range(64)),  # 4 MB, no length up front
+                        headers={"content-type": "application/x-www-form-urlencoded"})
+        assert r.status_code == 413 and "content-length" not in {k.lower() for k in r.request.headers}
+
+    async def reads_everything(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    pulled, sent = [], []
+
+    async def receive():
+        pulled.append(1)
+        return {"type": "http.request", "body": b"x" * 65536, "more_body": len(pulled) < 1000}
+
+    async def send(msg):
+        sent.append(msg)
+
+    asyncio.run(security.SecurityHeaders(reads_everything, "default-src 'none'")(
+        {"type": "http", "headers": []}, receive, send))
+    assert sent[0]["status"] == 413 and len(sent) == 2
+    assert len(pulled) <= security.MAX_BODY // 65536 + 1  # stopped at 1 MB, not 64 MB
+
+
 def test_allowed_host_names(unraid):
     _set(unraid, allowed_hosts=["tower.local"])
     with make_client(unraid, signed_in=False) as client:
@@ -477,6 +510,58 @@ def test_too_many_members(tmp_path, monkeypatch):
     st = p.stat()
     with pytest.raises(limits.ArchiveTooLarge, match="files inside"):
         read_archive(str(p), Expected(st.st_size, st.st_mtime_ns))
+
+
+def _png_header(width: int, height: int) -> bytes:
+    """Just a PNG's header: what Pillow checks the pixel count from."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + \
+        chunk(b"IEND", b"")
+
+
+def test_sc4_a_picture_just_over_the_pixel_limit_is_refused_not_decoded():
+    """Issue #86: Pillow only warned between 250 and 500 million pixels, then
+    decoded anyway (up to 1.5 GB). Past 250 million a picture is refused."""
+    from deedoop.imaging import NotAnImage, pixel_hash
+    from deedoop.similar import similar_hashes
+
+    big = _png_header(16_000, 16_000)  # 256 million pixels
+    with pytest.raises(NotAnImage, match="exceeds limit"):
+        pixel_hash(big)
+    assert b"exceeds limit" in similar_hashes(big)["sim_none"]
+    with pytest.raises(NotAnImage, match="cannot load"):  # 200 MP: read as before (no pixel data here)
+        pixel_hash(_png_header(16_000, 12_500))
+
+
+def test_sc4_an_archive_member_is_held_in_memory_once(tmp_path, monkeypatch):
+    """Issue #86: a photo or inner archive kept to be read is not copied while
+    the copy kept to read it is still there."""
+    import zipfile
+
+    from deedoop import archives
+    from deedoop.hashing import Expected
+
+    assert archives.NESTED_LIMIT <= 256 * 1024 * 1024
+    held = []
+    real = archives._finish
+
+    def finish(m, sink, *a, **k):
+        out = real(m, sink, *a, **k)
+        held.append(sink.buf)
+        return out
+
+    monkeypatch.setattr(archives, "_finish", finish)
+    p = tmp_path / "a.zip"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("a.png", _png_header(10, 10))
+    st = p.stat()
+    archives.read_archive(str(p), Expected(st.st_size, st.st_mtime_ns))
+    assert held == [None]
 
 
 def test_tar_names_keep_their_leading_dots():

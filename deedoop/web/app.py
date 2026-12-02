@@ -833,7 +833,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.get("/duplicates", response_class=HTMLResponse)
     def duplicates(request: Request, method: str = "exact", category: str = "", q: str = "", min_mb: MinMb = 0,
-                   disk: str = "", group: int = 0, archives: str = "", page: Page = 1, msg: str = ""):
+                   disk: str = "", group: int = 0, archives: str = "", page: Page = 1, msg: str = "", error: str = ""):
         method = method if method in queries.METHODS else "exact"
         flt = queries.GroupFilter(method=method, category=category, q=q, min_size=int(min_mb * 1e6), disk=disk,
                                   group=group, archives=bool(archives), page=page)
@@ -861,7 +861,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
                           settings=settings, marked=changes.marked_in_groups(c, [g["id"] for g in groups]),
-                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg,
+                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg, error=error,
                           back=str(request.url.path) + ("?" + str(request.url.query) if request.url.query else ""))
         finally:
             c.close()
@@ -1172,7 +1172,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         try:
             ok = similar.decide(c, a, b, decision)
             if ok and decision != "later":
-                similar.rebuild_similar_groups(c, threshold_of(db.get_settings(c)))
+                similar.rebuild_similar_around(c, threshold_of(db.get_settings(c)), a, b)
         finally:
             c.close()
         return RedirectResponse(f"/review?done={_q(decision) if ok else ''}", status_code=303)
@@ -1182,7 +1182,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         c = conn()
         try:
             similar.undo(c, a, b)
-            similar.rebuild_similar_groups(c, threshold_of(db.get_settings(c)))
+            similar.rebuild_similar_around(c, threshold_of(db.get_settings(c)), a, b)
         finally:
             c.close()
         return RedirectResponse(_with_msg("/review?view=decided", "Decision undone"), status_code=303)
@@ -1468,10 +1468,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal"), status_code=303)
 
     @app.post("/marks/group/{group_id}/all")
-    def marks_group_all(group_id: int, back: str = Form("")):
+    def marks_group_all(group_id: int, files: Annotated[str, Form(max_length=200_000, pattern=r"^[0-9,]*$")],
+                        back: str = Form("")):
+        shown = {int(x) for x in files.split(",") if x}  # SC7: digits and commas only, bounded
         c = conn()
         try:
-            n = changes.mark_group_all(c, group_id)
+            n = changes.mark_group_all(c, group_id, shown)
+        except changes.GroupChanged as e:
+            return RedirectResponse(_with_msg(_back(back), str(e), "error"), status_code=303)
         finally:
             c.close()
         return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal; no copy will be kept"), status_code=303)
@@ -1538,10 +1542,19 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # anything starts (SC2); only while changes are possible at all.
             where = gate["where"] if gate["open"] else None
             rows = changes.marked(c, per_page, (max(page, 1) - 1) * per_page, where)
-            preview = changes.removal_preview(c, cfg.mnt) if where is not None and summ["files"] else None
+            # What a removal would skip looks at the folders of every mark on
+            # disk: worked out in the background, not in the page (issue #79).
+            # Kept in memory only, so a finished job doesn't spin the disks up for it.
+            psnap = sums.get(c, "removal_preview", lambda c2: changes.removal_preview(c2, cfg.mnt), persist=False) \
+                if where is not None and summ["files"] else None
+            preview = psnap.value if psnap is not None and psnap.fresh else None
             rsnap = sums.get(c, "reviewed_removals", reviewed_removals)
+            snaps, ids = [rsnap], ["changes-reviewed"]
+            if psnap is not None:
+                snaps, ids = [rsnap, psnap], ["changes-reviewed", "remove-go"]
             return render(request, "changes.html", gate=gate, summ=summ, rows=rows, preview=preview,
-                          reviewed_snap=rsnap, heavy=([rsnap], ["changes-reviewed"]),
+                          checking=psnap is not None and not psnap.fresh,
+                          reviewed_snap=rsnap, heavy=(snaps, ids),
                           page=page, pages=max(1, -(-summ["files"] // per_page)), reviewed=rsnap.value,
                           actions=changes.list_actions(c), modes=changes.MODES, msg=msg, error=error, **job_view(c))
         finally:

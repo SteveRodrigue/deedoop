@@ -18,7 +18,8 @@
     <dt>Result</dt><dd>{{ "{:,}".format(counts.get("done", 0)) }} done{% if counts.get("skipped") %}, {{ "{:,}".format(counts.skipped) }} skipped{% endif %}{% if counts.get("failed") %}, {{ "{:,}".format(counts.failed) }} failed{% endif %}{% if counts.get("undone") %}, {{ "{:,}".format(counts.undone) }} undone{% endif %}{% if counts.get("purged") %}, {{ "{:,}".format(counts.purged) }} deleted from quarantine{% endif %}{% if counts.get("pending") %}, {{ "{:,}".format(counts.pending) }} waiting{% endif %}
       · {{ a.done_bytes | bytes }}</dd>
     {% if a.quarantined %}<dt>Quarantine</dt><dd>{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}
-      {% if gate.quarantine_days and a.finished_at %}<span class="muted small">deleted automatically after {{ gate.quarantine_days }} days</span>{% endif %}</dd>{% endif %}
+      {% if a.undo_failed %}<span class="small">{{ "{:,}".format(a.undo_failed) }} could not be put back by Undo (see below), so they are kept until you undo again or empty the quarantine</span>
+      {% elif gate.quarantine_days and a.finished_at %}<span class="muted small">deleted automatically after {{ gate.quarantine_days }} days</span>{% endif %}</dd>{% endif %}
   </dl>
   {% if not a.busy and gate.open %}
   <div class="row" style="margin-top:12px">
