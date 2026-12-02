@@ -360,3 +360,62 @@ def test_old_marks_survive_the_upgrade(tmp_path):
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name = 'marks_keep'").fetchone()
     finally:
         c.close()
+
+
+# -- issue #64: a change still waiting in the queue keeps its kept copy ----------------
+
+
+def test_a_waiting_change_keeps_its_kept_copy(unraid, conn, dups):
+    """Remove B keeping A is queued (behind a scan, say). A later change that
+    would remove A, with no copy kept, leaves A alone: B's change counts on it."""
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    keep, other = fid(conn, "a.bin"), fid(conn, "a copy.bin")
+    changes.mark_group(conn, gid, keep)
+    first = changes.create_removal(conn, dups, "quarantine")
+    conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, NULL, 'exact', 0)", (keep,))
+    with pytest.raises(changes.ChangeError, match="still waiting keeps this copy"):
+        changes.create_removal(conn, dups, "quarantine")
+    assert conn.execute("SELECT 1 FROM marks WHERE file_id = ?", (keep,)).fetchone()  # stays marked for later
+    run(unraid, first)
+    assert (dups / "disk1/Photos/keep/a.bin").exists()
+    assert not (dups / "disk2/Photos/old/a copy.bin").exists()
+    # once the first change is done, removing A is your call again (B is in quarantine)
+    second = changes.create_removal(conn, dups, "quarantine")
+    assert [i["file_id"] for i in changes.action_items(conn, second)[0]] == [keep]
+    assert other
+
+
+def test_a_waiting_change_that_removes_the_kept_copy_holds_the_other(unraid, conn, dups):
+    """A is queued for removal with no copy kept; B, marked keeping A, waits."""
+    allow(conn)
+    keep, other = fid(conn, "a.bin"), fid(conn, "a copy.bin")
+    conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, NULL, 'exact', 0)", (keep,))
+    first = changes.create_removal(conn, dups, "quarantine")
+    conn.execute("INSERT INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, 'exact', 0)", (other, keep))
+    with pytest.raises(changes.ChangeError, match="being removed by another change"):
+        changes.create_removal(conn, dups, "quarantine")
+    run(unraid, first)
+    assert (dups / "disk2/Photos/old/a copy.bin").exists()
+
+
+def test_two_waiting_changes_never_remove_every_copy(unraid, conn, dups):
+    """Both changes were queued before this check existed (or around it): the
+    one that runs second still sees the other and skips."""
+    allow(conn)
+    keep, other = fid(conn, "a.bin"), fid(conn, "a copy.bin")
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, keep)
+    first = changes.create_removal(conn, dups, "quarantine")
+    # a second change removing A with no copy kept, written straight into the journal
+    with db.Tx(conn):
+        aid = changes._new_action(conn, "remove", "quarantine", "Remove 1 copy")
+        conn.execute("""INSERT INTO action_items(action_id, seq, file_id, keep_id, method, src_path, src_user, dst_path,
+                        size, mtime_ns) SELECT ?, 0, f.id, NULL, 'exact', r.path || '/' || f.dir || '/' || f.name,
+                        '', r.path || '/.deedoop-quarantine/' || ? || '/' || f.dir || '/' || f.name, f.size, f.mtime_ns
+                        FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?""", (aid, aid, keep))
+    run(unraid, first)   # its kept copy is being removed by the second: B stays
+    run(unraid, aid)
+    left = [p for p in (dups / "disk1/Photos/keep/a.bin", dups / "disk2/Photos/old/a copy.bin") if p.exists()]
+    assert left == [dups / "disk2/Photos/old/a copy.bin"]
+    assert other

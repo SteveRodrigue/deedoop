@@ -189,3 +189,78 @@ def test_sc2_archives_outside_the_writable_folders_are_left_alone(unraid, conn, 
     aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
     assert run(unraid, aid)["done"] == 2
     assert (m / f"disk2/Backups/Takeout/.deedoop-quarantine/{aid}/takeout-20240101T000000Z-001.zip").exists()
+
+
+# -- issue #65: files inside an archive that the index could not hold ----------------
+
+
+def _tar(entries: list[tuple[str, bytes]]) -> bytes:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for name, data in entries:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_an_appended_tar_is_never_fully_covered(unraid, conn):
+    """``tar -r`` appends a newer version under the same path. The index holds
+    one row per path, so the newer one was never compared: no 100%."""
+    m = unraid.mnt
+    old, new = b"old version " * 5000, b"NEW version " * 5000
+    write(m / "disk1/Photos/loose/notes.txt", old)
+    write(m / "disk1/Photos/Backups/backup.tar", _tar([("notes.txt", old), ("notes.txt", new)]))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    allow(conn)
+    assert changes.covered_archives(conn, "exact", None) == []
+    a = conn.execute("SELECT unstored, cov_new FROM archives").fetchone()
+    assert a["unstored"] == 1 and a["cov_new"] == 1
+
+
+def test_a_zip_indexed_before_counts_its_repeated_names_before_removal(unraid, conn):
+    """A zip indexed by an older version has no count yet: it is offered, but
+    its central directory is listed again just before removal."""
+    import zipfile
+
+    m = unraid.mnt
+    old, new = os.urandom(20_000), os.urandom(20_000)
+    write(m / "disk1/Photos/loose/a.bin", old)
+    p = m / "disk1/Photos/Backups/dup.zip"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns about the duplicate name
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("a.bin", old)
+            z.writestr("a.bin", new)
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    allow(conn)
+    conn.execute("UPDATE archives SET unstored = NULL")  # as left by an older version
+    rows = changes.covered_archives(conn, "exact", None)
+    assert [r["name"] for r in rows] == ["dup.zip"]
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    run(unraid, aid)
+    item = changes.action_items(conn, aid)[0][0]
+    assert item["status"] == "skipped" and "could not be compared" in item["note"]
+    assert p.exists()
+
+
+def test_an_old_tar_waits_for_the_next_scan(unraid, conn):
+    m = unraid.mnt
+    data = os.urandom(20_000)
+    write(m / "disk1/Photos/loose/a.bin", data)
+    write(m / "disk1/Photos/Backups/one.tar", _tar([("a.bin", data)]))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    assert [r["name"] for r in changes.covered_archives(conn, "exact", None)] == ["one.tar"]
+    conn.execute("UPDATE archives SET unstored = NULL")  # as left by an older version
+    assert changes.covered_archives(conn, "exact", None) == []
+    scan(unraid)  # read once more
+    assert [r["name"] for r in changes.covered_archives(conn, "exact", None)] == ["one.tar"]

@@ -167,7 +167,7 @@ def test_a_member_that_cannot_be_stored_is_left_out_alone(unraid, conn):
     bad = Member("bad.txt", 1, 0, hashes={"blake3": b"2" * 32}, sidecar={
         "title": "x\udce9", "taken_at": None, "lat": None, "lon": None, "description": None})
     skipped = store_archive(conn, row, [ok, bad], 1, None)
-    assert skipped == ["bad.txt"]
+    assert skipped == ["bad.txt: it cannot be saved in the index"]
     assert member_names(conn) == {"ok.txt"}
     assert conn.execute("SELECT COUNT(*) FROM hashes h JOIN files f ON f.id = h.file_id "
                         "WHERE f.container_id != 0").fetchone()[0] == 1  # bad.txt's rows rolled back

@@ -234,7 +234,8 @@ def test_deleting_files_uses_the_members_index(unraid, conn):
 
 def test_upgrade_moves_fingerprints_out_of_hashes(unraid):
     c = db.connect(unraid.db_path)
-    version = len(db.MIGRATIONS) - 1
+    version = next(i for i, m in enumerate(db.MIGRATIONS) if "CREATE TABLE IF NOT EXISTS fingerprints" in m)
+    c.execute("ALTER TABLE archives DROP COLUMN unstored")  # a later upgrade
     c.execute("DROP TRIGGER files_changed_fingerprint")
     c.execute("DROP TABLE fingerprints")
     c.execute(f"PRAGMA user_version={version}")
