@@ -7,12 +7,15 @@ jobs for the worker and changes settings.
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import io
 import json
+import os
+import stat as stat_mod
 import threading
 import warnings
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -994,13 +997,20 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                     make_thumbnail(str(still), dest, size)
                 elif r["container_id"]:
                     archive = str(Path(r["path"]) / r["c1_dir"] / r["c1_name"])
+                    with _open_regular(archive):  # checked, as /media does (issue #89)
+                        pass
                     member = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
                     make_thumbnail(io.BytesIO(read_member_bytes(archive, member)), dest, size)
                 else:
-                    make_thumbnail(str(Path(r["path"]) / r["dir"] / r["name"]), dest, size)
+                    # As /media: never through a symlink swapped in after the
+                    # scan, and only the file the scan saw (issue #89).
+                    with _open_regular(str(Path(r["path"]) / r["dir"] / r["name"]), r["size"], r["mtime_ns"]) as f:
+                        make_thumbnail(f, dest, size)
             except (NotAnImage, OSError, KeyError, zipfile.BadZipFile, StillFailed):
                 return Response(PLACEHOLDER_SVG, media_type="image/svg+xml",
                                 headers={"Cache-Control": "max-age=300"})
+        else:
+            _used(dest)
         return FileResponse(dest, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
     still_slots = threading.BoundedSemaphore(2)  # a folder of videos starts at most two ffmpeg runs at a time
@@ -1796,6 +1806,33 @@ def _q(s: str) -> str:
     from urllib.parse import quote_plus
 
     return quote_plus(s)
+
+
+def _used(cached: Path) -> None:
+    """A cached thumbnail was served: its date says so, at most once a day, so
+    the cache keeps the ones people look at (worker.prune_thumbnails, issue #92)."""
+    try:
+        if cached.stat().st_mtime < dt.datetime.now().timestamp() - 86400:
+            os.utime(cached)
+    except OSError:
+        pass  # it was trimmed meanwhile: made again next time
+
+
+@contextmanager
+def _open_regular(path: str, size: int | None = None, mtime_ns: int | None = None):
+    """A file opened for reading only if it is a regular file, not a symbolic
+    link, and (when given) still the size and date the scan saw."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode) or (size is not None and (st.st_size, st.st_mtime_ns) != (size, mtime_ns)):
+            raise OSError(errno.ENOENT, "not the file the scan saw")
+        f = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
+        yield f
 
 
 def _with_msg(url: str, text: str, key: str = "msg") -> str:

@@ -255,22 +255,44 @@ def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
 
 def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> Iterator[Member]:
     import py7zr
+    from py7zr.helpers import get_sanitized_output_path
     from py7zr.io import Py7zIO, WriterFactory
 
     done: list[Member] = []
 
+    def _ts(info) -> int:
+        return int(info.creationtime.timestamp()) * 1_000_000_000 if info is not None and info.creationtime else 0
+
     with py7zr.SevenZipFile(fileobj, mode="r") as z:
-        infos = {i.filename: i for i in z.list() if not i.is_directory}
-        if budget:
-            for _ in infos:
+        # py7zr names each writer after its own output path: "_0", "_1" added to
+        # a repeated name, and some names cleaned. Work the same keys out here,
+        # in archive order, so each member keeps its real name, size and date;
+        # a name py7zr refuses is left out of the read (it would fail the whole
+        # archive) and recorded as not read (issue #90).
+        by_out: dict[str, tuple[str, object]] = {}
+        refused: list[tuple[str, object]] = []
+        seen_names: dict[str, int] = {}
+        for f, info in zip(z.files, z.list(), strict=True):
+            if f.filename not in seen_names:
+                out, seen_names[f.filename] = f.filename, 0
+            else:
+                out = f"{f.filename}_{seen_names[f.filename]}"
+                seen_names[f.filename] += 1
+            if f.is_directory or f.is_socket:
+                continue
+            if budget:
                 budget.member()
+            try:
+                by_out[get_sanitized_output_path(out, None).as_posix()] = (f.filename, info)
+            except Exception:  # noqa: BLE001 - py7zr refuses the name (a path out of the archive, say)
+                refused.append((f.filename, info))
 
         class Writer(Py7zIO):
-            def __init__(self, name: str):
-                info = infos.get(name)
+            def __init__(self, key: str):
+                name, info = by_out.get(key, (key, None))
                 size = info.uncompressed if info else 0
-                ts = info.creationtime.timestamp() if info and info.creationtime else 0
-                self.member = Member.named(name.lstrip("/"), size, int(ts) * 1_000_000_000)
+                self.key = key
+                self.member = Member.named(name.lstrip("/"), size, _ts(info))
                 self.sink = Sink(_keep_limit(self.member.name, size, depth))
                 self.closed = False
 
@@ -296,20 +318,28 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> I
             def close(self):
                 if not self.closed:
                     self.closed = True
+                    written.add(self.key)
                     done.append(_finish(self.member, self.sink, depth, checkpoint, budget))
 
         class Factory(WriterFactory):
             def create(self, filename: str) -> Py7zIO:
                 return Writer(filename)
 
-        z.extract(factory=Factory())
+        written: set[str] = set()
+        bad = {name for name, _ in refused}
+        if bad:
+            z.extract(targets=[f.filename for f in z.files if f.filename not in bad], factory=Factory())
+        else:
+            z.extract(factory=Factory())
     # Members that produced no write (empty files) still exist.
-    seen = {m.path for m in done}
-    for name, info in infos.items():
-        if readable(name.lstrip("/")) not in seen:
-            ts = info.creationtime.timestamp() if info.creationtime else 0
-            m = Member.named(name.lstrip("/"), 0, int(ts) * 1_000_000_000)
+    for key, (name, info) in by_out.items():
+        if key not in written:
+            m = Member.named(name.lstrip("/"), 0, _ts(info))
             done.append(_finish(m, Sink(), depth, checkpoint, budget))
+    for name, info in refused:
+        m = Member.named(name.lstrip("/") or "(no name)", info.uncompressed or 0, _ts(info))
+        m.error = "not read: the 7z reader refuses this name"
+        done.append(m)
     yield from done
 
 

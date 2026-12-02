@@ -175,7 +175,7 @@ def walk_root(
             known = {
                 r["name"]: r
                 for r in conn.execute(
-                    "SELECT id, name, size, mtime_ns, inode, dev FROM files "
+                    "SELECT id, name, size, mtime_ns, inode, dev, nlink FROM files "
                     "WHERE root_id=? AND dir=? AND container_id=0",
                     (root["id"], rel_dir),
                 )
@@ -194,7 +194,16 @@ def walk_root(
                     continue
                 try:
                     st = e.stat(follow_symlinks=False)
-                except OSError:
+                except OSError as err:
+                    # Not gone, just not readable now (a disk error, say): keep
+                    # what the index knows, as for a folder that can't be opened,
+                    # rather than dropping it and reading it all again (issue #85).
+                    res.unreadable_dirs += 1
+                    status.log("warn", f"{escaped(os.path.join(abs_dir, e.name))}: cannot read it "
+                                       f"({err.strerror or type(err).__name__}); kept as it was")
+                    if (k := known.get(e.name)) is not None:
+                        w.touches.append((run_id, k["nlink"], k["id"]))
+                    w.touch_dirs.append(rel)  # in case it is a folder
                     continue
                 if stat.S_ISDIR(st.st_mode):
                     subdirs.append(rel)

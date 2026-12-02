@@ -149,8 +149,16 @@ def sync_share_roots(conn: sqlite3.Connection, mnt: Path) -> None:
             en = 1 if p in wanted else 0
             if row["enabled"] != en:
                 conn.execute("UPDATE roots SET enabled = ? WHERE id = ?", (en, row["id"]))
+        custom = {r["path"]: r for r in conn.execute("SELECT id, path FROM roots WHERE source != 'share'")}
         for p, (disk, share, user_path) in wanted.items():
-            if p not in existing:
+            if p in custom:
+                # The same folder was added by hand before its share was ticked:
+                # it becomes the share's root, keeping what the index knows of
+                # it, instead of a second root at the same path, which the index
+                # refuses, failing every scan (issue #84).
+                conn.execute("UPDATE roots SET source = 'share', disk = ?, share = ?, user_path = ?, enabled = 1 "
+                             "WHERE id = ?", (disk, share, user_path, custom[p]["id"]))
+            elif p not in existing:
                 conn.execute(
                     "INSERT INTO roots(path, disk, share, user_path, source, created_at) "
                     "VALUES (?, ?, ?, ?, 'share', ?)",

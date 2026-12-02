@@ -558,3 +558,36 @@ def test_the_scan_log_says_why_an_archive_is_opened_again(unraid, conn, monkeypa
     conn.execute("UPDATE archives SET error = ?", ("TypeError: bad operand type for abs(): 'bytes'",))
     log = _scan_log(unraid)
     assert any("opening it again, the last try failed on the photo EXIF bug" in m for m in log)
+
+
+def test_7z_repeated_and_refused_names_keep_their_members(tmp_path, monkeypatch):
+    """Issue #90: py7zr names its writers after its own output path ("_0" added
+    to a repeated name), so those members lost their name, size and date, and
+    one name it refused failed the whole archive."""
+    import py7zr
+    import py7zr.helpers
+    import py7zr.py7zr
+
+    from deedoop.archives import read_archive
+    from deedoop.hashing import Expected
+
+    p = tmp_path / "a.7z"
+    with py7zr.SevenZipFile(p, "w") as z:
+        z.writestr(b"first", "docs/a.txt")
+        z.writestr(b"second version", "docs/a.txt")
+        z.writestr(b"refused", "docs/odd.txt")
+        z.writestr(b"ok", "docs/b.txt")
+    real = py7zr.helpers.get_sanitized_output_path
+
+    def refuses_odd(name, path):
+        if "odd" in name:
+            raise py7zr.Bad7zFile(f"Specified path is bad: {name}")
+        return real(name, path)
+
+    for mod in (py7zr.helpers, py7zr.py7zr):
+        monkeypatch.setattr(mod, "get_sanitized_output_path", refuses_odd)
+    st = p.stat()
+    members = read_archive(str(p), Expected(st.st_size, st.st_mtime_ns))
+    got = sorted((m.path, m.size, m.error is None) for m in members)
+    assert got == [("docs/a.txt", 5, True), ("docs/a.txt", 14, True), ("docs/b.txt", 2, True),
+                   ("docs/odd.txt", 7, False)]

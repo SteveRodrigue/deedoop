@@ -695,3 +695,77 @@ def test_the_changes_page_checks_the_folders_in_the_background(unraid, conn, dup
             time.sleep(0.1)
         assert "a test reason" in r.text and "Checking which marked copies" not in r.text
         assert "Remove 0 copies" in r.text
+
+
+# -- issue #73: Undo and emptying the quarantine never race --------------------------------
+
+
+def test_undo_calls_off_a_queued_purge_and_nothing_is_queued_twice(unraid, conn, dups):
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    run(unraid, aid)
+    conn.execute("UPDATE jobs SET state = 'done'")
+    conn.execute("UPDATE actions SET finished_at = 1")
+    assert changes.enqueue_due_purges(conn, 30) == 1  # day 30: the automatic purge is queued
+    with pytest.raises(changes.ChangeError, match="emptying its quarantine"):
+        changes.request_purge(conn, dups, aid)  # not twice
+    undo = changes.request_undo(conn, dups, aid)  # and Undo, pressed now, wins
+    purge = conn.execute("SELECT state, error FROM jobs WHERE type = 'purge'").fetchone()
+    assert purge["state"] == "stopped" and "Undo" in purge["error"]
+    with pytest.raises(changes.ChangeError, match="an Undo"):
+        changes.request_undo(conn, dups, aid)
+    with pytest.raises(changes.ChangeError, match="an Undo"):
+        changes.request_purge(conn, dups, aid)
+    assert changes.enqueue_due_purges(conn, 30) == 0  # not while the Undo waits
+    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (undo,))
+    assert changes.enqueue_due_purges(conn, 30) == 0
+
+
+# -- issue #74: a checked copy goes when its original can't go to the quarantine -----------
+
+
+def test_a_copy_is_removed_when_the_original_cannot_be_quarantined(unraid, conn, dups, monkeypatch):
+    from deedoop.control import Control
+
+    m = dups
+    src, dst = m / "disk1/Photos/keep/a.bin", m / "disk1/Photos/elsewhere/new/a.bin"
+    st = src.stat()
+    q = m / "disk1/Photos/.deedoop-quarantine/99/keep/a.bin"
+    item = {"src_path": str(src), "dst_path": str(dst), "dst_user": "", "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "note": "copy", "quarantine": str(q)}
+    real = changes._rename_noclobber
+
+    def fails_for_the_original(a, b):
+        if a == str(src):
+            raise changes.Skip("the quarantine is full")
+        return real(a, b)
+
+    monkeypatch.setattr(changes, "_rename_noclobber", fails_for_the_original)
+    with pytest.raises(changes.Skip, match="quarantine is full"):
+        changes._move(item, m, Control())
+    assert src.read_bytes() == DATA  # the original stays
+    assert not dst.exists() and not dst.parent.exists()  # and no copy is left behind
+    assert not q.parent.exists()
+
+
+# -- issue #82: marking by rule takes the write lock a batch at a time -------------------------
+
+
+def test_marking_by_rule_goes_in_batches(unraid, conn, dups, monkeypatch):
+    m = dups
+    for i in range(5):
+        data = os.urandom(2000)
+        write(m / f"disk1/Photos/keep/{i}.bin", data)
+        write(m / f"disk2/Photos/old/{i}.bin", data)
+    scan(unraid)
+    gids = [r[0] for r in conn.execute("SELECT id FROM groups WHERE method = 'exact'")]
+    assert len(gids) == 6
+    monkeypatch.setattr(changes, "MARK_BATCH", 2)
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    res = changes.mark_groups(conn, gids, "shortest")
+    conn.set_trace_callback(None)
+    assert res["files"] == 6 and res["groups"] == 6
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) == 3

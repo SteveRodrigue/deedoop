@@ -160,6 +160,30 @@ def test_every_post_form_carries_the_csrf_token():
                 assert text[m.end():m.end() + 40].startswith('{% include "_csrf.html" %}'), (f.name, m.group(0))
 
 
+def test_a1_foreign_forms_from_a_signed_out_address_cannot_flood_the_security_log(unraid):
+    """Issue #88: each foreign-origin POST wrote a log line before any sign-in
+    check, and the log keeps 5,000: a flood pushed the real events out."""
+    from deedoop.web import security
+
+    with make_client(unraid, signed_in=False) as client:
+        for _ in range(security.LOG_SIGNED_OUT + 30):
+            assert client.post("/login", data={"username": "x"}, headers={"origin": "http://evil.example"}
+                               ).status_code == 403
+    c = db.connect(unraid.db_path)
+    try:
+        n = c.execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0]
+    finally:
+        c.close()
+    assert n == security.LOG_SIGNED_OUT  # still refused every time, but logged only so often
+    with make_client(unraid) as client:  # signed in: every one is logged, as before
+        client.post("/setup/access", data={"public_view": "1"}, headers={"origin": "http://evil.example"})
+    c = db.connect(unraid.db_path)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0] == n + 1
+    finally:
+        c.close()
+
+
 # -- SC6: templates ---------------------------------------------------------------------
 
 
@@ -755,6 +779,35 @@ def test_video_thumbnails_only_read_the_indexed_file(unraid, conn):
     assert all(not n.startswith((f"{ids['swap.avi']}-", f"{ids['grows.avi']}-")) for n in shot)
 
 
+def test_a9_photo_thumbnails_only_read_the_indexed_file(unraid, conn):
+    """Issue #89: like /media and video stills, a photo's thumbnail is made only
+    from the file the scan saw, never through a symlink swapped in since."""
+    from tests.conftest import scan
+    from tests.test_images import jpeg, photo
+
+    m = unraid.mnt
+    db.set_settings(conn, {"shares": ["Docs"]})
+    secret = m / "disk1/Docs/secret.jpg"
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_bytes(jpeg(photo(1)))
+    (m / "disk1/Docs/swap.jpg").write_bytes(jpeg(photo(2)))
+    (m / "disk1/Docs/grows.jpg").write_bytes(jpeg(photo(3)))
+    scan(unraid)
+    ids = dict(conn.execute("SELECT name, id FROM files"))
+    swap = m / "disk1/Docs/swap.jpg"
+    swap.unlink()
+    swap.symlink_to(secret)
+    with open(m / "disk1/Docs/grows.jpg", "ab") as f:
+        f.write(b"\0" * 64)
+    with make_client(unraid) as client:
+        assert client.get(f"/thumb/{ids['secret.jpg']}").headers["content-type"] == "image/jpeg"  # it works
+        for name in ("swap.jpg", "grows.jpg"):
+            r = client.get(f"/thumb/{ids[name]}")
+            assert r.headers["content-type"].startswith("image/svg+xml"), name  # a placeholder
+    made = [p.name for p in unraid.thumbs_dir.rglob("*.jpg")]
+    assert all(not n.startswith((f"{ids['swap.jpg']}-", f"{ids['grows.jpg']}-")) for n in made)
+
+
 # -- milestone 7.5: built-in HTTPS and the scan log (SC8) ------------------------
 
 
@@ -852,3 +905,39 @@ def test_sc2_a_folder_made_read_only_after_the_confirm_is_skipped(unraid, conn, 
     mounts(info(str(m), ("", "ro", "tmpfs"), ("disk1/Photos", "rw", "xfs"), ("disk2/Photos", "ro", "xfs")))
     res = run(unraid, aid)
     assert res.get("skipped") == 1 and (m / "disk2/Photos/old/a copy.bin").exists()
+
+
+def test_sc5_no_sql_lists_built_from_numbers():
+    """Issue #93: every value goes in a ``?``, numbers too."""
+    import re
+
+    root = Path(__file__).resolve().parents[1] / "deedoop"
+    bad = [f"{p.name}:{n}" for p in root.rglob("*.py") for n, line in enumerate(p.read_text().splitlines(), 1)
+           if re.search(r"IN \(\{['\"],['\"]\.join\(str\(", line)]
+    assert not bad, bad
+
+
+def test_sc2_a_move_without_hardlinks_never_overwrites(tmp_path, monkeypatch):
+    """Issue #72: where link() fails (a filesystem without hardlinks), the move
+    used a plain rename, which overwrote a file that appeared after the check."""
+    import errno
+
+    from deedoop import safepath
+
+    src, dst = tmp_path / "a.jpg", tmp_path / "q" / "a.jpg"
+    dst.parent.mkdir()
+    src.write_bytes(b"original")
+
+    def no_links_and_a_race(*a, **k):
+        dst.write_bytes(b"someone else's file")  # appears right after the check
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(safepath.os, "link", no_links_and_a_race)
+    with pytest.raises(safepath.Exists):
+        safepath.rename_noclobber(str(src), str(dst))
+    assert dst.read_bytes() == b"someone else's file" and src.read_bytes() == b"original"
+
+    dst.unlink()
+    monkeypatch.setattr(safepath.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no")))
+    safepath.rename_noclobber(str(src), str(dst))  # no race: it moves
+    assert dst.read_bytes() == b"original" and not src.exists()
