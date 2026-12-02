@@ -488,7 +488,55 @@ MIGRATIONS: list[str] = [
     ALTER TABLE media_pairs ADD COLUMN sort_date TEXT;
     """ + review_sort.FILL_SIMILAR + ";\n" + review_sort.FILL_MEDIA + ";\n"
     + review_sort.index_sql("similar_pairs") + review_sort.index_sql("media_pairs"),
+    # Dropping files that are no longer on disk (prune.py) and a smaller index.
+    # The archive triggers looked for members with "container_id = <id>", which
+    # cannot use the members-only index files_container: every changed, gone or
+    # deleted file read the whole files table (seconds each on a big index on
+    # the array). "AND container_id != 0" lets them use it.
+    # Song and video fingerprints (4 KB a song) move out of hashes: there they
+    # were copied a second time into hashes_kind_value, an index no query ever
+    # reads them through, and made up about 80% of a music library's index.
+    """
+    DROP TRIGGER IF EXISTS files_changed_archive;
+    CREATE TRIGGER files_changed_archive AFTER UPDATE OF size, mtime_ns, inode ON files
+    BEGIN
+        DELETE FROM files WHERE container_id = NEW.id AND container_id != 0;
+        DELETE FROM archives WHERE file_id = NEW.id;
+        DELETE FROM sidecar_json WHERE file_id = NEW.id;
+    END;
+    DROP TRIGGER IF EXISTS files_state_members;
+    CREATE TRIGGER files_state_members AFTER UPDATE OF state ON files
+    WHEN NEW.container_id = 0 AND NEW.state != OLD.state
+    BEGIN
+        UPDATE files SET state = NEW.state WHERE container_id = NEW.id AND container_id != 0;
+    END;
+    DROP TRIGGER IF EXISTS files_deleted_members;
+    CREATE TRIGGER files_deleted_members AFTER DELETE ON files
+    BEGIN
+        DELETE FROM files WHERE container_id = OLD.id AND container_id != 0;
+    END;
+    -- deleting a file looks up the sidecars that point at it
+    CREATE INDEX IF NOT EXISTS sidecars_json ON sidecars(json_file_id);
+
+    CREATE TABLE IF NOT EXISTS fingerprints (
+        file_id  INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+        kind     TEXT NOT NULL,           -- afp (song) or vfp (video)
+        value    BLOB NOT NULL
+    );
+    INSERT OR IGNORE INTO fingerprints(file_id, kind, value)
+        SELECT file_id, kind, value FROM hashes WHERE kind IN ('afp', 'vfp');
+    DELETE FROM hashes WHERE kind IN ('afp', 'vfp');
+    -- a file whose content changed loses its fingerprint, like its hashes
+    DROP TRIGGER IF EXISTS files_changed_fingerprint;
+    CREATE TRIGGER files_changed_fingerprint AFTER UPDATE OF size, mtime_ns, inode ON files
+    BEGIN
+        DELETE FROM fingerprints WHERE file_id = NEW.id;
+    END;
+    """,
 ]
+
+# Hash kinds stored in the fingerprints table instead of hashes (see above).
+FINGERPRINT_KINDS = ("afp", "vfp")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Shares ticked on the setup screen; their per-disk roots are derived.

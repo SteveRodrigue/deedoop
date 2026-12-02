@@ -41,7 +41,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, pace, scanners
+from . import db, pace, prune, scanners
 from .archive_index import (
     archive_candidates,
     archive_disk,
@@ -353,6 +353,7 @@ def _run_scan(ctx: ScanContext) -> dict:
     conn = db.connect(ctx.db_path)
     try:
         sync_share_roots(conn, ctx.mnt)
+        _drop_vanished(conn, ctx)
         settings = db.get_settings(conn)
         roots = conn.execute("SELECT * FROM roots WHERE enabled = 1 ORDER BY path").fetchall()
         if not roots:
@@ -382,15 +383,17 @@ def _run_scan(ctx: ScanContext) -> dict:
             c = db.connect(ctx.db_path)
             try:
                 st.disk(disk, state="walking")
-                files = new = changed = 0
+                files = new = changed = dropped = 0
                 for r in rows:
                     res = walk_root(c, r, ctx.job_id, excluder, ctx.control, st,
                                     batch_seconds=pace.flush_seconds(settings, ctx.index_on_array),
                                     batch_rows=pace.ARRAY_BATCH_ROWS if ctx.index_on_array else BATCH_ROWS)
                     files, new, changed = files + res.files, new + res.new, changed + res.changed
+                    dropped += res.dropped
                 st.disk(disk, state="walked", current="")
-                st.log("info", f"{disk}: {files:,} files, {new:,} new, {changed:,} changed")
-                return new + changed
+                st.log("info", f"{disk}: {files:,} files, {new:,} new, {changed:,} changed, "
+                               f"{dropped:,} no longer on disk (dropped from the index)")
+                return new + changed + dropped
             finally:
                 c.close()
 
@@ -423,12 +426,27 @@ def _run_scan(ctx: ScanContext) -> dict:
         # that did not fail found, so the pages are as current as they can be)
         st.set(phase="group", per_disk=False)
         summary = regroup(conn, settings, scan=scan)
+        if not failures:
+            # what no file needs any more: members of nested archives that are gone,
+            # review decisions about photos and recordings no file has (prune.py)
+            orphans = prune.drop_orphans(conn)
+            if any(orphans.values()):
+                st.log("info", f"Dropped {orphans['members']:,} archive members of archives that are gone, "
+                               f"{orphans['reviews'] + orphans['media_reviews']:,} review decisions about files "
+                               "that are gone")
         st.set(phase="done")
         if failures:
             raise failures[0]  # the job ends as failed, with the first error and its traceback
         return summary
     finally:
         conn.close()
+
+
+def _drop_vanished(conn: sqlite3.Connection, ctx: ScanContext) -> None:
+    """Forget the files of scan folders deleted from a disk that is still there (prune.py)."""
+    for r in prune.vanished_roots(conn, ctx.mnt):
+        n = prune.drop_root(conn, r)
+        ctx.status.log("info", f"{r['path']} is no longer on {r['disk']}: {n:,} files dropped from the index")
 
 
 def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, pairs: bool = True) -> dict:

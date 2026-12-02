@@ -17,8 +17,9 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, pace, restarts
+from . import changes, db, pace, prune, restarts
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
+from .compact import Compactor
 from .config import AppConfig
 from .control import Control, JobProblem, Status, Stopped, fmt_seconds
 from .discovery import list_disks
@@ -234,6 +235,8 @@ class Worker:
         self._quit = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_schedule_day: dt.date | None = None
+        # Gives free space in the index back to the disk while nothing runs (compact.py).
+        self.compactor = Compactor(cfg.db_path)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -254,6 +257,7 @@ class Worker:
     def shutdown(self, timeout: float = 10) -> None:
         restarts.end(self.cfg.config_dir)  # a clean stop, even if the job takes a while to wind down
         self._quit.set()
+        self.compactor.make_way()
         if self.current_job is not None:
             self.control.stop("shutdown")
         self._wake.set()
@@ -263,6 +267,15 @@ class Worker:
 
     def wake(self) -> None:
         self._wake.set()
+
+    def make_way(self) -> None:
+        """A write is coming (a form was sent): stop compacting the index now."""
+        self.compactor.make_way()
+
+    def _clear_the_way(self) -> None:
+        """Before the worker itself writes: stop a compaction and wait for it to let go."""
+        self.compactor.make_way()
+        self.compactor.wait(60)
 
     # -- controls -----------------------------------------------------------
 
@@ -292,6 +305,8 @@ class Worker:
                 self._check_schedule()
                 self._check_purges()
                 ran = self._run_next()
+                if not ran:
+                    self._housekeeping()
             except Exception:  # never let the worker die
                 log.exception("worker loop error")
                 ran = False
@@ -309,10 +324,27 @@ class Worker:
         prune_thumbnails(self.cfg.thumbs_dir, self.cfg.thumb_cache_bytes)
         conn = db.connect(self.cfg.db_path)
         try:
+            # thumbnails of files the index dropped (prune.py)
+            prune.drop_orphan_thumbnails(conn, self.cfg.thumbs_dir)
+            if self.compactor.running():
+                self._last_purge_check = 0.0  # it writes: once the compaction is done
+                return
             if changes.gate(conn, self.cfg.mnt)["open"]:
                 changes.enqueue_due_purges(conn, int(db.get_settings(conn)["quarantine_days"] or 0))
         finally:
             conn.close()
+
+    def _housekeeping(self) -> None:
+        """Nothing to run: compact the index if it has been quiet for a while (compact.py)."""
+        if self.current_job is not None or self._quit.is_set():
+            return
+        conn = db.connect(self.cfg.db_path)
+        try:
+            if db.active_job(conn) is not None:
+                return
+        finally:
+            conn.close()
+        self.compactor.maybe_start()
 
     def _check_schedule(self) -> None:
         conn = db.connect(self.cfg.db_path)
@@ -328,6 +360,7 @@ class Worker:
                 return
             if inside and self._last_schedule_day != now.date() and db.active_job(conn) is None:
                 self._last_schedule_day = now.date()
+                self._clear_the_way()
                 db.enqueue_job(conn, "scan", {"scheduled": True})
         finally:
             conn.close()
@@ -341,6 +374,7 @@ class Worker:
             if job is None:
                 return False
             params = json.loads(job["params"])
+            self._clear_the_way()  # a compaction of the index stops for the job
             self.control = Control(self._mp)
             self.current_job = job["id"]
             self._job_is_scheduled = bool(params.get("scheduled"))
@@ -372,6 +406,7 @@ class Worker:
                 "UPDATE jobs SET state = ?, error = ?, progress = ?, finished_at = ? WHERE id = ?",
                 (state, error, json.dumps(snap), None if state == "queued" else time.time(), job["id"]),
             )
+            self.compactor.touch()  # after a quiet spell, see whether there is space to give back
             if self.on_finished is not None:
                 try:
                     self.on_finished()  # the page summaries are worked out again (summaries.py)

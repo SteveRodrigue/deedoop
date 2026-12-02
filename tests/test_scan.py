@@ -114,7 +114,8 @@ def test_deleted_files_drop_out(unraid, conn):
     assert scan(unraid)["groups"] == 1
     b.unlink()
     assert scan(unraid)["groups"] == 0
-    assert conn.execute("SELECT state FROM files WHERE name = 'b.jpg'").fetchone()[0] == "gone"
+    # dropped from the index with its hashes, not kept as "gone" (prune.py)
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE name = 'b.jpg'").fetchone()[0] == 0
 
 
 def test_exclusions(unraid, conn):

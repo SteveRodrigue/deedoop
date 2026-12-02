@@ -129,11 +129,17 @@ def _to_login(request: Request) -> HTTPException:
 
 
 class Guard:
-    def __init__(self, connect: Callable[[], sqlite3.Connection], network: Network):
+    def __init__(self, connect: Callable[[], sqlite3.Connection], network: Network,
+                 make_way: Callable[[], None] | None = None):
         self.connect = connect  # the app's connection pool (db.Pool.get)
         self.network = network
+        # Stops a compaction of the index before a form writes (compact.py): it
+        # holds the write lock, and the form would wait for it.
+        self.make_way = make_way
 
     async def __call__(self, request: Request) -> None:
+        if self.make_way is not None and request.method not in SAFE_METHODS:
+            self.make_way()
         # The checks read and write the index, and SQLite blocks while a scan holds
         # its write lock. In the server's event loop that froze every page at once,
         # even /healthz, for up to a minute (found live after a restart with a scan
