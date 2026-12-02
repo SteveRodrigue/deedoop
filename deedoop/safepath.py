@@ -14,6 +14,8 @@ for anything else.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import errno
 import os
 from contextlib import contextmanager
@@ -81,9 +83,43 @@ def rename_noclobber(src: str, dst: str) -> None:
         except FileExistsError:
             raise Exists(dst) from None
         except OSError:
-            os.rename(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd)  # filesystems without hardlinks
+            # A filesystem without hardlinks: a rename that the kernel refuses
+            # when dst exists. A plain rename would overwrite a file that
+            # appeared since the check above, so without one nothing moves
+            # (issue #72).
+            _rename_noreplace(sfd, sname, dfd, dname, dst)
             return
         os.unlink(sname, dir_fd=sfd)
+
+
+_RENAME_NOREPLACE = 1
+_renameat2 = None
+
+
+def _libc_renameat2():
+    global _renameat2
+    if _renameat2 is None:
+        try:
+            fn = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True).renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            _renameat2 = fn
+        except (OSError, AttributeError):
+            _renameat2 = False  # an older C library: no such call
+    return _renameat2
+
+
+def _rename_noreplace(sfd: int, sname: str, dfd: int, dname: str, dst: str) -> None:
+    fn = _libc_renameat2()
+    if not fn:
+        raise OSError(errno.ENOSYS, "this system cannot move a file without the risk of overwriting another")
+    if fn(sfd, os.fsencode(sname), dfd, os.fsencode(dname), _RENAME_NOREPLACE) != 0:
+        e = ctypes.get_errno()
+        if e == errno.EEXIST:
+            raise Exists(dst)
+        if e in (errno.EINVAL, errno.ENOSYS):
+            raise OSError(e, "this filesystem cannot move a file without the risk of overwriting another")
+        raise OSError(e, os.strerror(e))
 
 
 def link(target: str, new: str) -> None:

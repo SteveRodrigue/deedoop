@@ -9,7 +9,9 @@ import threading
 import time
 from typing import Any
 
-LOG_LIMIT = 1000            # scan log entries kept per job; more are counted, not kept
+LOG_LIMIT = 1000            # scan log entries kept per job; more are counted, not kept ...
+WARN_LIMIT = 4000           # ... except warnings and errors, kept up to this many lines in all,
+                            # so one near the end of a scan of several days is still there (issue #91)
 LOG_MESSAGE_MAX = 500
 RATE_WINDOW = 10.0          # seconds of samples behind the live files/s and MB/s
 
@@ -286,7 +288,7 @@ class Status:
                 self._add_log(time.time(), level, message)
 
     def _add_log(self, now: float, level: str, message: str) -> None:
-        if len(self._log) >= LOG_LIMIT:
+        if len(self._log) >= (LOG_LIMIT if level not in ("warn", "error") else WARN_LIMIT):
             self._data["log_dropped"] = self._data.get("log_dropped", 0) + 1
             return
         # One line, no control characters (a file name may hold a line break).

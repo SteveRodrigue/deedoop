@@ -65,3 +65,21 @@ def test_custom_root_containment_is_checked_before_the_filesystem(unraid, conn):
     for bad in (str(unraid.mnt / "disks/../../etc"), str(sibling), str(unraid.mnt) + "/../" + sibling.name):
         with pytest.raises(RootError, match="must be inside"):
             add_custom_root(conn, unraid.mnt, bad)
+
+
+def test_a_folder_added_by_hand_becomes_its_share_root(unraid, conn):
+    """Issue #84: a custom folder at a share's path, then the share ticked: the
+    index allows one root per path, so every scan failed."""
+    from tests.conftest import scan, write
+
+    write(unraid.mnt / "disk1/Photos/a.jpg", b"a" * 3000)
+    rid = add_custom_root(conn, unraid.mnt, str(unraid.mnt / "disk1/Photos"))
+    scan(unraid)
+    fid = conn.execute("SELECT id FROM files WHERE name = 'a.jpg'").fetchone()[0]
+    db.set_settings(conn, {"shares": ["Photos"]})
+    sync_share_roots(conn, unraid.mnt)
+    r = conn.execute("SELECT * FROM roots WHERE id = ?", (rid,)).fetchone()
+    assert (r["source"], r["share"], r["user_path"], r["enabled"]) == ("share", "Photos", str(unraid.mnt / "user/Photos"), 1)
+    assert conn.execute("SELECT COUNT(*) FROM roots WHERE path = ?", (str(unraid.mnt / "disk1/Photos"),)).fetchone()[0] == 1
+    scan(unraid)  # no "UNIQUE constraint failed"
+    assert conn.execute("SELECT id FROM files WHERE name = 'a.jpg'").fetchone()[0] == fid  # not read again

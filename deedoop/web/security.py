@@ -22,6 +22,8 @@ import ipaddress
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
@@ -128,6 +130,10 @@ def _to_login(request: Request) -> HTTPException:
     return HTTPException(303, headers={"Location": where})
 
 
+LOG_SIGNED_OUT = 20    # security log lines from one signed-out address ...
+LOG_WINDOW = 600.0     # ... in this many seconds
+
+
 class Guard:
     def __init__(self, connect: Callable[[], sqlite3.Connection], network: Network,
                  make_way: Callable[[], None] | None = None):
@@ -136,6 +142,24 @@ class Guard:
         # Stops a compaction of the index before a form writes (compact.py): it
         # holds the write lock, and the form would wait for it.
         self.make_way = make_way
+        self._signed_out_events: dict[str, list[float]] = {}
+        self._events_lock = threading.Lock()
+
+    def _note_signed_out(self, ip: str) -> bool:
+        """Whether a signed-out request from ``ip`` may write a security log line
+        now: at most LOG_SIGNED_OUT a window per address, so a flood of foreign
+        forms can't push the real sign-in events out of the log or keep the
+        write lock busy (issue #88)."""
+        now = time.monotonic()
+        with self._events_lock:
+            if len(self._signed_out_events) > 1000:  # never grows without bound
+                self._signed_out_events = {k: v for k, v in self._signed_out_events.items()
+                                           if v[0] > now - LOG_WINDOW}
+            start, n = self._signed_out_events.get(ip, (now, 0))
+            if start <= now - LOG_WINDOW:
+                start, n = now, 0
+            self._signed_out_events[ip] = [start, n + 1]
+            return n < LOG_SIGNED_OUT
 
     async def __call__(self, request: Request) -> None:
         if self.make_way is not None and request.method not in SAFE_METHODS:
@@ -176,7 +200,8 @@ class Guard:
                 return False
 
             if not _same_origin(request):
-                auth.event(conn, "csrf", sess.username if sess else "", ip, f"{request.method} {path}: other origin")
+                if sess is not None or self._note_signed_out(ip):
+                    auth.event(conn, "csrf", sess.username if sess else "", ip, f"{request.method} {path}: other origin")
                 raise HTTPException(403, "This form came from another site, so deedoop refused it.")
             if path in SIGNIN_PATHS:
                 return False

@@ -265,3 +265,18 @@ def test_per_disk_and_scan_etas_use_the_time_so_far(monkeypatch):
     assert v["disks"]["disk2"]["eta"] == "about 4 min left"
     # The scan's phase: 1500 of 4000 bytes in 2 min leaves 200 s.
     assert v["eta"] == "about " + fmt_seconds(120 * 2500 / 1500) + " left"
+
+
+def test_late_warnings_of_a_long_scan_are_kept():
+    """Issue #91: only the first 1,000 lines were kept, so a warning near the
+    end of a scan of several days was lost among the info lines."""
+    from deedoop import control
+
+    st = Status()
+    st.reset(job=1, phase="walk")
+    for i in range(control.LOG_LIMIT + 50):
+        st.log("info", f"line {i}")
+    st.log("warn", "/mnt/disk3/late: cannot open folder (Permission denied)")
+    lines = [m for _, level, m in st.recent_log(5) if level == "warn"]
+    assert lines == ["/mnt/disk3/late: cannot open folder (Permission denied)"]
+    assert st.snapshot()["log_dropped"] >= 50

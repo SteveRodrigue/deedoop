@@ -233,3 +233,47 @@ def test_an_unreadable_folder_keeps_its_files_and_reads_only_its_part(unraid, co
     sql = scanner.UNREADABLE_SQL
     plans = " | ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", (1, 1, "x", "x0", "x", "x/")))
     assert "SEARCH files USING INDEX" in plans and "dir>? AND dir<?" in plans, plans
+
+
+def test_a_file_that_cannot_be_read_now_is_kept(unraid, conn, monkeypatch):
+    """Issue #85: a file whose details can't be read (a disk error) was dropped
+    from the index and read again in full later. It is kept, with a warning."""
+    m = unraid.mnt
+    write(m / "disk1/Photos/a.jpg", b"a" * 5000)
+    write(m / "disk1/Photos/b.jpg", b"b" * 5000)
+    select(conn, "Photos")
+    scan(unraid)
+    before = conn.execute("SELECT id, last_seen_run FROM files WHERE name = 'a.jpg'").fetchone()
+    real_scandir = os.scandir
+
+    class Entry:
+        def __init__(self, e):
+            self._e, self.name, self.path = e, e.name, e.path
+
+        def stat(self, follow_symlinks=True):
+            if self.name == "a.jpg":
+                raise OSError(5, "Input/output error")
+            return self._e.stat(follow_symlinks=follow_symlinks)
+
+        def __getattr__(self, name):
+            return getattr(self._e, name)
+
+    class Listing:
+        def __init__(self, path):
+            self._it = real_scandir(path)
+
+        def __enter__(self):
+            return (Entry(e) for e in self._it.__enter__())
+
+        def __exit__(self, *a):
+            return self._it.__exit__(*a)
+
+    from deedoop import scanner
+    from tests.test_odd_names import scan_logged
+
+    monkeypatch.setattr(scanner.os, "scandir", Listing)
+    _, warns = scan_logged(unraid)
+    after = conn.execute("SELECT id, state, last_seen_run FROM files WHERE name = 'a.jpg'").fetchone()
+    assert after is not None and after["id"] == before["id"] and after["state"] == "present"
+    assert after["last_seen_run"] > before["last_seen_run"]
+    assert any("a.jpg: cannot read it" in w for w in warns)

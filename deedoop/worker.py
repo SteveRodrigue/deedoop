@@ -90,10 +90,13 @@ class JobLogHandler(logging.Handler):
             self.handleError(record)
 
 
+THUMB_CHECK_SECONDS = 86400.0  # how often the thumbnail cache is walked and trimmed
+
+
 def prune_thumbnails(folder, limit: int) -> int:
     """Keep the thumbnail cache under ``limit`` bytes, removing the files used
-    longest ago (their modification time: a thumbnail is written once, then
-    served from the cache). Returns the bytes removed."""
+    longest ago (their modification time: the web UI sets it again, at most
+    once a day, each time it serves one from the cache). Returns the bytes removed."""
     files = []
     for dirpath, _, names in os.walk(folder):
         for n in names:
@@ -315,17 +318,23 @@ class Worker:
                 self._wake.clear()
 
     _last_purge_check = 0.0
+    _last_thumb_check = 0.0
 
     def _check_purges(self) -> None:
-        """Hourly: queue the deletion of quarantines older than the setting."""
+        """Hourly: queue the deletion of quarantines older than the setting.
+        Daily: trim the thumbnail cache (walking it every hour kept an array
+        disk holding /config awake, issue #92)."""
         if time.time() - self._last_purge_check < 3600:
             return
         self._last_purge_check = time.time()
-        prune_thumbnails(self.cfg.thumbs_dir, self.cfg.thumb_cache_bytes)
+        thumbs = time.time() - self._last_thumb_check >= THUMB_CHECK_SECONDS
+        if thumbs:
+            self._last_thumb_check = time.time()
+            prune_thumbnails(self.cfg.thumbs_dir, self.cfg.thumb_cache_bytes)
         conn = db.connect(self.cfg.db_path)
         try:
-            # thumbnails of files the index dropped (prune.py)
-            prune.drop_orphan_thumbnails(conn, self.cfg.thumbs_dir)
+            if thumbs:  # thumbnails of files the index dropped (prune.py)
+                prune.drop_orphan_thumbnails(conn, self.cfg.thumbs_dir)
             if self.compactor.running():
                 self._last_purge_check = 0.0  # it writes: once the compaction is done
                 return

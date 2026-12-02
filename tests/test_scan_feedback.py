@@ -315,3 +315,33 @@ def test_damaged_photo_metadata_goes_to_the_scan_log_with_the_path():
         engine._reading.path = engine._reading.status = None
         warnings.showwarning = saved[0]
         warnings.filters[:] = saved[1]
+
+
+def test_thumbnails_people_look_at_stay_and_the_cache_is_walked_daily(unraid, conn, monkeypatch):
+    """Issue #92: the cache dropped the oldest-made thumbnails, often the ones
+    viewed most, and was walked every hour, keeping its disk awake."""
+    import time
+
+    from deedoop import worker as worker_mod
+    from tests.conftest import scan
+    from tests.test_images import jpeg, photo
+    from tests.test_web import make_client
+
+    write(unraid.mnt / "disk1/Photos/a.jpg", jpeg(photo(5)))
+    db.set_settings(conn, {"shares": ["Photos"]})
+    scan(unraid)
+    fid = conn.execute("SELECT id FROM files WHERE name = 'a.jpg'").fetchone()[0]
+    with make_client(unraid) as client:
+        assert client.get(f"/thumb/{fid}").headers["content-type"] == "image/jpeg"
+        (thumb,) = unraid.thumbs_dir.rglob(f"{fid}-*.jpg")
+        os.utime(thumb, (1000, 1000))  # made long ago
+        assert client.get(f"/thumb/{fid}").status_code == 200  # served from the cache
+    assert thumb.stat().st_mtime > time.time() - 60  # and noted as used
+
+    walks = []
+    monkeypatch.setattr(worker_mod, "prune_thumbnails", lambda *a: walks.append(1) or 0)
+    w = worker_mod.Worker(unraid)
+    w._check_purges()
+    w._last_purge_check = 0.0  # an hour later
+    w._check_purges()
+    assert walks == [1]

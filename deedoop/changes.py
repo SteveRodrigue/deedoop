@@ -179,13 +179,18 @@ def _mark(conn: sqlite3.Connection, members: list, keeper, method: str) -> int:
     return n
 
 
+def _clear_members(conn: sqlite3.Connection, members: list) -> None:
+    """Drop the marks of a group's copies (SC5: ``?`` for every value, issue #93)."""
+    conn.executemany("DELETE FROM marks WHERE file_id = ?", [(m["id"],) for m in members])
+
+
 def mark_group(conn: sqlite3.Connection, group_id: int, keep_id: int) -> int:
     members = _members(conn, [group_id]).get(group_id, [])
     keeper = next((m for m in members if m["id"] == keep_id and not m["container_id"]), None)
     if keeper is None:
         return 0
     with db.Tx(conn):
-        conn.execute(f"DELETE FROM marks WHERE file_id IN ({','.join(str(m['id']) for m in members)})")
+        _clear_members(conn, members)
         return _mark(conn, members, keeper, members[0]["method"])
 
 
@@ -208,7 +213,7 @@ def mark_group_all(conn: sqlite3.Connection, group_id: int, shown: set[int]) -> 
     now = time.time()
     method = members[0]["method"]
     with db.Tx(conn):
-        conn.execute(f"DELETE FROM marks WHERE file_id IN ({','.join(str(m['id']) for m in members)})")
+        _clear_members(conn, members)
         n = 0
         for m in members:
             if m["container_id"]:
@@ -228,22 +233,28 @@ def unmark_group(conn: sqlite3.Connection, group_id: int) -> None:
 def mark_groups(conn: sqlite3.Connection, group_ids: list[int], rule: str, text: str = "") -> dict:
     """Mark many groups at once with one keeper rule. Groups where the rule
     finds no copy to keep are left alone."""
-    groups = _members(conn, group_ids)
     marked = kept = left = 0
-    with db.Tx(conn):
-        for _gid, members in groups.items():
-            if members[0]["method"] in ("similar", "media_similar"):
-                left += 1
-                continue  # similar photos, songs and videos are decided one by one in Review
-            keeper = pick_keeper(members, rule, text)
-            if keeper is None:
-                left += 1
-                continue
-            conn.execute(f"DELETE FROM marks WHERE file_id IN ({','.join(str(m['id']) for m in members)})")
-            n = _mark(conn, members, keeper, members[0]["method"])
-            marked += n
-            kept += 1 if n else 0
+    # A few hundred groups a transaction: a rule over every group of a large
+    # index never holds the write lock for long (issue #82).
+    for i in range(0, len(group_ids), MARK_BATCH):
+        groups = _members(conn, group_ids[i:i + MARK_BATCH])
+        with db.Tx(conn):
+            for _gid, members in groups.items():
+                if members[0]["method"] in ("similar", "media_similar"):
+                    left += 1
+                    continue  # similar photos, songs and videos are decided one by one in Review
+                keeper = pick_keeper(members, rule, text)
+                if keeper is None:
+                    left += 1
+                    continue
+                _clear_members(conn, members)
+                n = _mark(conn, members, keeper, members[0]["method"])
+                marked += n
+                kept += 1 if n else 0
     return {"files": marked, "groups": kept, "left": left}
+
+
+MARK_BATCH = 500
 
 
 def review_removals(conn: sqlite3.Connection, threshold: int) -> list[tuple[int, int | None]]:
@@ -682,18 +693,38 @@ def _enqueue(conn, action_id: int, job_type: str) -> int:
     return jid
 
 
+_ACTION_JOBS = """SELECT id, type, state FROM jobs WHERE state IN ('queued', 'running')
+                  AND type IN ('action', 'undo', 'purge') AND json_extract(params, '$.action_id') = ?"""
+_JOB_WORDS = {"action": "the change itself", "undo": "an Undo", "purge": "emptying its quarantine"}
+
+
 def request_undo(conn: sqlite3.Connection, mnt: Path, action_id: int) -> int:
+    """Queue an Undo. A purge of the same quarantine that is only queued (the
+    automatic one, due that day) is called off, so it can never delete the
+    files first; anything already running or queued for it is waited for
+    (issue #73)."""
     require_open(conn, mnt)
     a = get_action(conn, action_id)
     if a is None or not a["can_undo"]:
         raise ChangeError("This change cannot be undone.")
     with db.Tx(conn):
+        for j in conn.execute(_ACTION_JOBS, (action_id,)).fetchall():
+            if j["type"] == "purge" and j["state"] == "queued":
+                conn.execute("UPDATE jobs SET state = 'stopped', error = 'Called off by an Undo', finished_at = ? "
+                             "WHERE id = ? AND state = 'queued'", (time.time(), j["id"]))
+                continue
+            raise ChangeError(f"Wait for {_JOB_WORDS[j['type']]} to finish first: it is already "
+                              f"{'running' if j['state'] == 'running' else 'waiting to run'}.")
         return _enqueue(conn, action_id, "undo")
 
 
 def request_purge(conn: sqlite3.Connection, mnt: Path, action_id: int) -> int:
     require_open(conn, mnt)
     with db.Tx(conn):
+        j = conn.execute(_ACTION_JOBS, (action_id,)).fetchone()
+        if j is not None:
+            raise ChangeError(f"Wait for {_JOB_WORDS[j['type']]} to finish first: it is already "
+                              f"{'running' if j['state'] == 'running' else 'waiting to run'}.")
         return _enqueue(conn, action_id, "purge")
 
 
@@ -708,7 +739,8 @@ def enqueue_due_purges(conn: sqlite3.Connection, days: int) -> int:
                        AND (i.quarantine != '' OR (a.kind = 'remove' AND i.dst_path != '')))
            AND NOT EXISTS (SELECT 1 FROM action_items i WHERE i.action_id = a.id AND i.status = 'done'
                            AND substr(i.note, 1, ?) = ?)
-           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.state IN ('queued', 'running') AND j.type = 'purge'
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.state IN ('queued', 'running')
+                           AND j.type IN ('action', 'undo', 'purge')
                            AND json_extract(j.params, '$.action_id') = a.id)""",
         (cutoff, len(UNDO_FAILED), UNDO_FAILED)).fetchall()
     with db.Tx(conn):
@@ -1047,9 +1079,24 @@ def _move(item: sqlite3.Row, mnt: Path, ctl: Control) -> dict:
     try:
         if item["note"] == "copy":
             _copy_verified(src, dst, item["size"], item["mtime_ns"], ctl)
+            copy = os.lstat(dst)
             q = item["quarantine"]
-            made_q = _makedirs(q)
-            _rename_noclobber(src, q)
+            made_q: list[str] = []
+            try:
+                made_q = _makedirs(q)
+                _rename_noclobber(src, q)
+            except BaseException:
+                # The original stays where it was, so the checked copy goes:
+                # left there, it would be a duplicate the index knows nothing
+                # about (issue #74).
+                _rmdirs(made_q)
+                try:
+                    now = os.lstat(dst)
+                except OSError:
+                    now = None
+                if now is not None and (now.st_dev, now.st_ino) == (copy.st_dev, copy.st_ino):
+                    _unlink(dst)
+                raise
             return {"note": "copied and checked; original in quarantine", "made_dirs": made + made_q}
         try:
             _rename_noclobber(src, dst)
