@@ -395,11 +395,12 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
     short transaction: the reads (several lookups per member, every member of
     every archive) used to run inside it and held the write lock all along,
     so pages waiting to write gave up with "database is locked" (issue #77)."""
-    archives = {r[0]: r[1] or 0 for r in conn.execute("SELECT file_id, unstored FROM archives")
+    archives = {r[0]: (r[1] or 0, r[2] is not None)
+                for r in conn.execute("SELECT file_id, unstored, takeout_set FROM archives")
                 if only is None or r[0] in only}
     status_sql = member_status_sql(":top", threshold)
     rows: list[tuple] = []
-    for aid, unstored in archives.items():
+    for aid, (unstored, takeout) in archives.items():
         counts: dict[str, int] = defaultdict(int)
         new_bytes = 0
         for r in conn.execute(
@@ -411,7 +412,7 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
                 WHERE {LEAF_MEMBERS_OF_TOP}""",
             {"top": aid},
         ):
-            if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
+            if not_counted(r, takeout):
                 continue
             counts[r["status"]] += 1
             if r["status"] == "new":
@@ -423,6 +424,16 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
         conn.executemany(
             "UPDATE archives SET media_members = ?, cov_exact = ?, cov_image = ?, cov_similar = ?, cov_archive = ?, "
             "cov_new = ?, new_bytes = ? WHERE file_id = ?", rows)
+
+
+SMALL_JSON = 64 * 1024
+
+
+def not_counted(member: sqlite3.Row, takeout: bool) -> bool:
+    """A Google Photos sidecar, or in a Takeout any small JSON file (Google adds
+    them everywhere). In any other archive a JSON file is a file like the rest:
+    a project's settings.json may be the one thing it holds (issue #67)."""
+    return bool(member["is_sidecar"]) or (takeout and member["ext"] == "json" and member["size"] < SMALL_JSON)
 
 
 def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
@@ -464,8 +475,9 @@ def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
 #   similar  every file is on disk as an exact copy, the same photo with other
 #            metadata, or a similar photo (recompressed or resized).
 #
-# Takeout JSON sidecars and small JSON files are not counted (as in the
-# coverage report); the removal screen says how many go with the archive.
+# Google Photos JSON sidecars, and small JSON files in a Takeout, are not
+# counted (as in the coverage report); the removal screen says how many go with
+# the archive.
 
 LEVELS = {
     "exact": "100% exact",
@@ -504,12 +516,13 @@ def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None)
     """One archive file's coverage worked out from the index now (not the
     saved counts): member statuses, its level, and the JSON files that are
     not counted."""
-    a = conn.execute("SELECT error, kind, unstored FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    a = conn.execute("SELECT error, kind, unstored, takeout_set FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    takeout = a is not None and a["takeout_set"] is not None
     counts: dict[str, int] = defaultdict(int)
     members: list[sqlite3.Row] = []
     json_files = 0
     for r in conn.execute(_LIVE_MEMBERS.format(status=member_status_sql(":top", threshold)), {"top": file_id}):
-        if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
+        if not_counted(r, takeout):
             json_files += 1
             continue
         counts[r["status"]] += 1

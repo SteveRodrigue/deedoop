@@ -714,6 +714,39 @@ MIGRATIONS: list[str | Batched] = [
     """
     ALTER TABLE archives ADD COLUMN unstored INTEGER;
     """,
+    # A hardlink, a checked copy or an Undo gives a file a new inode or date
+    # with the same bytes: its photo details, fingerprint and archive contents
+    # stay, instead of being read again on the next scan (issue #71). The
+    # change lists such a file in same_content while it updates the row.
+    """
+    CREATE TABLE IF NOT EXISTS same_content (file_id INTEGER PRIMARY KEY);
+    DROP TRIGGER IF EXISTS files_changed_media;
+    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM media WHERE file_id = NEW.id;
+    END;
+    DROP TRIGGER IF EXISTS files_changed_av;
+    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM av WHERE file_id = NEW.id;
+    END;
+    DROP TRIGGER IF EXISTS files_changed_archive;
+    CREATE TRIGGER files_changed_archive AFTER UPDATE OF size, mtime_ns, inode ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM files WHERE container_id = NEW.id AND container_id != 0;
+        DELETE FROM archives WHERE file_id = NEW.id;
+        DELETE FROM sidecar_json WHERE file_id = NEW.id;
+    END;
+    DROP TRIGGER IF EXISTS files_changed_fingerprint;
+    CREATE TRIGGER files_changed_fingerprint AFTER UPDATE OF size, mtime_ns, inode ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM fingerprints WHERE file_id = NEW.id;
+    END;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

@@ -41,8 +41,9 @@ from .similar import similar_hashes
 
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
 ARCHIVE_EXTS = {"zip", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz"}
-# A nested archive is opened from memory when it is at most this big.
-NESTED_LIMIT = 512 * 1024 * 1024
+# A nested archive is opened from memory when it is at most this big; a bigger
+# one is hashed as a file. Two disks may each hold one at once (issue #86).
+NESTED_LIMIT = 256 * 1024 * 1024
 JSON_LIMIT = 4 * 1024 * 1024
 CHUNK = 1024 * 1024
 
@@ -164,6 +165,7 @@ def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None
     m.hashes["blake3"] = sink.b3.digest()
     m.hashes["partial"] = sink.partial()
     data = bytes(sink.buf) if sink.buf is not None else None
+    sink.buf = None  # one copy in memory, not two, while it is read (issue #86)
     ext = ext_of(m.name)
     if data is not None and ext in IMAGE_HASH_EXTS:
         try:

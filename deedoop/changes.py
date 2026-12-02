@@ -1086,12 +1086,19 @@ def _index_moved(conn, file_id: int, path: str) -> None:
 
 
 def _index_stat(conn, file_id: int, path: str) -> None:
+    """Record a file's new inode, date and size after a change that kept its
+    bytes (a hardlink to an exact copy, a checked copy, an Undo). Listed in
+    same_content, it keeps its photo details, fingerprint and archive contents
+    rather than having the triggers drop them for the next scan (issue #71).
+    Called inside the item's transaction."""
     try:
         st = os.lstat(path)
     except OSError:
         return
+    conn.execute("INSERT OR IGNORE INTO same_content(file_id) VALUES (?)", (file_id,))
     conn.execute("UPDATE files SET dev = ?, inode = ?, nlink = ?, mtime_ns = ?, size = ? WHERE id = ?",
                  (st.st_dev, st.st_ino, st.st_nlink, st.st_mtime_ns, st.st_size, file_id))
+    conn.execute("DELETE FROM same_content WHERE file_id = ?", (file_id,))
 
 
 def _threshold(settings: dict) -> int | None:

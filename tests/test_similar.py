@@ -194,3 +194,59 @@ def test_review_pages(unraid, conn, photos):
         r = client.get(f"/archives/{aid}?status=similar")
         assert "IMG_0003.JPG" in r.text
         assert client.get("/").status_code == 200
+
+
+# -- issue #78: a Review decision rebuilds only the groups it can change -----------------
+
+
+def _graph(conn, n=12, pairs=((1, 2), (2, 3), (3, 4), (5, 6), (6, 7), (8, 9), (10, 11), (11, 12), (4, 10))):
+    conn.execute("INSERT INTO roots(id, path, disk, user_path, created_at) "
+                 "VALUES (1, '/mnt/disk1/Photos', 'disk1', '/mnt/user/Photos', 0)")
+    for i in range(1, n + 1):
+        conn.execute("INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+                     "VALUES (?, 1, 'p', ?, ?, 0, 1, ?, 1, 'jpg', 1)", (i, f"{i}.jpg", 1000 + i, i))
+        # 12 is a copy of 1: same image data, so a decision on 1 applies to 12 too
+        conn.execute("INSERT INTO hashes VALUES (?, 'img_exact', ?)", (i, bytes([1 if i == 12 else i]) * 16))
+    conn.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, 0)",
+                     [(a, b, (a + b) % 5) for a, b in pairs])
+
+
+def _groups(conn):
+    return {(r["key"], r["pending"], r["wasted"], r["score"], frozenset(
+        x[0] for x in conn.execute("SELECT file_id FROM group_members WHERE group_id = ?", (r["id"],))))
+        for r in conn.execute("SELECT * FROM groups WHERE method = 'similar'")}
+
+
+def test_a_decision_rebuilds_only_its_groups_and_agrees_with_a_full_rebuild(conn):
+    _graph(conn)
+    similar.rebuild_similar_groups(conn, 8)
+    steps = [(2, 3, "not_dup"), (5, 6, "keep_a"), (11, 12, "both"), (3, 4, "later"), (1, 2, "not_dup"),
+             (4, 10, "keep_b")]
+    for a, b, d in steps:
+        assert similar.decide(conn, a, b, d)
+        similar.rebuild_similar_around(conn, 8, a, b)
+        got = _groups(conn)
+        similar.rebuild_similar_groups(conn, 8)
+        assert got == _groups(conn), (a, b, d)
+    # undo, one at a time, in any order
+    for a, b, _ in reversed(steps):
+        similar.undo(conn, a, b)
+        similar.rebuild_similar_around(conn, 8, a, b)
+        got = _groups(conn)
+        similar.rebuild_similar_groups(conn, 8)
+        assert got == _groups(conn), (a, b)
+
+
+def test_a_decision_leaves_other_groups_alone(conn):
+    _graph(conn)
+    similar.rebuild_similar_groups(conn, 8)
+    conn.execute("UPDATE groups SET built_at = 0")
+    similar.decide(conn, 6, 7, "not_dup")
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    similar.rebuild_similar_around(conn, 8, 6, 7)
+    conn.set_trace_callback(None)
+    assert not any("DELETE FROM groups WHERE method = 'similar'" in s for s in trace)
+    rebuilt = {r[0] for r in conn.execute("SELECT key FROM groups WHERE method = 'similar' AND built_at > 0")}
+    assert rebuilt == {"s5"}  # 5-6 stays a group; 7 is on its own now
+    assert conn.execute("SELECT COUNT(*) FROM groups WHERE method = 'similar' AND built_at = 0").fetchone()[0] == 2

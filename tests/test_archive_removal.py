@@ -294,3 +294,22 @@ def test_a_similar_photo_counts_only_once_kept_in_review(unraid, conn):
     aid = changes.create_archive_removal(conn, m, "quarantine", "similar", 8)
     run(unraid, aid)
     assert changes.action_items(conn, aid)[0][0]["status"] == "done"
+
+
+def test_a_json_file_counts_in_an_archive_that_is_not_a_takeout(unraid, conn):
+    """Issue #67: only a Takeout's small JSON files are Google's own. In any other
+    archive, a settings.json may be the one file it holds that is nowhere else."""
+    m = unraid.mnt
+    doc = os.urandom(80_000)
+    write(m / "disk1/Photos/loose/notes.pdf", doc)
+    write(m / "disk1/Photos/Projects/project.zip", make_zip({"p/notes.pdf": doc, "p/settings.json": b'{"x": 1}'}))
+    write(m / "disk1/Photos/Projects/takeout-20240101T000000Z-001.zip",
+          make_zip({"Takeout/Drive/notes.pdf": doc, "Takeout/Drive/info.json": b'{"x": 2}'}))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+    allow(conn)
+    covered = {e["name"] for e in changes.covered_archives(conn, "exact", None)}
+    assert covered == {"takeout-20240101T000000Z-001.zip"}
+    a = conn.execute("SELECT a.cov_new, a.media_members FROM archives a JOIN files f ON f.id = a.file_id "
+                     "WHERE f.name = 'project.zip'").fetchone()
+    assert (a["cov_new"], a["media_members"]) == (1, 2)

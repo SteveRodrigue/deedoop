@@ -620,3 +620,78 @@ def test_a_failed_undo_keeps_its_file_out_of_the_automatic_purge(unraid, conn, d
     src.unlink()  # the way is clear: Undo works, and nothing is left to purge
     run(unraid, aid, changes.run_undo)
     assert src.read_bytes() == DATA and changes.enqueue_due_purges(conn, 30) == 0
+
+
+# -- issue #71: a hardlink keeps what the index knows about the file ---------------------
+
+
+def test_a_hardlinked_archive_is_not_read_again(unraid, conn, dups):
+    from tests.test_archives import make_zip
+
+    m = dups
+    z = make_zip({"x/a.bin": DATA, "x/b.txt": b"b" * 1000})
+    write(m / "disk1/Photos/keep/t.zip", z)
+    write(m / "disk1/Photos/again/t.zip", z)
+    db.set_settings(conn, {"archives_everywhere": True})
+    scan(unraid)
+    allow(conn)
+    zid = fid(conn, "t.zip", "again")
+    conn.execute("INSERT INTO media(file_id, width, height, extracted_at) VALUES (?, 1, 1, 0)", (zid,))
+    conn.execute("INSERT INTO fingerprints(file_id, kind, value) VALUES (?, 'afp', x'01')", (zid,))
+    before = conn.execute("SELECT indexed_at FROM archives WHERE file_id = ?", (zid,)).fetchone()[0]
+    members = conn.execute("SELECT COUNT(*) FROM files WHERE container_id = ?", (zid,)).fetchone()[0]
+    gid = conn.execute("SELECT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                       "WHERE gm.file_id = ?", (zid,)).fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "t.zip", "keep"))
+    assert run(unraid, changes.create_removal(conn, m, "hardlink"))["done"] == 1
+    k = os.stat(m / "disk1/Photos/keep/t.zip")
+    row = conn.execute("SELECT inode FROM files WHERE id = ?", (zid,)).fetchone()
+    assert row["inode"] == k.st_ino
+    for t in ("media", "fingerprints", "archives"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {t} WHERE file_id = ?", (zid,)).fetchone()[0] == 1, t
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE container_id = ?", (zid,)).fetchone()[0] == members == 2
+    assert conn.execute("SELECT COUNT(*) FROM same_content").fetchone()[0] == 0
+    scan(unraid)
+    assert conn.execute("SELECT indexed_at FROM archives WHERE file_id = ?", (zid,)).fetchone()[0] == before
+    # a file whose bytes changed still loses it all, as before
+    conn.execute("UPDATE files SET size = size + 1 WHERE id = ?", (zid,))
+    assert conn.execute("SELECT COUNT(*) FROM archives WHERE file_id = ?", (zid,)).fetchone()[0] == 0
+
+
+# -- issue #79: the Changes page never checks every mark's folder itself -----------------
+
+
+def test_the_changes_page_checks_the_folders_in_the_background(unraid, conn, dups, monkeypatch):
+    import threading
+
+    from tests.test_web import make_client
+
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    release, calls = threading.Event(), []
+    real = changes.removal_preview
+
+    def slow(c, mnt, mode="quarantine"):
+        calls.append(threading.current_thread().name)
+        release.wait(10)
+        return {**real(c, mnt, mode), "skipped": 1, "skips": {"a test reason": {"files": 1, "bytes": 5}}}
+
+    from deedoop import summaries
+
+    monkeypatch.setattr(changes, "removal_preview", slow)
+    monkeypatch.setattr(summaries, "WAIT", 0.2)  # as in the app (the tests wait longer)
+    with make_client(unraid) as client:
+        t0 = time.monotonic()
+        r = client.get("/changes")
+        assert time.monotonic() - t0 < 3 and "Checking which marked copies" in r.text
+        assert "Remove 1 copy" in r.text and 'id="remove-go"' in r.text
+        assert calls and all(name != threading.current_thread().name for name in calls)
+        release.set()
+        for _ in range(50):
+            r = client.get("/changes")
+            if "a test reason" in r.text:
+                break
+            time.sleep(0.1)
+        assert "a test reason" in r.text and "Checking which marked copies" not in r.text
+        assert "Remove 0 copies" in r.text

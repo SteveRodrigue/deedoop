@@ -109,11 +109,14 @@ def drop_orphans(conn: sqlite3.Connection) -> dict[str, int]:
     """After a scan: archive members whose archive row is gone (members of an
     archive inside an archive, which the delete trigger does not reach), and
     review decisions about photos, songs or videos that no file has any more."""
-    out = {}
-    with Tx(conn):
-        out["members"] = conn.execute(
-            """DELETE FROM files WHERE container_id != 0
-                 AND NOT EXISTS (SELECT 1 FROM files c WHERE c.id = files.container_id)""").rowcount
+    out = {"members": 0}
+    # Found first, then deleted in small transactions like drop_gone, so the
+    # write lock is never held over every archive member at once (issue #81).
+    # Each round reaches one more level of archives inside archives.
+    while ids := [r[0] for r in conn.execute(
+            """SELECT id FROM files WHERE container_id != 0
+                 AND NOT EXISTS (SELECT 1 FROM files c WHERE c.id = files.container_id)""")]:
+        out["members"] += _delete_ids(conn, ids)
     # A decision is stored against the photos' image-data hash (or content hash),
     # and for songs and videos against their key, so it survives renames and moves.
     with Tx(conn):

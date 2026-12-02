@@ -25,6 +25,14 @@ BATCH_SECONDS = 2.0
 BATCH_ROWS = 5000
 
 
+# The files of a folder that could not be opened, and of every folder below it.
+# One range of the (root_id, dir, …) index, not a scan of the whole root: from
+# "d" up to "d0" (as "0" comes right after "/"), then only "d" itself and what
+# starts with "d/" (issue #80).
+UNREADABLE_SQL = ("UPDATE files SET last_seen_run=? WHERE root_id=? AND dir >= ? AND dir < ? "
+                  "AND (dir = ? OR dir >= ?) AND state='present' AND container_id=0")
+
+
 @dataclass
 class WalkResult:
     files: int = 0
@@ -111,11 +119,7 @@ class _Writer:
                 # An unreadable folder: keep what we knew about it rather than
                 # reporting its files as gone.
                 if d:
-                    c.execute(
-                        "UPDATE files SET last_seen_run=? WHERE root_id=? AND state='present' AND container_id=0 "
-                        "AND (dir=? OR substr(dir, 1, ?)=?)",
-                        (self.run_id, self.root_id, d, len(d) + 1, d + "/"),
-                    )
+                    c.execute(UNREADABLE_SQL, (self.run_id, self.root_id, d, d + "0", d, d + "/"))
                 else:
                     c.execute(
                         "UPDATE files SET last_seen_run=? WHERE root_id=? AND state='present' AND container_id=0",
