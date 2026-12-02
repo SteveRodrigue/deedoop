@@ -41,6 +41,7 @@ import shutil
 import sqlite3
 import stat
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -407,6 +408,68 @@ def removal_preview(conn: sqlite3.Connection, mnt: Path, mode: str = "quarantine
             "skipped": sum(len(v) for v in skips.values())}
 
 
+SKIP_KEPT_ELSEWHERE = "another change that is still waiting keeps this copy"
+SKIP_KEEP_GOING = "the copy to keep is being removed by another change that is still waiting"
+SKIP_ARCHIVE_NEEDS = "an archive waiting to be removed counts on this copy"
+SKIP_QUEUED = "already in a change that is still waiting"
+
+# Removal items not done yet, in changes that have not ended (issue #64). A
+# change keeps no marks once it is queued, so without this a later change could
+# remove the copy an earlier one, still waiting behind a scan, counts on.
+_WAITING_SQL = """
+    SELECT i.action_id, i.file_id, i.keep_id, i.method FROM action_items i JOIN actions a ON a.id = i.action_id
+    WHERE i.status = 'pending' AND a.kind = 'remove' AND a.state IN ('queued', 'running')
+"""
+
+
+@dataclass
+class Waiting:
+    removing: set[int]
+    """Files a waiting change will remove."""
+    kept: set[int]
+    """Files a waiting change keeps (the other copy of what it removes)."""
+    archives: set[int]
+    """Archive files a waiting change will remove."""
+
+
+def waiting(conn: sqlite3.Connection, other_than: int | None = None) -> Waiting:
+    """What the removals still waiting (queued, running or interrupted) will
+    remove and keep, leaving out the change ``other_than``."""
+    w = Waiting(set(), set(), set())
+    for r in conn.execute(_WAITING_SQL):
+        if r["action_id"] == other_than:
+            continue
+        w.removing.add(r["file_id"])
+        if r["keep_id"] is not None:
+            w.kept.add(r["keep_id"])
+        if r["method"] in ARCHIVE_METHODS:
+            w.archives.add(r["file_id"])
+    return w
+
+
+def _archive_needs(conn: sqlite3.Connection, archives: set[int], file_ids: list[int]) -> set[int]:
+    """Of ``file_ids``, the loose files whose content (byte for byte, or the same
+    photo) is inside one of ``archives``: an archive removal checks them again
+    just before it runs, but only if they are still there."""
+    if not archives or not file_ids:
+        return set()
+    from .archive_index import LEAF_MEMBERS_OF_TOP
+
+    need: set[int] = set()
+    for aid in archives:
+        for i in range(0, len(file_ids), 500):
+            chunk = file_ids[i:i + 500]
+            names = ",".join(f":f{j}" for j in range(len(chunk)))  # SC5: placeholders only
+            params = {f"f{j}": v for j, v in enumerate(chunk)} | {"top": aid}
+            need.update(r[0] for r in conn.execute(
+                f"""SELECT DISTINCT h.file_id FROM hashes h
+                    WHERE h.file_id IN ({names}) AND h.kind IN ('blake3', 'img_exact')
+                      AND EXISTS (SELECT 1 FROM files m JOIN hashes hm ON hm.file_id = m.id
+                                  WHERE hm.kind = h.kind AND hm.value = h.value AND {LEAF_MEMBERS_OF_TOP})""",  # noqa: S608
+                params))
+    return need
+
+
 def _new_action(conn, kind: str, mode: str, label: str, plan_id: int | None = None) -> int:
     return conn.execute("INSERT INTO actions(kind, mode, label, plan_id, created_at) VALUES (?, ?, ?, ?, ?)",
                         (kind, mode, label, plan_id, time.time())).lastrowid
@@ -429,12 +492,27 @@ def create_removal(conn: sqlite3.Connection, mnt: Path, mode: str, file_ids: lis
     rows = [r for r in rows if r["keep_id"] not in removing]  # never remove a kept copy
     if not rows:
         raise ChangeError("Nothing is marked for removal.")
+    # Changes still waiting in the queue count too (issue #64): never remove a copy
+    # one of them keeps or an archive one of them removes counts on, nor a copy
+    # whose kept copy one of them removes. Those stay marked for later.
+    w = waiting(conn)
+    risky = [r["file_id"] for r in rows if r["keep_id"] is None or r["method"] != "exact"]
+    needed = _archive_needs(conn, w.archives, risky)
     # Only copies inside a writable folder; the rest stay marked (SC2).
     wm, cache, left = writable.current(mnt), {}, {}
     ok = []
     for r in rows:
-        why = removal_skip(wm, mode, _join(r["root_path"], r["dir"], r["name"]),
-                           _join(r["keep_root"], r["keep_dir"], r["keep_name"]) if r["keep_id"] else "", cache)
+        if r["file_id"] in w.removing:
+            why = SKIP_QUEUED
+        elif r["file_id"] in w.kept:
+            why = SKIP_KEPT_ELSEWHERE
+        elif r["keep_id"] is not None and r["keep_id"] in w.removing:
+            why = SKIP_KEEP_GOING
+        elif r["file_id"] in needed:
+            why = SKIP_ARCHIVE_NEEDS
+        else:
+            why = removal_skip(wm, mode, _join(r["root_path"], r["dir"], r["name"]),
+                               _join(r["keep_root"], r["keep_dir"], r["keep_name"]) if r["keep_id"] else "", cache)
         if why:
             left[why] = left.get(why, 0) + 1
         else:
@@ -796,7 +874,22 @@ def _in_takeout_set(conn, file_id: int) -> bool:
     return bool(r and r["takeout_set"])
 
 
-def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
+def _count_repeated_names(conn, file_id: int, path: str) -> None:
+    """A zip indexed before repeated paths were counted (issue #65): count them
+    now from its central directory, so the check below sees them."""
+    r = conn.execute("SELECT kind, unstored FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    if r is None or r["kind"] != "zip" or r["unstored"] is not None:
+        return
+    from .archives import zip_repeated_names
+
+    try:
+        n = zip_repeated_names(path)
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        raise Skip(f"could not list the files inside again: {e}") from None
+    conn.execute("UPDATE archives SET unstored = ? WHERE file_id = ?", (n, file_id))
+
+
+def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | None = None) -> dict:
     """A whole archive: unchanged since the scan, and every file inside still
     has an unchanged copy on disk at the level you confirmed."""
     from .archive_index import uncovered_member
@@ -805,12 +898,15 @@ def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control)
     _inside(src, mnt)
     _writable(src, mnt)
     _matches(src, item["size"], item["mtime_ns"])
+    _count_repeated_names(conn, item["file_id"], src)
     level = ARCHIVE_METHODS[item["method"]]
     threshold = _threshold(db.get_settings(conn))
     if level == "similar" and threshold is None:
         raise Skip("similar photo matching was turned off")
+    # A loose copy another waiting change will remove does not count (issue #64).
     if reason := uncovered_member(conn, item["file_id"], level, threshold, ctl.checkpoint,
-                                  json_only_ok=_in_takeout_set(conn, item["file_id"])):
+                                  json_only_ok=_in_takeout_set(conn, item["file_id"]),
+                                  exclude=w.removing if w else frozenset()):
         raise Skip(reason)
     ctl.checkpoint()
     if mode == "delete":
@@ -827,8 +923,13 @@ def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control)
     return {"note": "", "made_dirs": made}
 
 
-def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control) -> dict:
+def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | None = None) -> dict:
     src, keep = item["src_path"], item["keep_path"]
+    if w is not None:  # issue #64: checked again, a change may have been queued since this one
+        if item["file_id"] in w.kept:
+            raise Skip(SKIP_KEPT_ELSEWHERE)
+        if item["keep_id"] is not None and item["keep_id"] in w.removing:
+            raise Skip(SKIP_KEEP_GOING)
     _inside(src, mnt)
     _writable(src, mnt)
     st = _matches(src, item["size"], item["mtime_ns"])
@@ -1004,6 +1105,9 @@ def _finish(conn, action_id: int, state: str | None = None) -> dict:
     return counts
 
 
+WAITING_REFRESH = 30.0  # seconds: changes queued from the web UI while this one runs are seen this soon
+
+
 def run_action(ctx: RunContext) -> dict:
     conn = db.connect(ctx.db_path)
     try:
@@ -1018,17 +1122,20 @@ def run_action(ctx: RunContext) -> dict:
         done = total - len(items)
         ctx.status.set(phase="changes", action=a["id"], todo=total, done=done, current="")
         state = "done"
+        w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
         try:
             for it in items:
                 ctx.control.checkpoint()
+                if time.monotonic() - w_at > WAITING_REFRESH:
+                    w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
                 ctx.status.set(current=it["src_user"], done=done)
                 try:
                     if a["kind"] == "move":
                         res = _move(it, ctx.mnt, ctx.control)
                     elif it["method"] in ARCHIVE_METHODS:
-                        res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control)
+                        res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control, w)
                     else:
-                        res = _remove(it, a["mode"], ctx.mnt, ctx.control)
+                        res = _remove(it, a["mode"], ctx.mnt, ctx.control, w)
                     status, note = "done", res.get("note", "")
                     with db.Tx(conn):
                         conn.execute("UPDATE action_items SET status = ?, note = ?, made_dirs = ?, done_at = ? "

@@ -79,6 +79,7 @@ def test_init_folds_a_large_write_ahead_log_in_and_logs_each_step(tmp_path, capl
                 c.execute(f"DROP INDEX {t}_{k}")
             for k in keys:
                 c.execute(f"ALTER TABLE {t} DROP COLUMN sort_{k}")
+        c.execute("ALTER TABLE archives DROP COLUMN unstored")  # a later upgrade
         c.execute("PRAGMA user_version=11")
         db.init(path)
     text = caplog.text

@@ -533,6 +533,13 @@ MIGRATIONS: list[str] = [
         DELETE FROM fingerprints WHERE file_id = NEW.id;
     END;
     """,
+    # Members of an archive that the index could not hold (a path that appears
+    # twice, as in an appended tar, or a name SQLite refuses) were left out of
+    # its coverage, so an archive could show 100% while a file inside was found
+    # nowhere else (issue #65). NULL: indexed before they were counted.
+    """
+    ALTER TABLE archives ADD COLUMN unstored INTEGER;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

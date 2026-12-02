@@ -55,7 +55,10 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
               AND f.ext IN ({",".join("?" * len(exts))})
               AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?
-                              AND (a.error IS NULL OR a.error NOT LIKE ?))
+                              AND (a.error IS NULL OR a.error NOT LIKE ?)
+                              -- a tar or 7z indexed before left-out members were counted is
+                              -- read once more (issue #65); a zip's list is checked in place
+                              AND (a.unstored IS NOT NULL OR a.kind = 'zip'))
               {"AND r.disk = ?" if disk is not None else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
         [*exts, ARCHIVE_VERSION if settings.get("similar_matching") else 1, RETRY_ERROR,
@@ -139,8 +142,8 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
             st.disk(disk, state="saving to the index", done_bytes=base + size)
             try:
                 skipped = _store_patiently(conn, row, members, ctx.job_id, error, st, path)
-                for name in skipped[:20]:
-                    st.log("warn", f"{path}: skipped {name}: it cannot be saved in the index")
+                for entry in skipped[:20]:
+                    st.log("warn", f"{path}: skipped {entry}")
             except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
                 # contents the index cannot hold: note the archive as unreadable, go on with the next
                 error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
@@ -230,9 +233,9 @@ def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Memb
         _insert_members(conn, row, row["id"], members, run_id, skipped)
         conn.execute(
             "INSERT OR REPLACE INTO archives(file_id, kind, takeout_set, part, members, unpacked, indexed_at, error, "
-            "version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "version, unstored) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (row["id"], kind, takeout_set, tp[1] if tp else None, _count(members),
-             sum(m.size for m in members), now, error, ARCHIVE_VERSION),
+             sum(m.size for m in members), now, error, ARCHIVE_VERSION, len(skipped)),
         )
     return skipped
 
@@ -250,7 +253,7 @@ def _insert_members(conn, row, container_id: int, members: list[Member], run_id:
             _insert_member(conn, row, container_id, m, run_id, skipped)
         except UnicodeEncodeError:
             conn.execute("ROLLBACK TO member")
-            skipped.append(readable(m.path))
+            skipped.append(f"{readable(m.path)}: it cannot be saved in the index")
         conn.execute("RELEASE member")
 
 
@@ -262,7 +265,12 @@ def _insert_member(conn, row, container_id: int, m: Member, run_id: int, skipped
          ext_of(m.name), run_id, m.error),
     )
     if not cur.rowcount:
-        return  # the same path twice in one archive: keep the first
+        # The same path twice in one archive (an appended tar holds each newer
+        # version after the older one). Only one row fits, so the other copy is
+        # counted as left out: the archive never reaches 100% (issue #65).
+        skipped.append(f"{readable(m.path)}: the same path appears more than once inside, so only the first "
+                       "is compared")
+        return
     fid = cur.lastrowid
     if m.hashes and not m.error:
         conn.executemany("INSERT INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
@@ -381,7 +389,7 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> 
     """For every archive: how many members are already on disk (exact or same
     photo), only in another archive, or new. Takeout JSON sidecars and
     folders' metadata.json are counted apart."""
-    archives = [r[0] for r in conn.execute("SELECT file_id FROM archives")]
+    archives = {r[0]: r[1] or 0 for r in conn.execute("SELECT file_id, unstored FROM archives")}
     status_sql = member_status_sql(":top", threshold)
     with db.Tx(conn):
         for aid in archives:
@@ -404,8 +412,9 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> 
             conn.execute(
                 "UPDATE archives SET media_members = ?, cov_exact = ?, cov_image = ?, cov_similar = ?, cov_archive = ?, "
                 "cov_new = ?, new_bytes = ? WHERE file_id = ?",
-                (sum(counts.values()), counts["exact"], counts["image"], counts["similar"], counts["archive"],
-                 counts["new"] + counts["unreadable"], new_bytes, aid),
+                # members the index could not hold count as new: never compared (issue #65)
+                (sum(counts.values()) + archives[aid], counts["exact"], counts["image"], counts["similar"],
+                 counts["archive"], counts["new"] + counts["unreadable"] + archives[aid], new_bytes, aid),
             )
 
 
@@ -459,7 +468,7 @@ def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None)
     """One archive file's coverage worked out from the index now (not the
     saved counts): member statuses, its level, and the JSON files that are
     not counted."""
-    a = conn.execute("SELECT error FROM archives WHERE file_id = ?", (file_id,)).fetchone()
+    a = conn.execute("SELECT error, kind, unstored FROM archives WHERE file_id = ?", (file_id,)).fetchone()
     counts: dict[str, int] = defaultdict(int)
     members: list[sqlite3.Row] = []
     json_files = 0
@@ -470,14 +479,19 @@ def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None)
         counts[r["status"]] += 1
         members.append(r)
     n = len(members)
-    errors = 1 if a is None or a["error"] else 0
+    # Files inside that the index could not hold were never compared (issue #65).
+    # A tar or 7z indexed before they were counted is not trusted until read again.
+    unstored = None if a is None else a["unstored"]
+    unknown = a is not None and unstored is None and a["kind"] != "zip"
+    errors = 1 if a is None or a["error"] or (unstored or 0) > 0 or unknown else 0
     return {"counts": dict(counts), "members": n, "rows": members, "json_files": json_files,
-            "level": level_of(counts, n, errors), "error": bool(errors)}
+            "level": level_of(counts, n, errors), "error": bool(errors), "unstored": unstored or 0,
+            "unknown": unknown}
 
 
 def _loose_copies(conn: sqlite3.Connection, member: sqlite3.Row, status: str, threshold: int | None) -> list:
     """Loose files that make ``member`` count as on disk, with their paths."""
-    base = """SELECT f.size, f.mtime_ns, f.dir, f.name, r.path AS root_path FROM files f JOIN roots r ON r.id = f.root_id
+    base = """SELECT f.id, f.size, f.mtime_ns, f.dir, f.name, r.path AS root_path FROM files f JOIN roots r ON r.id = f.root_id
               WHERE f.container_id = 0 AND f.state = 'present' AND r.enabled = 1 AND """
     if status == "exact":
         return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'blake3' AND value = ?)",
@@ -502,13 +516,19 @@ def _unchanged(r) -> bool:
 
 
 def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, threshold: int | None,
-                     checkpoint=lambda: None, json_only_ok: bool = False) -> str | None:
+                     checkpoint=lambda: None, json_only_ok: bool = False,
+                     exclude: set[int] | frozenset[int] = frozenset()) -> str | None:
     """Checked again just before an archive is removed: the first member that
     has no unchanged copy on disk at ``level``, as a reason, or None when
     every member has one. Each copy is looked at on disk, not only in the
     index: it must still be a regular file with the size and modified time
     of the scan."""
     cov = live_coverage(conn, file_id, threshold if level == "similar" else None)
+    if cov["unstored"]:
+        return (f"{cov['unstored']:,} file{'s' if cov['unstored'] != 1 else ''} inside could not be compared "
+                "(a path that appears twice, or a name the index cannot hold)")
+    if cov["unknown"]:
+        return "it was indexed before repeated paths inside were counted; the next scan reads it again"
     if cov["error"]:
         return "the archive could not be read completely"
     if not cov["members"]:
@@ -520,6 +540,7 @@ def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, thresho
         where = f"{m['dir']}/{m['name']}" if m["dir"] else m["name"]
         if m["status"] not in allowed:
             return f"{where} is not on disk any more"
-        if not any(_unchanged(r) for r in _loose_copies(conn, m, m["status"], threshold)):
+        # ``exclude``: loose files another waiting change will remove (issue #64)
+        if not any(_unchanged(r) for r in _loose_copies(conn, m, m["status"], threshold) if r["id"] not in exclude):
             return f"{where}: its copy on disk changed or is gone"
     return None

@@ -356,6 +356,27 @@ def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
     return members
 
 
+def zip_repeated_names(path: str) -> int:
+    """How many files in a zip share a path with an earlier one, from its
+    central directory alone (quick even for a 50 GB zip: nothing is
+    decompressed). The index holds one row per path, so these were never
+    compared (issue #65)."""
+    if archive_kind(os.path.basename(path)) != "zip":
+        raise ValueError(f"not a zip: {path}")
+    fd = _open(path)
+    seen: set[str] = set()
+    repeated = 0
+    with os.fdopen(fd, "rb") as f, zipfile.ZipFile(f) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = readable(info.filename.lstrip("/"))
+            if name in seen:
+                repeated += 1
+            seen.add(name)
+    return repeated
+
+
 def read_member_bytes(path: str, member: str, limit: int = MAX_IMAGE_BYTES) -> bytes:
     """Bytes of one zip member, for thumbnails. Other formats would need a
     full sequential read, so they are not supported here."""
