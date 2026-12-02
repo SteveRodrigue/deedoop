@@ -242,8 +242,9 @@ def test_eta_comes_from_the_time_so_far_not_the_live_speed():
     v = progress_view({**live, "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 5}}}, 0)
     assert v["rough"] and v["eta"] == "about " + fmt_seconds(60 * 995 / 5) + " left"
     assert progress_view({**live, "disks": {"disk1": {"todo_bytes": 10000, "done_bytes": 5}}}, 0)["eta"] == ""
-    # Finished work leaves no ETA.
-    assert progress_view({**live, "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 1000}}}, 0)["eta"] == ""
+    # Every byte counted while the phase still runs: "finishing", never "about 0 s left" or 100%.
+    v = progress_view({**live, "disks": {"disk1": {"todo_bytes": 1000, "done_bytes": 1000}}}, 0)
+    assert (v["eta"], v["pct"]) == ("finishing", 99.9)
 
 
 def test_per_disk_and_scan_etas_use_the_time_so_far(monkeypatch):

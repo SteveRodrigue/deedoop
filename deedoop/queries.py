@@ -917,7 +917,7 @@ def archive_parts(conn: sqlite3.Connection, file_id: int) -> list[sqlite3.Row]:
 def archive_members(conn: sqlite3.Connection, parts: list[sqlite3.Row], threshold: int | None = None) -> list[dict]:
     """Every member of the given archives with its status, skipping Takeout
     JSON sidecars and nested archives (their own members are listed)."""
-    from .archive_index import member_status_sql
+    from .archive_index import LEAF_MEMBERS_OF_TOP, member_status_sql
 
     sql = member_status_sql(":top", threshold)
     out = []
@@ -935,9 +935,8 @@ def archive_members(conn: sqlite3.Connection, parts: list[sqlite3.Row], threshol
                 LEFT JOIN sidecar_json sj2 ON sj2.file_id = sc.json_file_id
                 LEFT JOIN files c1 ON c1.id = m.container_id
                 LEFT JOIN files c2 ON c2.id = c1.container_id
-                WHERE (m.container_id = :top OR m.container_id IN (SELECT id FROM files WHERE container_id = :top))
+                WHERE {LEAF_MEMBERS_OF_TOP}
                   AND sj.file_id IS NULL AND NOT (m.ext = 'json' AND m.size < 65536)
-                  AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id)
                 ORDER BY m.dir, m.name""",
             {"top": p["file_id"]},
         ):

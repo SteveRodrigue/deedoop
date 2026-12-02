@@ -533,8 +533,10 @@ def create_archive_removal(conn: sqlite3.Connection, mnt: Path, mode: str, level
 
 def _set_members_state(conn, archive_id: int, state: str) -> None:
     """An archive's members (and those of archives inside it) follow it."""
-    conn.execute("UPDATE files SET state = ? WHERE container_id = ? OR container_id IN "
-                 "(SELECT id FROM files WHERE container_id = ?)", (state, archive_id, archive_id))
+    # "container_id != 0" lets SQLite use the members-only index (else a full table read).
+    conn.execute("UPDATE files SET state = ? WHERE container_id != 0 AND container_id IN "
+                 "(SELECT ? UNION ALL SELECT id FROM files WHERE container_id = ? AND container_id != 0)",
+                 (state, archive_id, archive_id))
 
 
 def create_move(conn: sqlite3.Connection, mnt: Path, plan_id: int) -> int:
