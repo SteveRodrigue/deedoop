@@ -11,6 +11,28 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.30.3] - 2026-12-02
+
+The database upgrade after an update is much faster on a big index, shows its progress, and picks up where it stopped after a restart. ([#96](https://github.com/SteveRodrigue/deedoop/pull/96))
+
+Changes survive crashes better, and a change no longer slows the whole index down. ([#95](https://github.com/SteveRodrigue/deedoop/pull/95))
+
+### Changed
+
+- The "getting its database ready" page shows the upgrade step (step x of y), a progress bar with the time left for the big steps, and the deedoop version and build at the bottom.
+- The database upgrade uses a bigger page cache.
+- An archive at 100% exact or similar can be removed only once you have kept the photo on disk over each similar photo inside it in Review. Until then the removal screen says which photo still needs a look.
+
+### Fixed
+
+- Upgrading to database version 17 moved every song and video fingerprint in one transaction: on an index on an array disk it took hours, the write-ahead log grew by gigabytes, and a restart started it over. It now moves them in small batches in file order, after dropping the hash index it was rewriting entry by entry (rebuilt at the end over the much smaller rest), and a restart carries on after the last batch.
+- Version 16's Review sort keys are filled in batches too, and a restart in the middle no longer fails on columns already added.
+- Before moving the fingerprints, deedoop checks the free space next to the index and warns on the page and in the log when it looks short.
+- A change whose process died (out of memory, say) no longer stays "running" for ever: it is marked failed, with Undo for whatever it had already done.
+- A power cut or crash between moving a file and writing it down no longer leaves the file stranded in the quarantine. Every file is written down as "in progress" before it is touched, and the next run, Undo or purge looks on disk and records what really happened.
+- After a change or an Undo, deedoop rebuilds only the duplicate groups and archive percentages the changed files belong to, instead of all of them.
+- Working out archive percentages no longer holds the index's write lock while it reads, so pages and scans don't wait for it.
+
 ## [0.30.2] - 2026-12-02
 
 Two ways to lose every copy of a file are closed: a change waiting in the queue now keeps the copy it counts on, and an archive with files inside that were never compared is no longer shown as fully on disk. ([#94](https://github.com/SteveRodrigue/deedoop/pull/94))
