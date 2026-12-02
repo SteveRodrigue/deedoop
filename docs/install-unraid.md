@@ -265,11 +265,14 @@ The first start after an update, or after the container stopped in the middle
 of a scan, can take a while on a big index: deedoop may need to upgrade its
 database or fold a large write-ahead log back into it, which means writing
 several GB to the appdata disk. Meanwhile the web UI shows a **getting its
-database ready** page that reloads by itself and says what it is doing, and the
-container log shows each step. If the database cannot be opened, the page says
-why and what to do. Leave it running and **do not
-restart the container**: the work would start over. A scan that was running
-carries on from its phase once deedoop is ready.
+database ready** page that reloads by itself and says what it is doing (step x
+of y, a progress bar and the time left for the big steps, and the deedoop version
+at the bottom), and the container log shows each step. If little space is free
+next to the index, the page warns before the big steps start. If the database
+cannot be opened, the page says why and what to do. Leave it running if you can:
+the biggest steps work in batches and pick up where they stopped after a
+restart, but a step that was half-way through a batch redoes that batch. A scan
+that was running carries on from its phase once deedoop is ready.
 
 Each version is also tagged (`ghcr.io/steverodrigue/deedoop:0.10.0`, …). To stay
 on one, or to roll back, change **Repository** in the template to that tag.

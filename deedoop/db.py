@@ -11,15 +11,197 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import review_sort
 
-MIGRATIONS: list[str] = [
+# -- upgrades that run in batches ---------------------------------------------
+# A step that rewrites much of a big index (millions of rows, gigabytes of song
+# fingerprints) used to run as one transaction: on an array disk it took hours,
+# the write-ahead log grew by gigabytes, the waiting page showed no progress, and
+# a restart threw everything away (v0.30.1, found live on ~2.6M files). Such a
+# step is a Batched: a setup that is safe to run again, then batches that each
+# commit and can stop at any point, then a last transaction that also sets the
+# version. A restart in the middle picks up where the last batch stopped.
+
+
+@dataclass
+class Progress:
+    """What the upgrade is doing, for the waiting page (web/startup.py)."""
+
+    step: int = 0          # 1-based step of this upgrade
+    steps: int = 0         # steps this upgrade runs
+    version: int = 0       # the database version the step brings it to
+    label: str = ""
+    unit: str = ""         # what done and total count, e.g. "files"
+    done: int = 0          # work done in this step, out of total (0: no count)
+    total: int = 0
+    started: float = 0.0   # time.monotonic() when the step's batches started
+    warning: str = ""      # e.g. little free space
+
+    @property
+    def active(self) -> bool:
+        return self.steps > 0
+
+    def reset(self) -> None:
+        self.__dict__.update(Progress().__dict__)
+
+    def percent(self) -> float | None:
+        return min(100.0, 100.0 * self.done / self.total) if self.total > 0 else None
+
+
+PROGRESS = Progress()
+
+
+@dataclass(frozen=True)
+class Batched:
+    name: str
+    label: str
+    setup: str | Callable[[sqlite3.Connection], None]   # safe to run again, one transaction
+    batches: Callable[[sqlite3.Connection, logging.Logger], None]
+    after: str                                           # with the version, one transaction
+    unit: str = ""                                       # what its progress counts
+
+
+# Ids per batch. A fingerprint is ~8 KB on disk (its row and an overflow page),
+# so a batch writes a few tens of MB at most and the log is folded in after it.
+FINGERPRINT_BATCH_IDS = 4000
+PAIR_BATCH_IDS = 20000
+
+
+def _batch_ranges(lo: int, hi: int, step: int):
+    """(after, upto] ranges from ``lo`` to ``hi``, ``step`` ids each."""
+    while lo < hi:
+        yield lo, min(hi, lo + step)
+        lo += step
+
+
+def _report(log: logging.Logger, done: int, total: int, last: list[int]) -> None:
+    """Keep PROGRESS up to date and log every 10%, for the container log."""
+    PROGRESS.done, PROGRESS.total = done, total
+    pct = PROGRESS.percent()
+    if pct is not None and int(pct // 10) > last[0]:
+        last[0] = int(pct // 10)
+        log.warning("%s: %d%% (%s of %s)", PROGRESS.label, int(pct), f"{done:,}", f"{total:,}")
+
+
+def _sort_columns(conn: sqlite3.Connection) -> None:
+    for table in ("similar_pairs", "media_pairs"):
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col, typ in (("sort_size", "INTEGER"), ("sort_name", "TEXT"), ("sort_folder", "TEXT"), ("sort_date", "TEXT")):
+            if col not in have:  # a restart in the middle already added it
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+
+
+def _fill_sort_keys(conn: sqlite3.Connection, log: logging.Logger) -> None:
+    """The Review sort keys, by ranges of the left file's id (the primary key's
+    order). Pairs filled before a restart are skipped (sort_size is set)."""
+    jobs = []
+    for table, fill in (("similar_pairs", review_sort.FILL_SIMILAR), ("media_pairs", review_sort.FILL_MEDIA)):
+        lo, hi = conn.execute(f"SELECT MIN(a), MAX(a) FROM {table}").fetchone()
+        if hi is not None:
+            jobs.append((table, fill, lo - 1, hi))
+    total, done, last = sum(hi - lo for _, _, lo, hi in jobs), 0, [-1]
+    for table, fill, lo, hi in jobs:
+        sql = fill + f" AND {table}.a > ? AND {table}.a <= ? AND {table}.sort_size IS NULL"
+        for after, upto in _batch_ranges(lo, hi, PAIR_BATCH_IDS):
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(sql, (after, upto))
+            conn.execute("COMMIT")
+            done += upto - after
+            _report(log, done, total, last)
+
+
+def _move_fingerprints(conn: sqlite3.Connection, log: logging.Logger) -> None:
+    """Copy song and video fingerprints from hashes to fingerprints and delete
+    them from hashes, a range of file ids per transaction, in the primary key's
+    order: the rows come off the disk in order, are appended to fingerprints in
+    order, and their pages are still cached when they are deleted. The setup
+    dropped hashes_kind_value, so deleting them touches nothing else.
+
+    A restart in the middle starts after the last file id already moved: each
+    batch's copy and delete commit together."""
+    start = conn.execute("SELECT COALESCE(MAX(file_id), 0) FROM fingerprints").fetchone()[0]
+    end = conn.execute("SELECT COALESCE(MAX(file_id), 0) FROM hashes").fetchone()[0]
+    first = start
+    PROGRESS.done, PROGRESS.total = 0, max(0, end - first)
+    if end <= start:
+        return
+    if start:
+        log.warning("Picking up the fingerprint move where it stopped (file id %d of %d)", start, end)
+    copy = ("INSERT OR IGNORE INTO fingerprints(file_id, kind, value) SELECT file_id, kind, value FROM hashes "
+            "WHERE file_id > ? AND file_id <= ? AND kind IN ('afp', 'vfp')")
+    drop = "DELETE FROM hashes WHERE file_id > ? AND file_id <= ? AND kind IN ('afp', 'vfp')"
+    last = [-1]
+    for after, upto in _batch_ranges(start, end, FINGERPRINT_BATCH_IDS):
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(copy, (after, upto))
+        conn.execute(drop, (after, upto))
+        conn.execute("COMMIT")
+        _report(log, upto - first, end - first, last)
+
+
+def free_space_needed(path: Path | str) -> int:
+    """Bytes the fingerprint move needs free next to the index: the rebuilt
+    hashes_kind_value index (a fifth of the file at most, once the fingerprints
+    are out of hashes) and a few batches of write-ahead log. Freed pages are
+    reused, so the fingerprints themselves need no extra room."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = 0
+    return size // 5 + (512 << 20)
+
+
+def free_space(path: Path | str) -> int | None:
+    try:
+        st = os.statvfs(Path(path).parent)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize
+
+
+def _check_free_space(path: Path | str, log: logging.Logger) -> None:
+    need, free = free_space_needed(path), free_space(path)
+    if free is not None and free < need:
+        PROGRESS.warning = (f"Only {free / 1e9:.1f} GB is free next to the index; this step may need about "
+                            f"{need / 1e9:.1f} GB. If the disk fills up, the upgrade stops without losing what "
+                            "it has done: free some space and restart the container to carry on.")
+        log.warning("%s", PROGRESS.warning)
+
+
+def _run_batched(conn: sqlite3.Connection, path: Path | str, m: Batched, version: int, log: logging.Logger) -> None:
+    if m.name == "fingerprints" and PROGRESS.active:
+        _check_free_space(path, log)
+    conn.execute("BEGIN IMMEDIATE")
+    if isinstance(m.setup, str):
+        for stmt in _split(m.setup):
+            conn.execute(stmt)
+    else:
+        m.setup(conn)
+    conn.execute("COMMIT")
+    PROGRESS.started = time.monotonic()
+    m.batches(conn, log)
+    PROGRESS.done, PROGRESS.total, PROGRESS.unit = 0, 0, ""
+    PROGRESS.label = {"fingerprints": "Rebuilding the hash index",
+                      "review_sort": "Building the Review sort indexes"}.get(m.name, m.label)
+    if PROGRESS.active:
+        log.warning("%s", PROGRESS.label)
+    conn.execute("BEGIN IMMEDIATE")
+    for stmt in _split(m.after):
+        conn.execute(stmt)
+    conn.execute(f"PRAGMA user_version={version}")
+    conn.execute("COMMIT")
+
+
+MIGRATIONS: list[str | Batched] = [
     # v1: milestone 1
     """
     CREATE TABLE roots (
@@ -477,17 +659,9 @@ MIGRATIONS: list[str] = [
     """,
     # Review sorting: each pair carries its sort keys, read in order from an
     # index so the next pair comes at once in any order (review_sort.py).
-    """
-    ALTER TABLE similar_pairs ADD COLUMN sort_size INTEGER;   -- the larger file
-    ALTER TABLE similar_pairs ADD COLUMN sort_name TEXT;      -- left file's name
-    ALTER TABLE similar_pairs ADD COLUMN sort_folder TEXT;    -- left file's folder
-    ALTER TABLE similar_pairs ADD COLUMN sort_date TEXT;      -- left file's date taken, else modified
-    ALTER TABLE media_pairs ADD COLUMN sort_size INTEGER;
-    ALTER TABLE media_pairs ADD COLUMN sort_name TEXT;
-    ALTER TABLE media_pairs ADD COLUMN sort_folder TEXT;
-    ALTER TABLE media_pairs ADD COLUMN sort_date TEXT;
-    """ + review_sort.FILL_SIMILAR + ";\n" + review_sort.FILL_MEDIA + ";\n"
-    + review_sort.index_sql("similar_pairs") + review_sort.index_sql("media_pairs"),
+    # Filled in batches (see _fill_sort_keys).
+    Batched("review_sort", "Working out the Review sort keys of each pair", _sort_columns, _fill_sort_keys,
+            review_sort.index_sql("similar_pairs") + review_sort.index_sql("media_pairs")),
     # Dropping files that are no longer on disk (prune.py) and a smaller index.
     # The archive triggers looked for members with "container_id = <id>", which
     # cannot use the members-only index files_container: every changed, gone or
@@ -496,7 +670,7 @@ MIGRATIONS: list[str] = [
     # Song and video fingerprints (4 KB a song) move out of hashes: there they
     # were copied a second time into hashes_kind_value, an index no query ever
     # reads them through, and made up about 80% of a music library's index.
-    """
+    Batched("fingerprints", "Moving song and video fingerprints to their own table", """
     DROP TRIGGER IF EXISTS files_changed_archive;
     CREATE TRIGGER files_changed_archive AFTER UPDATE OF size, mtime_ns, inode ON files
     BEGIN
@@ -523,16 +697,16 @@ MIGRATIONS: list[str] = [
         kind     TEXT NOT NULL,           -- afp (song) or vfp (video)
         value    BLOB NOT NULL
     );
-    INSERT OR IGNORE INTO fingerprints(file_id, kind, value)
-        SELECT file_id, kind, value FROM hashes WHERE kind IN ('afp', 'vfp');
-    DELETE FROM hashes WHERE kind IN ('afp', 'vfp');
     -- a file whose content changed loses its fingerprint, like its hashes
     DROP TRIGGER IF EXISTS files_changed_fingerprint;
     CREATE TRIGGER files_changed_fingerprint AFTER UPDATE OF size, mtime_ns, inode ON files
     BEGIN
         DELETE FROM fingerprints WHERE file_id = NEW.id;
     END;
-    """,
+    -- Rebuilt at the end over what is left: deleting 4 KB entries one by one
+    -- from it was most of the time this step took (see _move_fingerprints).
+    DROP INDEX IF EXISTS hashes_kind_value;
+    """, _move_fingerprints, "CREATE INDEX IF NOT EXISTS hashes_kind_value ON hashes(kind, value);", "files"),
     # Members of an archive that the index could not hold (a path that appears
     # twice, as in an appended tar, or a name SQLite refuses) were left out of
     # its coverage, so an archive could show 100% while a file inside was found
@@ -751,9 +925,10 @@ def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: i
 
 def init(path: Path | str, log: logging.Logger | None = None) -> None:
     """Create or upgrade the database. On a big index after an upgrade this can
-    take minutes (a large write-ahead log to fold in, new indexes to build), so
-    ``serve`` runs it while the web UI already answers with a waiting page, and
-    each slow step is logged."""
+    take minutes, hours for the biggest steps on an array disk (a large
+    write-ahead log to fold in, new indexes to build, rows to move), so ``serve``
+    runs it while the web UI already answers with a waiting page that shows
+    :data:`PROGRESS`, and each slow step is logged."""
     log = log or logging.getLogger("deedoop.db")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     wal = Path(str(path) + "-wal")
@@ -762,6 +937,9 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
     except OSError:
         wal_size = 0
     conn = connect(path)
+    # The upgrade reads and writes much more than a page does: a bigger cache
+    # saves reading the same pages from the disk again.
+    conn.execute(f"PRAGMA cache_size=-{UPGRADE_CACHE_KIB}")
     try:
         if wal_size > WAL_SIZE_LIMIT:
             started = time.monotonic()
@@ -771,19 +949,35 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
             log.warning("Write-ahead log folded in after %.0f s", time.monotonic() - started)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version and version < len(MIGRATIONS):
-            log.warning("Upgrading the database from version %d to %d; on a big index this can take a few "
-                        "minutes.", version, len(MIGRATIONS))
+            log.warning("Upgrading the database from version %d to %d; on a big index this can take a while.",
+                        version, len(MIGRATIONS))
+            PROGRESS.steps = len(MIGRATIONS) - version
         for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
             started = time.monotonic()
-            conn.execute("BEGIN")
-            for stmt in _split(script):
-                conn.execute(stmt)
-            conn.execute(f"PRAGMA user_version={i}")
-            conn.execute("COMMIT")
+            if version:
+                PROGRESS.step, PROGRESS.version, PROGRESS.done, PROGRESS.total = i - version, i, 0, 0
+                PROGRESS.label = script.label if isinstance(script, Batched) else "Upgrading the database"
+                PROGRESS.unit = script.unit if isinstance(script, Batched) else ""
+                PROGRESS.started = started
+                log.warning("Database version %d: %s", i, PROGRESS.label)
+            if isinstance(script, Batched):
+                _run_batched(conn, path, script, i, log)
+            else:
+                conn.execute("BEGIN")
+                for stmt in _split(script):
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version={i}")
+                conn.execute("COMMIT")
             if version and time.monotonic() - started > 5:
                 log.warning("Database version %d done in %.0f s", i, time.monotonic() - started)
+        if version and version < len(MIGRATIONS):
+            shrink_wal(conn, wait_ms=1000)
     finally:
         conn.close()
+        PROGRESS.reset()
+
+
+UPGRADE_CACHE_KIB = 256 * 1024
 
 
 def _split(script: str) -> list[str]:
