@@ -11,6 +11,16 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.30.1] - 2026-12-02
+
+Opening archives no longer sits at "100%, about 0 s left" for minutes per archive, and no longer locks other disks out of the index while it saves. ([#63](https://github.com/SteveRodrigue/deedoop/pull/63))
+
+### Fixed
+
+- Saving an archive's contents read the whole files table first (once per archive, while holding the index's write lock). On a 2.6M-file index on the array that took over 10 minutes per archive, kept the disk at 100% and made other disks fail with "database is locked". It now uses the archive-members index, and so do the archive coverage, the archive page and archive removals.
+- Progress for a running phase rounds down and stops at 99.9%, and the time left says "finishing" when everything is counted but the phase is still at work, never "about 0 s left".
+- A disk shows "saving to the index" while an archive it has read goes into the index.
+
 ## [0.30.0] - 2026-12-02
 
 Files deleted from your server now leave the index for good, and the index gets smaller by itself while nothing is running. ([#62](https://github.com/SteveRodrigue/deedoop/pull/62))
