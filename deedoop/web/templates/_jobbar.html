@@ -2,8 +2,10 @@
 <div id="jobbar" class="jobbar{% if not jobbar and not restart_notices %} idle{% endif %}" role="status" aria-live="polite"
      {% if jobbar %}hx-get="/partials/jobbar" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
 {% if jobbar %}{% set pv = jobbar.pv %}
-  <span class="pill {{ 'warn' if jobbar.paused else 'ok' }}">{% if jobbar.running and not jobbar.paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ "paused" if jobbar.paused else "running" if jobbar.running else "queued" }}</span>
+  {% set waits = parity.held or (not jobbar.running and parity.holding) %}
+  <span class="pill {{ 'warn' if jobbar.paused or waits else 'ok' }}">{% if jobbar.running and not jobbar.paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ ("paused" if jobbar.running else "waiting") if waits else "paused" if jobbar.paused else "running" if jobbar.running else "queued" }}</span>
   <strong>{{ jobbar.name }} #{{ jobbar.id }}</strong>
+  {% if waits %}<span class="muted">until Unraid's {{ parity.op.label | lower }} ends{% if parity.op.pct is not none %} ({{ parity.op.pct }}%){% endif %}</span>{% endif %}
   {% if pv.per_disk and pv.phase_hi != pv.phase_no %}<span>Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}</span>
   {% elif pv.phase_no %}<span>Phase {{ pv.phase_no }} of {{ pv.phase_count }}: {{ pv.phase_name }}</span>{% elif pv.phase_name %}<span>{{ pv.phase_name }}</span>{% endif %}
   {% if pv.per_disk and pv.busy > 1 %}<span class="muted">{{ pv.busy }} disks working</span>{% endif %}

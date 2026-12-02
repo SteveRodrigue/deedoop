@@ -941,3 +941,17 @@ def test_sc2_a_move_without_hardlinks_never_overwrites(tmp_path, monkeypatch):
     monkeypatch.setattr(safepath.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no")))
     safepath.rename_noclobber(str(src), str(dst))  # no race: it moves
     assert dst.read_bytes() == b"original" and not src.exists()
+
+
+def test_sc8_unraid_var_ini_keeps_only_the_resync_fields(tmp_path, monkeypatch):
+    # var.ini also holds the Unraid web UI's CSRF token: deedoop drops every line but
+    # the four mdResync fields as it reads, so nothing else can reach a page or a log.
+    from deedoop import parity
+
+    f = tmp_path / "var.ini"
+    f.write_text('csrf_token="SECRET0123456789"\nNAME="Tower"\nmdResync="10"\nmdResyncPos="5"\n'
+                 'mdResyncSize="10"\nmdResyncAction="check P"\n')
+    monkeypatch.setenv("DEEDOOP_UNRAID_VAR", str(f))
+    assert set(parity.parse(f.read_text())) == set(parity.FIELDS)
+    state = parity.read()
+    assert state.running and "SECRET" not in repr(state)

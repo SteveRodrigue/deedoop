@@ -304,6 +304,12 @@ def prepare(work: Path):
                             "bench_hint_dismissed": True})
     finally:
         c.close()
+    # A connected Unraid with no parity check running (parity.py), so the README
+    # shots don't carry the "can't see the array status" warning.
+    varini = work / "emhttp" / "var.ini"
+    varini.parent.mkdir()
+    varini.write_text('mdResync="0"\nmdResyncPos="0"\nmdResyncAction="check P"\n')
+    os.environ["DEEDOOP_UNRAID_VAR"] = str(varini)
     client = make_client(cfg)
     client.post("/scan/start")
     wait_idle(client)
@@ -412,6 +418,28 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("changes-no-copy-kept-phone.png", "/changes", "dark", PHONE, scale=2, mobile=True,
                  scroll_to="#no-copy-kept")
             client.post("/marks/clear", data={"everything": "1"})
+            # Unraid's parity check: Setup before var.ini is mounted, then a scan waiting for the check.
+            worker = client.app.state.worker
+            varini = work / "emhttp" / "var.ini"
+            os.environ["DEEDOOP_UNRAID_VAR"] = str(work / "not-mounted" / "var.ini")
+            worker._check_parity()
+            snap("setup-parity-missing-light.png", "/setup", "light", scroll_to="#parity")
+            snap("parity-missing-dashboard-light.png", "/", "light")
+            snap("parity-missing-dashboard-dark.png", "/", "dark")
+            snap("parity-missing-dashboard-phone.png", "/", "light", PHONE, scale=2, mobile=True)
+            os.environ["DEEDOOP_UNRAID_VAR"] = str(varini)
+            varini.write_text('mdResync="1953514552"\nmdResyncPos="815067104"\nmdResyncSize="1953514552"\n'
+                              'mdResyncAction="check P"\n')
+            worker._check_parity()
+            client.post("/scan/start")
+            snap("parity-dashboard-light.png", "/", "light")
+            snap("parity-dashboard-dark.png", "/", "dark")
+            snap("parity-dashboard-phone.png", "/", "dark", PHONE, scale=2, mobile=True)
+            snap("parity-jobbar-light.png", "/duplicates", "light")
+            snap("setup-parity-dark.png", "/setup", "dark", scroll_to="#parity")
+            varini.write_text('mdResync="0"\nmdResyncPos="0"\nmdResyncAction="check P"\n')
+            worker._check_parity()
+            wait_idle(client)
             # Gentle's busy target and the benchmark proposal it gives (a made-up 4-disk result).
             import json
             import time

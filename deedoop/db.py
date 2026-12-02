@@ -815,6 +815,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # After a restart (an update, a reboot, a crash) a job that was running waits
     # for Resume on the Dashboard. True: it carries on by itself (restarts.py).
     "resume_after_restart": False,
+    # Jobs wait while Unraid runs a parity check, sync, rebuild or disk clear, and
+    # carry on when it ends (parity.py). Needs /var/local/emhttp mounted read-only.
+    "pause_for_parity": True,
     "schedule_enabled": False,
     "schedule_start": "01:00",
     "schedule_end": "07:00",

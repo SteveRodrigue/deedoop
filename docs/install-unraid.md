@@ -85,6 +85,7 @@ terminal: copy [`unraid/deedoop.xml`](../unraid/deedoop.xml) through the
 | Web UI port | `8080` | Port of the web UI on the server |
 | Disks and shares | `/mnt` → `/mnt`, **Read Only - Slave** | What deedoop can see. Read-only means it cannot change a file, whatever happens in the app. To allow changes in some folders, see [Let deedoop change files](#let-deedoop-change-files) |
 | Appdata | `/mnt/user/appdata/deedoop` → `/config` | The index database and, with HTTPS, the `tls` folder. Keep it on the cache pool |
+| Unraid array status | `/var/local/emhttp` → `/var/local/emhttp`, **Read Only** | Optional. Lets deedoop pause while Unraid checks or rebuilds parity; see [Parity checks](#parity-checks) |
 | Admin password (first run only) | empty | Creates the `admin` account on first start. Ignored afterwards |
 | HTTPS | `off` | `on` serves HTTPS on the same port |
 | Certificate names (advanced) | empty | Extra names and IPs for the self-signed certificate, like `tower.local,192.168.1.10` |
@@ -182,6 +183,42 @@ it, and the first scan of a big array takes days.
 How much the I/O priority helps depends on each disk's I/O scheduler (on the
 Unraid terminal: `cat /sys/block/sdX/queue/scheduler`). `bfq` honours it fully,
 `mq-deadline` mostly; the read cap works whatever the scheduler.
+
+## Parity checks
+
+A parity check (or a parity sync, a data rebuild, a disk clear) reads every
+disk of the array for hours, like a scan. Running both at once slows both down,
+and each write deedoop makes on the array, to its index or by moving a file,
+also updates parity. So deedoop waits while Unraid works on the array:
+
+- A running scan or change **pauses** when the operation starts and carries on
+  by itself when it ends. A job you start meanwhile waits in the queue. The
+  status bar and the Dashboard say what it waits for and how far Unraid is.
+- When Unraid pauses its own check (its **Pause** button, or the Parity Check
+  Tuning plugin outside its hours), deedoop carries on.
+- **Run anyway** on the Dashboard lets the job share the disks this time.
+- The **benchmark** never runs during such an operation, whatever the setting:
+  its numbers would include Unraid's reads. It can't be started then, and one
+  that is running stops (run it again afterwards).
+- **Setup > Unraid parity checks** turns the waiting off and shows whether
+  deedoop can see the array status.
+
+deedoop learns this from `/var/local/emhttp/var.ini`, where Unraid keeps the
+array state in RAM (reading it never spins up a disk). The template mounts
+**Unraid array status**: `/var/local/emhttp` to the same path, **Read Only**.
+If your container was created before this option existed, add it: **Docker** tab > deedoop >
+**Edit** > **Add another Path, Port, Variable, Label or Device**, Config Type
+**Path**, Container Path and Host Path `/var/local/emhttp`, Access Mode
+**Read Only**, then **Apply**. Without it deedoop can't tell whether a parity check is
+running and never waits: a scan during a check can make both very slow and
+deedoop's pages unresponsive. The Dashboard and Setup show a warning until the
+path is added (or until you untick the option, for example on a server that is
+not Unraid).
+
+That file also holds settings of the Unraid web UI, including its form token.
+deedoop reads only the four `mdResync…` fields that describe the operation and
+drops every other line as it reads; nothing else is stored, logged or shown.
+The folder is mounted read-only, so deedoop cannot change it.
 
 ## Let deedoop change files
 
