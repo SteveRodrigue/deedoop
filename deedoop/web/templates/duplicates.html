@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_toast.html" import toast %}
 {% block title %}Duplicates · deedoop{% endblock %}
-{% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% endblock %}
+{% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
 {% block content %}
 <nav class="tabs" id="method-tabs">
   {% for key, label in methods.items() %}
@@ -105,7 +105,8 @@
   </summary>
   <form id="keep-{{ g.id }}" method="post" action="/marks/group">{% include "_csrf.html" %}<input type="hidden" name="group_id" value="{{ g.id }}">
     <input type="hidden" name="back" value="{{ back }}"></form>
-  <form id="all-{{ g.id }}" method="post" action="/marks/group/{{ g.id }}/all">{% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}"></form>
+  <form id="all-{{ g.id }}" method="post" action="/marks/group/{{ g.id }}/all">{% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}">
+    <input type="hidden" name="files" value="{{ ms | rejectattr('in_archive') | map(attribute='file_id') | join(',') }}"></form>
   <form id="clear-{{ g.id }}" method="post" action="/marks/group/{{ g.id }}/clear">{% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}"></form>
   {% if media_grid %}
   <div class="media-grid">

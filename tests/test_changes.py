@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from pathlib import Path
 
@@ -20,6 +21,12 @@ def run(cfg, aid, fn=changes.run_action):
 def fid(conn, name, dir_like="%"):
     return conn.execute("SELECT id FROM files WHERE name = ? AND dir LIKE ? AND container_id = 0",
                         (name, dir_like)).fetchone()[0]
+
+
+def loose(conn, gid):
+    """The loose copies a Duplicates page lists for a group."""
+    return {r[0] for r in conn.execute("SELECT gm.file_id FROM group_members gm JOIN files f ON f.id = gm.file_id "
+                                       "WHERE gm.group_id = ? AND f.container_id = 0", (gid,))}
 
 
 def exact_groups(conn):
@@ -262,7 +269,7 @@ def test_mark_all_removes_every_copy_and_can_be_undone(unraid, conn, dups):
     m = dups
     allow(conn)
     gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
-    assert changes.mark_group_all(conn, gid) == 2
+    assert changes.mark_group_all(conn, gid, loose(conn, gid)) == 2
     s = changes.marks_summary(conn)
     assert s["files"] == 2 and s["no_keep"] == 2 and s["no_keep_bytes"] == 2 * len(DATA)
     assert all(r["keep_id"] is None and r["ok"] for r in changes.marked(conn))
@@ -279,7 +286,7 @@ def test_mark_all_still_checks_each_file_and_never_hardlinks(unraid, conn, dups)
     m = dups
     allow(conn)
     gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
-    changes.mark_group_all(conn, gid)
+    changes.mark_group_all(conn, gid, loose(conn, gid))
     aid = changes.create_removal(conn, m, "hardlink")
     res = run(unraid, aid)
     assert res.get("skipped") == 2 and not res.get("done")
@@ -287,7 +294,7 @@ def test_mark_all_still_checks_each_file_and_never_hardlinks(unraid, conn, dups)
     assert all("nothing to link to" in i["note"] for i in items)
     assert (m / "disk1/Photos/keep/a.bin").exists() and (m / "disk2/Photos/old/a copy.bin").exists()
     # a file that changed since the scan is left alone, even with no copy kept
-    changes.mark_group_all(conn, gid)
+    changes.mark_group_all(conn, gid, loose(conn, gid))
     write(m / "disk2/Photos/old/a copy.bin", DATA + b"x")
     res = run(unraid, changes.create_removal(conn, m, "quarantine"))
     assert res["done"] == 1 and res["skipped"] == 1
@@ -296,7 +303,7 @@ def test_mark_all_still_checks_each_file_and_never_hardlinks(unraid, conn, dups)
 
 def test_keeping_a_copy_replaces_mark_all(unraid, conn, dups):
     gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
-    changes.mark_group_all(conn, gid)
+    changes.mark_group_all(conn, gid, loose(conn, gid))
     keep = fid(conn, "a.bin")
     assert changes.mark_group(conn, gid, keep) == 1
     (r,) = changes.marked(conn)
@@ -320,7 +327,14 @@ def test_mark_all_pages(unraid, conn, dups):
     with make_client(unraid) as client:
         assert "Mark all for removal" in client.get("/duplicates").text
         gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
-        r = client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates"})
+        page = client.get("/duplicates").text
+        files = re.search(rf'id="all-{gid}".*?name="files" value="([0-9,]*)"', page, re.S).group(1)
+        assert {int(x) for x in files.split(",")} == loose(conn, gid)
+        # issue #75: a group id that now names other copies marks nothing
+        r = client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates", "files": "1,2,999"})
+        assert "This group changed" in r.text and not changes.marked(conn)
+        assert client.post(f"/marks/group/{gid}/all", data={"files": "1;x"}).status_code == 422
+        r = client.post(f"/marks/group/{gid}/all", data={"back": "/duplicates", "files": files})
         assert "2 marked for removal; no copy will be kept" in r.text and "no copy kept" in r.text
         r = client.get("/changes")
         assert "No copy will be kept of 2 files" in r.text and r.text.count("every copy is marked") == 2
@@ -558,3 +572,51 @@ def test_coverage_reads_outside_the_write_transaction(unraid, conn, dups):
     inside = [s for s in trace[begin + 1:end]]
     assert inside and all(s.lstrip().startswith("UPDATE archives") for s in inside), inside
     assert any("SELECT m.size" in s for s in trace[:begin])
+
+
+# -- issue #83: a container stop in the middle of a change ------------------------------
+
+
+def test_a_change_cut_short_by_a_restart_and_dismissed_can_still_be_undone(unraid, conn, dups):
+    from deedoop import restarts
+
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    it = _interrupted(conn, aid)
+    conn.execute("UPDATE jobs SET state = 'running', started_at = 1 WHERE type = 'action'")
+    Path(it["dst_path"]).parent.mkdir(parents=True)
+    os.rename(it["src_path"], it["dst_path"])  # moved, then the container was stopped
+    restarts.begin(conn, unraid.config_dir)
+    [n] = restarts.open_notices(conn)
+    restarts.dismiss(conn, n["id"])
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "stopped" and a["can_undo"]
+    run(unraid, aid, changes.run_undo)
+    assert Path(it["src_path"]).read_bytes() == DATA
+
+
+# -- issue #70: a file Undo could not put back is never purged by itself ------------------
+
+
+def test_a_failed_undo_keeps_its_file_out_of_the_automatic_purge(unraid, conn, dups):
+    from tests.test_web import make_client
+
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    run(unraid, aid)
+    src = Path(changes.action_items(conn, aid)[0][0]["src_path"])
+    write(src, b"a new file at the old path")
+    run(unraid, aid, changes.run_undo)
+    conn.execute("UPDATE actions SET finished_at = 1")  # long ago
+    assert changes.enqueue_due_purges(conn, 30) == 0
+    assert changes.get_action(conn, aid)["undo_failed"] == 1
+    with make_client(unraid) as client:
+        assert "could not be put back by Undo" in client.get(f"/changes/{aid}").text
+        assert "undo failed" in client.get("/changes").text
+    src.unlink()  # the way is clear: Undo works, and nothing is left to purge
+    run(unraid, aid, changes.run_undo)
+    assert src.read_bytes() == DATA and changes.enqueue_due_purges(conn, 30) == 0

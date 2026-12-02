@@ -833,7 +833,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.get("/duplicates", response_class=HTMLResponse)
     def duplicates(request: Request, method: str = "exact", category: str = "", q: str = "", min_mb: MinMb = 0,
-                   disk: str = "", group: int = 0, archives: str = "", page: Page = 1, msg: str = ""):
+                   disk: str = "", group: int = 0, archives: str = "", page: Page = 1, msg: str = "", error: str = ""):
         method = method if method in queries.METHODS else "exact"
         flt = queries.GroupFilter(method=method, category=category, q=q, min_size=int(min_mb * 1e6), disk=disk,
                                   group=group, archives=bool(archives), page=page)
@@ -861,7 +861,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
                           settings=settings, marked=changes.marked_in_groups(c, [g["id"] for g in groups]),
-                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg,
+                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg, error=error,
                           back=str(request.url.path) + ("?" + str(request.url.query) if request.url.query else ""))
         finally:
             c.close()
@@ -1468,10 +1468,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal"), status_code=303)
 
     @app.post("/marks/group/{group_id}/all")
-    def marks_group_all(group_id: int, back: str = Form("")):
+    def marks_group_all(group_id: int, files: Annotated[str, Form(max_length=200_000, pattern=r"^[0-9,]*$")],
+                        back: str = Form("")):
+        shown = {int(x) for x in files.split(",") if x}  # SC7: digits and commas only, bounded
         c = conn()
         try:
-            n = changes.mark_group_all(c, group_id)
+            n = changes.mark_group_all(c, group_id, shown)
+        except changes.GroupChanged as e:
+            return RedirectResponse(_with_msg(_back(back), str(e), "error"), status_code=303)
         finally:
             c.close()
         return RedirectResponse(_with_msg(_back(back), f"{n} marked for removal; no copy will be kept"), status_code=303)

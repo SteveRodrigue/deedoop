@@ -77,6 +77,12 @@ KEEPER_RULES = {
 }
 
 
+# An item Undo could not put back keeps its quarantined file and this note; the
+# automatic purge leaves such a change alone until it is undone or emptied by
+# hand (issue #70).
+UNDO_FAILED = "undo failed: "
+
+
 class ChangeError(RuntimeError):
     pass
 
@@ -183,12 +189,22 @@ def mark_group(conn: sqlite3.Connection, group_id: int, keep_id: int) -> int:
         return _mark(conn, members, keeper, members[0]["method"])
 
 
-def mark_group_all(conn: sqlite3.Connection, group_id: int) -> int:
+class GroupChanged(ChangeError):
+    """The group's copies are not the ones the page showed."""
+
+
+def mark_group_all(conn: sqlite3.Connection, group_id: int, shown: set[int]) -> int:
     """Mark every loose copy in a group for removal, keeping none. Copies inside
-    archives cannot be removed on their own, so they stay."""
+    archives cannot be removed on their own, so they stay.
+
+    ``shown`` is the loose copies the page listed. Group ids are given out again
+    when groups are rebuilt, and nothing here is kept to cross-check, so a page
+    loaded before a rebuild could otherwise mark another group's files: if the
+    copies differ, nothing is marked (issue #75)."""
     members = _members(conn, [group_id]).get(group_id, [])
-    if not members:
-        return 0
+    if {m["id"] for m in members if not m["container_id"]} != shown:
+        raise GroupChanged("This group changed since the page was loaded, so nothing was marked. "
+                           "Look at it again before marking.")
     now = time.time()
     method = members[0]["method"]
     with db.Tx(conn):
@@ -690,8 +706,11 @@ def enqueue_due_purges(conn: sqlite3.Connection, days: int) -> int:
         """SELECT a.id FROM actions a WHERE a.purged_at IS NULL AND a.finished_at < ? AND a.state IN ('done', 'stopped')
            AND EXISTS (SELECT 1 FROM action_items i WHERE i.action_id = a.id AND i.status = 'done'
                        AND (i.quarantine != '' OR (a.kind = 'remove' AND i.dst_path != '')))
+           AND NOT EXISTS (SELECT 1 FROM action_items i WHERE i.action_id = a.id AND i.status = 'done'
+                           AND substr(i.note, 1, ?) = ?)
            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.state IN ('queued', 'running') AND j.type = 'purge'
-                           AND json_extract(j.params, '$.action_id') = a.id)""", (cutoff,)).fetchall()
+                           AND json_extract(j.params, '$.action_id') = a.id)""",
+        (cutoff, len(UNDO_FAILED), UNDO_FAILED)).fetchall()
     with db.Tx(conn):
         for r in due:
             _enqueue(conn, r["id"], "purge")
@@ -710,6 +729,8 @@ def _action_row(conn, r) -> dict:
         (a["id"], a["kind"])).fetchone()
     a["quarantined"], a["quarantined_bytes"] = q[0], q[1]
     a["total"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ?", (a["id"],)).fetchone()[0]
+    a["undo_failed"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done' "
+                                    "AND substr(note, 1, ?) = ?", (a["id"], len(UNDO_FAILED), UNDO_FAILED)).fetchone()[0]
     a["done_bytes"] = conn.execute("SELECT COALESCE(SUM(size), 0) FROM action_items WHERE action_id = ? "
                                    "AND status IN ('done', 'purged')", (a["id"],)).fetchone()[0]
     has_done = conn.execute("SELECT 1 FROM action_items WHERE action_id = ? AND status IN ('done', 'running') LIMIT 1",
@@ -1404,7 +1425,7 @@ def run_undo(ctx: RunContext) -> dict:
                 except (Skip, OSError) as e:
                     failed += 1
                     conn.execute("UPDATE action_items SET note = ? WHERE action_id = ? AND seq = ?",
-                                 (f"undo failed: {e}", a["id"], it["seq"]))
+                                 (f"{UNDO_FAILED}{e}", a["id"], it["seq"]))
                     continue
                 undone += 1
                 with db.Tx(conn):

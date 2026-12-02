@@ -199,6 +199,39 @@ def test_security_headers(unraid):
         assert big.status_code == 413
 
 
+def test_sc7_a_chunked_body_is_cut_off_at_the_limit_too(unraid):
+    """Issue #87: a body sent in chunks has no Content-Length, so it is counted
+    as it arrives, and the rest is never read."""
+    import asyncio
+
+    from deedoop.web import security
+
+    with make_client(unraid, signed_in=False) as client:
+        r = client.post("/login", content=(b"x" * 65536 for _ in range(64)),  # 4 MB, no length up front
+                        headers={"content-type": "application/x-www-form-urlencoded"})
+        assert r.status_code == 413 and "content-length" not in {k.lower() for k in r.request.headers}
+
+    async def reads_everything(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    pulled, sent = [], []
+
+    async def receive():
+        pulled.append(1)
+        return {"type": "http.request", "body": b"x" * 65536, "more_body": len(pulled) < 1000}
+
+    async def send(msg):
+        sent.append(msg)
+
+    asyncio.run(security.SecurityHeaders(reads_everything, "default-src 'none'")(
+        {"type": "http", "headers": []}, receive, send))
+    assert sent[0]["status"] == 413 and len(sent) == 2
+    assert len(pulled) <= security.MAX_BODY // 65536 + 1  # stopped at 1 MB, not 64 MB
+
+
 def test_allowed_host_names(unraid):
     _set(unraid, allowed_hosts=["tower.local"])
     with make_client(unraid, signed_in=False) as client:
