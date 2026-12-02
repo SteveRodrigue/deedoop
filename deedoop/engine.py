@@ -159,7 +159,10 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
     still end the whole queue.
     """
     ctx, st, settings, disks = scan.ctx, scan.ctx.status, scan.settings, scan.disks
-    rate = pace.limit_bytes(settings)
+    # One folder per disk tells pace which drive to watch for the busy target.
+    folders = {r["disk"]: r["path"] for r in scan.conn.execute(
+        "SELECT disk, path FROM roots WHERE enabled = 1 ORDER BY path DESC")}
+    told: set[str] = set()
     order = {d: i for i, d in enumerate(disks)}
     plan = [s.phase for s in steps]
     pending: dict[str, list[int]] = {d: list(range(len(steps))) for d in disks}
@@ -240,7 +243,12 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
         size = f", {fmt_bytes(todo_bytes)}" if byte_phase else ""
         extra = "; catch-up for files that match files found on other disks since" if catch_up else ""
         st.log("info", f"{disk}: {phase_name(step.phase)} ({len(rows):,} {what}{size}{extra})")
-        with pace.limited(rate):  # gentle: this disk's reads are capped (see pace.py)
+        with pace.for_disk(settings, folders.get(disk)) as limit:  # gentle: see pace.py
+            if disk not in told and pace.busy_target(settings):
+                told.add(disk)
+                st.log("info", f"{disk}: kept about {pace.busy_target(settings)}% busy" if isinstance(limit, pace.Governor)
+                       else f"{disk}: its drive's busy time cannot be read here, so it is read at most "
+                            f"{pace.limit_bytes(settings) // 1_000_000} MB/s")
             got = step.worker(ctx, disk, step.phase, rows, settings)
         st.disk_phase_done(disk)
         return (got if isinstance(got, int) else len(rows)), True
@@ -657,6 +665,7 @@ def _metadata_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.R
             for i in range(0, len(rows), META_BATCH):
                 control.checkpoint()
                 batch = rows[i:i + META_BATCH]
+                pace.spend(0, files=len(batch))  # ExifTool opens each file: the busy target counts them
                 paths = {os.path.join(r["root_path"], r["dir"], r["name"]): r["id"] for r in batch}
                 st.disk(disk, current=next(iter(paths)))
                 found = reader.read(list(paths))

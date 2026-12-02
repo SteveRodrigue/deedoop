@@ -61,8 +61,8 @@
       Same files, but the writes skip the share layer.</li>
     <li><strong>Keep thumbnails in RAM.</strong> Set the template's <strong>Thumbnail cache</strong> (advanced) to
       <span class="mono">/tmp/deedoop-thumbs</span>. They are rebuilt after a restart.</li>
-    <li><strong>Stay on Gentle and read one or two disks at once.</strong> Fewer disks at once means fewer reads
-      competing with the index writes.</li>
+    <li><strong>Stay on Gentle.</strong> It keeps each disk about half busy, so the disk that holds the index slows its
+      reading while the index is written. With a fixed MB/s cap instead, read one or two disks at once.</li>
     <li><strong>Scan at night.</strong> The <a href="/setup">Schedule</a> runs scans when your other containers are quiet;
       each night carries on where the last one stopped.</li>
   </ol>

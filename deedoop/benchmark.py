@@ -6,12 +6,19 @@
 
 When reading k disks together still gives at least 80% of the sum of their
 solo speeds, the controller and CPU keep up and k disks in parallel is worth
-it. The fastest setting is the largest such k (capped by CPU cores). While
-the scan shares the server (gentle, the default) the proposal reads at most
-``pace.SHARED_MAX_DISKS`` disks at once, because other containers use the
-same disks and the same controller; at full speed it proposes k. Nothing is
-written to the disks; the page cache is dropped for the sample files before
-each read so the numbers are real disk reads.
+it. The fastest setting is the largest such k (capped by CPU cores), and full
+speed proposes it.
+
+A gentle scan keeps each disk about ``busy_target_pct`` busy (50% by default,
+see pace.py), so it reads each disk at about that share of its solo speed.
+At that pace more disks fit: the proposal is every disk whose half-speed
+reads, added up, stay within 80% of the most the controller delivered in the
+benchmark and of what the CPU can hash (Steve: "scanning all disks at
+50% would be no worse than 2 disks at full speed"). A gentle scan with a fixed
+MB/s cap, or a result saved before the busy target, reads at most
+``pace.SHARED_MAX_DISKS`` disks at once. Nothing is written to the disks; the
+page cache is dropped for the sample files before each read so the numbers
+are real disk reads.
 """
 
 from __future__ import annotations
@@ -193,9 +200,9 @@ def run_benchmark(disk_paths: dict[str, list[str]], cfg: BenchConfig | None = No
                 "so one disk at a time is best.")
     else:
         note = (f"{best_k} disks read together kept at least {int(EFFICIENCY * 100)}% of their solo speed, "
-                f"so at full speed parallel mode with {best_k} disks should scan about {best_k}x faster. "
-                f"While the scan shares the server with other containers (gentle), "
-                f"at most {min(best_k, pace.SHARED_MAX_DISKS)} are proposed.")
+                f"so at full speed parallel mode with {best_k} disks should scan about {best_k}x faster.")
+    measured = [solo[s.disk] for s in samples]
+    capacity = max([*measured, *(c["aggregate_mbps"] * 1e6 for c in combos)], default=0.0)
 
     return {
         "created_at": time.time(),
@@ -210,6 +217,11 @@ def run_benchmark(disk_paths: dict[str, list[str]], cfg: BenchConfig | None = No
             "parallel_disks": max(best_k, 2),  # the fastest; see for_pace()
             "fastest_disks": best_k,
             "hash_threads": threads,
+            # for the gentle proposal, worked out for the busy target saved at the time (see for_pace)
+            "solo_mbps": [mbps(v) for v in measured],
+            "capacity_mbps": mbps(capacity),
+            "hash_mbps": mbps(hn),
+            "cpus": cpus,
         },
         "note": note,
     }
@@ -232,12 +244,44 @@ def disk_paths_for_benchmark(conn, disks) -> dict[str, list[str]]:
 MODE_LABELS = {"single": "One disk at a time", "parallel": "Parallel"}
 
 
+def shared_disks(proposal: dict, target_pct: int) -> int | None:
+    """How many disks a gentle scan reads at once when each is kept about
+    ``target_pct`` busy: the most whose reads at that share of their solo
+    speed add up to no more than ``EFFICIENCY`` of the most the controller
+    delivered and of what the CPU hashes on all cores. None for a result
+    saved before the busy target, which lacks the numbers."""
+    solo = proposal.get("solo_mbps")
+    capacity = proposal.get("capacity_mbps")
+    if not solo or not capacity:
+        return None
+    cpu = float(proposal.get("hash_mbps") or 0) or math.inf
+    cores = int(proposal.get("cpus") or len(solo))
+    share = target_pct / 100
+    k = 0
+    for n in range(1, min(len(solo), cores) + 1):
+        need = share * sum(float(x) for x in solo[:n])
+        if need > EFFICIENCY * float(capacity) or need > EFFICIENCY * cpu:
+            break
+        k = n
+    return max(k, 1)
+
+
 def for_pace(proposal: dict, settings: dict) -> dict:
-    """The proposal for the scan pace in ``settings``. Gentle reads at most
-    ``pace.SHARED_MAX_DISKS`` disks at once, full speed every disk the benchmark
-    found worth it. Results saved before v0.12 have no ``fastest_disks``: their
-    ``parallel_disks`` was the fastest."""
+    """The proposal for the scan pace in ``settings``. Full speed reads every
+    disk the benchmark found worth it; gentle with the busy target as many as
+    ``shared_disks`` allows; gentle with a fixed cap (or a result without the
+    numbers) at most ``pace.SHARED_MAX_DISKS``. Results saved before v0.12
+    have no ``fastest_disks``: their ``parallel_disks`` was the fastest.
+    ``shared`` says how the gentle number was found, for Setup."""
     fastest = int(proposal.get("fastest_disks") or proposal.get("parallel_disks", 2))
+    target = pace.busy_target(settings)
+    k_busy = shared_disks(proposal, target) if target else None
+    if k_busy is not None:
+        out = {**proposal, "shared": {"target": target, "disks": k_busy,
+                                       "fastest": fastest if proposal.get("disk_mode") == "parallel" else 1}}
+        if k_busy < 2:
+            return {**out, "disk_mode": "single"}
+        return {**out, "disk_mode": "parallel", "parallel_disks": k_busy}
     if proposal.get("disk_mode") != "parallel":
         return dict(proposal)
     k = fastest if pace.pace_of(settings) == "full" else min(fastest, pace.SHARED_MAX_DISKS)

@@ -82,7 +82,7 @@ def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
         _check(fd, exp)
         h = xxhash.xxh3_128()
         h.update(exp.size.to_bytes(8, "little"))
-        pace.spend(min(exp.size, SMALL))
+        pace.spend(min(exp.size, SMALL), files=1)
         if exp.size <= SMALL:
             data = _read_exact(fd, exp.size, 0)
             if len(data) != exp.size:
@@ -120,7 +120,7 @@ def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpo
             if checkpoint:
                 checkpoint()
             if read < exp.size:
-                pace.spend(min(CHUNK, exp.size - read))  # the read cap per disk (gentle scans)
+                pace.spend(min(CHUNK, exp.size - read), files=0 if read else 1)  # the read cap per disk (gentle scans)
             b = os.read(fd, CHUNK)
             if not b:
                 break

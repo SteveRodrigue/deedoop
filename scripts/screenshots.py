@@ -440,6 +440,26 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             varini.write_text('mdResync="0"\nmdResyncPos="0"\nmdResyncAction="check P"\n')
             worker._check_parity()
             wait_idle(client)
+            # Gentle's busy target and the benchmark proposal it gives (a made-up 4-disk result).
+            import json
+            import time
+            solo = [182.4, 179.0, 176.3, 171.8]
+            dbc.execute("INSERT INTO benchmarks(created_at, result) VALUES (?, ?)", (time.time(), json.dumps({
+                "created_at": time.time(), "cpus": 8, "hash_mbps_1_thread": 1100.0, "hash_mbps_all_threads": 5200.0,
+                "solo": [{"disk": f"disk{i + 1}", "mbps": v} for i, v in enumerate(solo)],
+                "combos": [{"disks": [f"disk{j + 1}" for j in range(k)], "aggregate_mbps": a,
+                            "sum_of_solo_mbps": round(sum(solo[:k]), 1), "efficiency": round(a / sum(solo[:k]), 2)}
+                           for k, a in ((2, 355.2), (3, 420.6), (4, 431.0))],
+                "skipped": [], "note": "2 disks read together kept at least 80% of their solo speed, so at full "
+                                      "speed parallel mode with 2 disks should scan about 2x faster.",
+                "proposal": {"disk_mode": "parallel", "parallel_disks": 2, "fastest_disks": 2, "hash_threads": 1,
+                             "solo_mbps": solo, "capacity_mbps": 431.0, "hash_mbps": 5200.0, "cpus": 8}})))
+            dbc.commit()
+            snap("setup-pace-light.png", "/setup", "light", scroll_to="#scan-speed")
+            snap("setup-pace-dark.png", "/setup", "dark", scroll_to="#scan-speed")
+            snap("setup-pace-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#scan-speed")
+            snap("proposal-light.png", "/setup", "light", scroll_to="#proposal")
+            snap("proposal-phone.png", "/setup", "light", PHONE, scale=2, mobile=True, scroll_to="#proposal")
         browser.close()
 
 

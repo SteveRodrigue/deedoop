@@ -57,7 +57,7 @@ def test_full_hash_spends_from_the_thread_bucket(tmp_path, monkeypatch):
         def __init__(self, rate):
             pass
 
-        def spend(self, n):
+        def spend(self, n, files=0):
             spent.append(n)
 
     monkeypatch.setattr(pace, "Bucket", Spy)
