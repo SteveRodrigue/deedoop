@@ -86,10 +86,10 @@
             <span class="muted small">Working</span>
           {% elif d.todo_files and (not dv or dv.busy) %}
             {% if d.todo_bytes %}
-              {% set pct = (100 * (d.done_bytes or 0) / d.todo_bytes) | round(1) %}
+              {% set pct = dv.pct if dv and dv.pct is not none else ((100 * (d.done_bytes or 0) / d.todo_bytes) | round(1)) %}
               <progress max="100" value="{{ pct }}"></progress> {{ pct }}% of {{ d.todo_bytes | bytes }}
             {% else %}
-              {% set pct = (100 * (d.done_files or 0) / d.todo_files) | round(1) %}
+              {% set pct = dv.pct if dv and dv.pct is not none else ((100 * (d.done_files or 0) / d.todo_files) | round(1)) %}
               <progress max="100" value="{{ pct }}"></progress> {{ "{:,}".format(d.done_files or 0) }} / {{ "{:,}".format(d.todo_files) }} files
             {% endif %}
           {% endif %}

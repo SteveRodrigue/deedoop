@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import math
 import threading
 import time
 from typing import Any
@@ -370,12 +371,27 @@ def _eta(done: float, todo: float, spent: float, paused: bool) -> tuple[str, boo
     whether it is still rough (under 1% done)."""
     if paused:
         return "paused", False
-    if not todo or done <= 0 or done >= todo or spent < ETA_MIN_SECONDS:
+    if not todo or done <= 0 or spent < ETA_MIN_SECONDS:
         return "", False
     frac = done / todo
     if frac < ETA_MIN_FRACTION:
         return "", False
-    return "about " + fmt_seconds(spent * (1 - frac) / frac) + " left", frac < ETA_FIRM_FRACTION
+    left = spent * (1 - frac) / frac
+    if left < 1:
+        # Every byte or file is counted but the phase is still running (an
+        # archive is saved to the index after its last byte is read): "about
+        # 0 s left" for minutes would not be true.
+        return "finishing", False
+    return "about " + fmt_seconds(left) + " left", frac < ETA_FIRM_FRACTION
+
+
+def running_pct(done: float, todo: float) -> float:
+    """How far a running phase is, rounded down to 0.1%. It stays at 99.9 at
+    most: the phase ends after its last byte is counted (an archive's contents
+    still have to be saved), and 100% with work left looks stuck."""
+    if todo <= 0:
+        return 0.0
+    return min(99.9, math.floor(1000 * max(0.0, done) / todo) / 10)
 
 
 FILE_CLOCK_SECONDS = 10  # show how long the current file has taken from then on
@@ -413,7 +429,7 @@ def disk_view(d: dict, plan: list[str], active: float, paused: bool, last_walked
         done, todo = d.get("done_files", 0), d.get("todo_files", 0)
     out["done"], out["todo"] = done, todo
     if todo:
-        out["pct"] = round(100 * min(1.0, done / todo), 1)
+        out["pct"] = running_pct(done, todo)
         out["eta"], rough = _eta(done, todo, active - d.get("phase_active", 0.0), paused)
         out["rough"] = out["rough"] or rough
     return out
@@ -464,7 +480,7 @@ def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
             out["walked_bytes"] = sum(d.get("walked_bytes", 0) for d in ds)
             out["walked_dirs"] = sum(d.get("walked_dirs", 0) for d in ds)
         if todo and all(v["todo"] for v in busy):
-            out["pct"] = round(100 * min(1.0, done / todo), 1)
+            out["pct"] = running_pct(done, todo)
             started = min(disks[n].get("phase_active", 0.0) for n, v in views.items() if v["busy"])
             out["eta"], rough = _eta(done, todo, active - started, paused)
             out["rough"] = out["rough"] or rough
@@ -522,8 +538,7 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
     if phase and phase != "done":
         out["elapsed"] = fmt_seconds(live.get("active", 0.0) - live.get("phase_active", 0.0))
     if todo:
-        frac = min(1.0, done / todo)
-        out["pct"] = round(100 * frac, 1)
+        out["pct"] = running_pct(done, todo)
         spent = live.get("active", 0.0) - live.get("phase_active", 0.0)
         out["eta"], rough = _eta(done, todo, spent, bool(live.get("paused_since")))
         out["rough"] = out["rough"] or rough

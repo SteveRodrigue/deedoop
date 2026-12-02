@@ -101,13 +101,12 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
 def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> None:
     st, control = ctx.status, ctx.control
     conn = db.connect(ctx.db_path)
-    st.disk(disk, state="opening archives")
     base = 0  # bytes of the archives already read
     try:
         for row in rows:
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
-            st.disk(disk, current=path)
+            st.disk(disk, state="opening archives", current=path)
             if row["before"] is not None:  # opened before: say why it is read again
                 st.log("info", f"{path}: opening it again, " + (
                     "the last try failed on the photo EXIF bug fixed in 0.26.1" if row["before"]
@@ -135,6 +134,9 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
                 st.log("warn", f"{path}: {len(odd):,} name{'s' if len(odd) > 1 else ''} inside "
                                f"{'are' if len(odd) > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
                                f"(first: {odd[0]})")
+            # Its last byte is read: the progress is at this archive's end while the
+            # contents go into the index, so the state says what the time goes on.
+            st.disk(disk, state="saving to the index", done_bytes=base + size)
             try:
                 skipped = _store_patiently(conn, row, members, ctx.job_id, error, st, path)
                 for name in skipped[:20]:
@@ -185,6 +187,19 @@ def json_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dic
 STORE_TRIES = 4
 
 
+# Members are found through the partial index files_container (container_id != 0).
+# SQLite only uses it when the query itself says "container_id != 0": with
+# "container_id = ?" alone it reads the whole files table (db.py fixed the same
+# thing in the archive triggers).
+DROP_MEMBERS = "DELETE FROM files WHERE container_id = ? AND container_id != 0"
+# The files inside archive :top, and inside the archives it holds, that are not
+# archives themselves (their own members are counted instead). Alias ``m``.
+LEAF_MEMBERS_OF_TOP = """m.container_id != 0
+      AND m.container_id IN (SELECT :top UNION ALL
+                             SELECT id FROM files WHERE container_id = :top AND container_id != 0)
+      AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id AND c.container_id != 0)"""
+
+
 def _store_patiently(conn, row, members, run_id, error, st, path) -> list[str]:
     for attempt in range(1, STORE_TRIES + 1):
         try:
@@ -208,7 +223,10 @@ def store_archive(conn: sqlite3.Connection, row: sqlite3.Row, members: list[Memb
     now = time.time()
     skipped: list[str] = []
     with db.Tx(conn):
-        conn.execute("DELETE FROM files WHERE container_id = ?", (row["id"],))  # a retry after a crash
+        # A retry after a crash. "AND container_id != 0" lets SQLite use the members-only
+        # index: without it this read the whole files table once per archive (12 min on
+        # a 2.6M-file index on the array, while the archive showed 100%).
+        conn.execute(DROP_MEMBERS, (row["id"],))
         _insert_members(conn, row, row["id"], members, run_id, skipped)
         conn.execute(
             "INSERT OR REPLACE INTO archives(file_id, kind, takeout_set, part, members, unpacked, indexed_at, error, "
@@ -375,9 +393,7 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> 
                     LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
                     LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
                     LEFT JOIN sidecar_json sj ON sj.file_id = m.id
-                    WHERE (m.container_id = :top
-                           OR m.container_id IN (SELECT id FROM files WHERE container_id = :top))
-                      AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id)""",
+                    WHERE {LEAF_MEMBERS_OF_TOP}""",
                 {"top": aid},
             ):
                 if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
@@ -435,9 +451,8 @@ _LIVE_MEMBERS = """
     LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
     LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
     LEFT JOIN sidecar_json sj ON sj.file_id = m.id
-    WHERE (m.container_id = :top OR m.container_id IN (SELECT id FROM files WHERE container_id = :top))
-      AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id)
-"""
+    WHERE {LEAF_MEMBERS_OF_TOP}
+""".replace("{LEAF_MEMBERS_OF_TOP}", LEAF_MEMBERS_OF_TOP)
 
 
 def live_coverage(conn: sqlite3.Connection, file_id: int, threshold: int | None) -> dict:
