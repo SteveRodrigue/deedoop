@@ -15,7 +15,11 @@ import html
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
+
+from .. import db
+from ..buildinfo import build_label
 
 log = logging.getLogger("deedoop.startup")
 
@@ -29,19 +33,25 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 syste
 main { max-width: 560px; margin: 12vh auto 0; padding: 0 16px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 24px; }
 h1 { font-size: 20px; margin: 0 0 8px; } p { margin: 8px 0; } .muted { color: var(--muted); font-size: 14px; }
+progress { width: 100%; height: 12px; accent-color: #0f766e; }
+.warn { border-left: 4px solid #b45309; padding: 4px 0 4px 12px; }
+.build { margin-top: 12px; text-align: center; }
 </style></head>
 <body><main><section>
 <h1>{title}</h1>
 {body}
-</section></main></body></html>
+</section>
+<p class="muted build">deedoop {build}</p>
+</main></body></html>
 """
 
 WAITING_TITLE = "deedoop is getting its database ready"
 WAITING_BODY = """<p>After an update, or when the container stopped in the middle of a scan, opening a big index
 can take several minutes, longer if the appdata folder is on an array disk rather than a pool.</p>
-<p><strong>Now: {step}</strong></p>
-<p class="muted">This page reloads by itself every 5 seconds. Please do not restart the container: the work
-would start over. The container log (Docker tab, deedoop icon, Logs) shows each step.</p>"""
+{now}
+<p class="muted">This page reloads by itself every 5 seconds. Please leave the container running: a restart
+redoes the step it was on, except the biggest ones, which carry on where they stopped. The container log
+(Docker tab, deedoop icon, Logs) shows each step.</p>"""
 FAILED_TITLE = "deedoop could not open its database"
 FAILED_BODY = """<p><strong>{problem}</strong></p>
 <p>The container log (Docker tab, deedoop icon, Logs) has the details. Restart the container once the cause is
@@ -141,8 +151,29 @@ class StartupGate:
         if self.error is not None:
             title, body, refresh = FAILED_TITLE, FAILED_BODY.replace("{problem}", html.escape(problem_text(self.error))), "30"
         else:
-            title, body, refresh = WAITING_TITLE, WAITING_BODY.replace("{step}", html.escape(self._step.step)), "5"
-        return WAITING_PAGE.replace("{title}", title).replace("{body}", body).replace("{refresh}", refresh)
+            title, body, refresh = WAITING_TITLE, WAITING_BODY.replace("{now}", self._now()), "5"
+        return (WAITING_PAGE.replace("{title}", title).replace("{body}", body).replace("{refresh}", refresh)
+                .replace("{build}", html.escape(build_label())))
+
+    def _now(self) -> str:
+        """The upgrade step with its progress, else the last line it logged."""
+        p = db.PROGRESS
+        if not p.active:
+            return f"<p><strong>Now: {html.escape(self._step.step)}</strong></p>"
+        out = [f"<p><strong>Step {p.step} of {p.steps}: {html.escape(p.label)}</strong></p>"]
+        pct = p.percent()
+        if pct is not None:
+            line = f"{pct:.0f}% ({p.done:,} of {p.total:,}{' ' + p.unit if p.unit else ''})"
+            left = eta(time.monotonic() - p.started, pct)
+            if left:
+                line += f" · {left}"
+            out.append(f'<progress max="100" value="{pct:.1f}">{pct:.0f}%</progress>\n<p>{html.escape(line)}</p>')
+        else:
+            out.append(f"<p class=\"muted\">{html.escape(self._step.step)}</p>")
+        if p.warning:
+            out.append(f'<p class="warn">{html.escape(p.warning)}</p>')
+        return "\n".join(out)
+
 
     async def _lifespan(self, receive, send) -> None:
         while True:
@@ -155,3 +186,17 @@ class StartupGate:
                     self._shutdown()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
+
+
+def eta(elapsed: float, pct: float) -> str:
+    """"about 1 h 20 min left" from the time so far (elapsed x (100 - X) / X,
+    like a scan's phases), once there is enough to go on."""
+    if pct < 1 or pct >= 100 or elapsed < 10:
+        return ""
+    left = elapsed * (100 - pct) / pct
+    if left < 60:
+        return "less than a minute left"
+    mins = round(left / 60)
+    if mins < 60:
+        return f"about {mins}\u00a0min left"
+    return f"about {mins // 60}\u00a0h {mins % 60:02d}\u00a0min left"
