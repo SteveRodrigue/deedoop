@@ -8,6 +8,7 @@ services:
     volumes:
       - /mnt:/mnt:ro,rslave          # read-only: deedoop never changes your files
       - /mnt/user/appdata/deedoop:/config
+      - /var/local/emhttp:/var/local/emhttp:ro  # optional, Unraid only: jobs wait during parity checks
     # Locked down: nothing in the image can be changed, no Linux capabilities.
     read_only: true
     tmpfs:

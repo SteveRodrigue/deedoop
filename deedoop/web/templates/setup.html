@@ -222,6 +222,30 @@
     down cleanly (a crash, a forced stop, a power cut), the Dashboard and the job's log say so.</p>
   <button>Save settings</button>
 </section>
+
+<section class="card" id="parity">
+  <h2>Unraid parity checks</h2>
+  <label class="radio"><input type="checkbox" name="pause_for_parity" value="1" {{ "checked" if settings.pause_for_parity }}>
+    Wait while Unraid checks or rebuilds the array</label>
+  <p class="muted small">A parity check, parity sync, data rebuild or disk clear reads every disk, like a scan. Ticked,
+    scans, changes and other jobs pause while one runs and carry on by themselves when it ends, so neither slows the
+    other down. When Unraid pauses its own check (its Pause button, or the Parity Check Tuning plugin outside its
+    hours), deedoop carries on. You can still press <strong>Run anyway</strong> on the Dashboard.</p>
+  {% if parity.state == "missing" %}
+  <p class="flash warn small" id="parity-missing">deedoop can't see Unraid's array status yet, so it never waits. Add a path to the
+    container: <code>/var/local/emhttp</code>, same path inside, <strong>Read Only</strong>.
+    <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/install-unraid.md#parity-checks">How</a></p>
+  {% elif parity.state == "unreadable" %}
+  <p class="flash err small">deedoop found <code>/var/local/emhttp/var.ini</code> but can't read it, so it never waits.
+    Check that the path is mounted from the Unraid server's <code>/var/local/emhttp</code>.</p>
+  {% elif parity.op %}
+  <p class="small"><span class="pill {{ 'warn' if parity.op.running else '' }}">{{ "running" if parity.op.running else "paused by Unraid" }}</span>
+    Unraid: {{ parity.op.label }}{% if parity.op.pct is not none %}, {{ parity.op.pct }}%{% endif %}.</p>
+  {% else %}
+  <p class="small"><span class="pill ok">connected</span> deedoop sees Unraid's array status: no parity check running.</p>
+  {% endif %}
+  <button>Save settings</button>
+</section>
 </form>
 
 <section class="card" id="access">

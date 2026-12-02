@@ -5,7 +5,9 @@
   <div class="row between">
     <div>
       <strong>{{ job_names.get(active.type, "Scan") }} #{{ active.id }}</strong>
-      {% if active.state == "queued" and not live %}<span class="pill">queued</span>
+      {% if active.state == "queued" and not live and parity.holding %}<span class="pill warn">waiting for the {{ parity.op.label | lower }}</span>
+      {% elif active.state == "queued" and not live %}<span class="pill">queued</span>
+      {% elif paused and parity.held %}<span class="pill warn">paused for the {{ parity.op.label | lower }}</span>
       {% elif paused %}<span class="pill warn">paused</span>
       {% else %}<span class="pill ok"><span class="spinner" aria-hidden="true"></span>running</span>{% endif %}
       {% if pv.per_disk and pv.phase_hi != pv.phase_no %}· Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}
@@ -17,7 +19,9 @@
         {% if live.mode %}· {{ "one disk at a time" if (live.slots or 1) == 1 else live.slots ~ " disks at once, each on to its next phase when it is ready" }}{% endif %}</div>{% endif %}
     </div>
     <div class="row">
-      {% if paused %}
+      {% if parity.held or (active.state == "queued" and parity.holding) %}
+      <form method="post" action="/scan/resume">{% include "_csrf.html" %}<button>Run anyway</button></form>
+      {% elif paused %}
       <form method="post" action="/scan/resume">{% include "_csrf.html" %}<button>Resume</button></form>
       {% else %}
       <form method="post" action="/scan/pause">{% include "_csrf.html" %}<button>Pause</button></form>
@@ -25,6 +29,13 @@
       <form method="post" action="/scan/stop">{% include "_csrf.html" %}<button class="secondary">Stop</button></form>
     </div>
   </div>
+  {% if parity.held or (active.state == "queued" and parity.holding) %}
+  <p class="flash warn small" id="parity-wait">Unraid is running a {{ parity.op.label | lower }}{% if parity.op.pct is not none %} ({{ parity.op.pct }}% done){% endif %}.
+    This {{ "job" if active.type != "scan" else "scan" }} {{ "is paused" if parity.held else "waits" }} so the two don't slow each other down, and carries on by itself when it ends.
+    <strong>Run anyway</strong> shares the disks with it. <a href="/setup#parity">Setup</a></p>
+  {% elif parity.overridden %}
+  <p class="muted small">Running alongside Unraid's {{ parity.op.label | lower }}, as you asked.</p>
+  {% endif %}
   {% if queued_scan and active.type != "scan" %}<p class="small"><span class="pill">queued</span> Scan #{{ queued_scan }} starts as soon as this finishes.</p>{% endif %}
   {% if pv.segments %}
   <ol class="phases" aria-label="Phase {{ pv.phase_no }} of {{ pv.phase_count }}">
@@ -127,6 +138,7 @@
         only read new and changed files and are much quicker.</p>
       {% endif %}
       {% if settings.schedule_enabled %}<div class="small muted">Scheduled daily {{ settings.schedule_start }} to {{ settings.schedule_end }}.</div>{% endif %}
+      {% if parity.holding %}<p class="flash warn small" id="parity-idle">Unraid is running a {{ parity.op.label | lower }}{% if parity.op.pct is not none %} ({{ parity.op.pct }}% done){% endif %}: a scan you start now waits until it ends.</p>{% endif %}
     </div>
     <form method="post" action="/scan/start">{% include "_csrf.html" %}<button>Start scan</button></form>
   </div>
