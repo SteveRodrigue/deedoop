@@ -166,7 +166,7 @@ def read_image_bytes(path: str, exp: Expected, checkpoint=None) -> bytes:
             if checkpoint:
                 checkpoint()
             if got < exp.size:
-                pace.spend(min(4 * 1024 * 1024, exp.size - got))  # the read cap per disk (gentle scans)
+                pace.spend(min(4 * 1024 * 1024, exp.size - got), files=0 if got else 1)  # the read cap per disk (gentle scans)
             b = os.read(fd, 4 * 1024 * 1024)
             if not b:
                 break

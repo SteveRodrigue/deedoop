@@ -632,6 +632,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 if r["share"] and r["enabled"]:
                     share_paths.setdefault(r["share"], []).append(
                         {"path": r["path"], "disk": r["disk"], "writable": gate["where"].writable(r["path"])})
+            bench_for = benchmark.for_pace(bench["proposal"], settings) if bench else None
             return render(request, "setup.html", disks=disks, shares=shares, settings=settings, counted=dsnap.ready,
                           share_paths=share_paths,
                           roots=roots, root_counts={k: v for k, v in counted.get("roots", [])}, disk_files=disk_files,
@@ -639,7 +640,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           heavy=([dsnap], [f"count-share-{i + 1}" for i in range(len(shares))]
                                 + [f"count-root-{r['id']}" for r in roots if r["source"] == "custom"]
                                 + [f"count-disk-{i + 1}" for i in range(len(disks))]),
-                          bench=bench, bench_rows=benchmark.compare(settings, benchmark.for_pace(bench["proposal"], settings)) if bench else [],
+                          bench=bench, bench_for=bench_for,
+                          bench_rows=benchmark.compare(settings, bench_for) if bench_for else [],
                           bench_applied=applied if applied and bench_row and applied.get("bench_id") == bench_row["id"]
                           else None, error=error, saved=saved,
                           mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=gate, umask=f"{config.umask():03o}",
@@ -703,6 +705,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         hash_threads: int = Form(1),
         scan_pace: str = Form("gentle"),
         read_limit_mbps: int = Form(pace.DEFAULT_LIMIT_MBPS),
+        gentle_limit: str = Form("busy"),
+        busy_target_pct: int = Form(pace.DEFAULT_BUSY_PCT),
         schedule_enabled: str = Form(""),
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
@@ -723,6 +727,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return RedirectResponse("/setup?error=Unknown+disk+mode", status_code=303)
         if scan_pace not in pace.PACES:
             return RedirectResponse("/setup?error=Unknown+scan+speed", status_code=303)
+        if gentle_limit not in pace.GENTLE_LIMITS:  # SC7: one of the known choices; the % is clamped below
+            return RedirectResponse("/setup?error=Unknown+gentle+limit", status_code=303)
         if archive_scope not in ("", "off", "takeout", "every"):
             return RedirectResponse("/setup?error=Unknown+archive+choice", status_code=303)
         try:
@@ -753,6 +759,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "hash_threads": max(1, min(hash_threads, 64)),
                 "scan_pace": scan_pace,
                 "read_limit_mbps": max(pace.MIN_LIMIT_MBPS, min(read_limit_mbps, pace.MAX_LIMIT_MBPS)),
+                "gentle_limit": gentle_limit,
+                "busy_target_pct": max(pace.MIN_BUSY_PCT, min(busy_target_pct, pace.MAX_BUSY_PCT)),
                 "schedule_enabled": bool(schedule_enabled),
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,

@@ -193,8 +193,16 @@
     <a href="{{ n.guide }}">What this means and what you can do</a>{% endif %}</p>{% endfor %}
   <label class="radio pace"><input type="radio" name="scan_pace" value="gentle" {{ "checked" if settings.scan_pace != "full" }}>
     <span><strong>Gentle</strong> <span class="muted small">(default)</span>. Other containers come first: deedoop reads when they are not
-    waiting on a disk, at most <input type="number" name="read_limit_mbps" min="5" max="2000" value="{{ settings.read_limit_mbps }}" aria-label="MB/s per disk" style="width:5em"> MB/s per disk,
-    and writes its index less often.</span></label>
+    waiting on a disk, and writes its index less often. Each disk is held back by:</span></label>
+  <div class="pace-limits">
+    <label class="radio"><input type="radio" name="gentle_limit" value="busy" {{ "checked" if settings.gentle_limit != "mbps" }}>
+      <span>How busy it is: about <input type="number" name="busy_target_pct" min="10" max="90" value="{{ settings.busy_target_pct }}" aria-label="Busy percent per disk" style="width:4.5em">% busy
+      <span class="muted small">(default 50%: the Busy column of the monitor at the top right. deedoop slows down when
+      another container, a parity update or the index keeps the disk busier, and speeds up when it is quiet.)</span></span></label>
+    <label class="radio"><input type="radio" name="gentle_limit" value="mbps" {{ "checked" if settings.gentle_limit == "mbps" }}>
+      <span>A fixed speed: at most <input type="number" name="read_limit_mbps" min="5" max="2000" value="{{ settings.read_limit_mbps }}" aria-label="MB/s per disk" style="width:5em"> MB/s
+      <span class="muted small">(also used for a disk whose busy time this container cannot see)</span></span></label>
+  </div>
   <label class="radio pace"><input type="radio" name="scan_pace" value="full" {{ "checked" if settings.scan_pace == "full" }}>
     <span><strong>Full speed</strong>. Reads as fast as the disks allow, for when nothing else needs the server, such as a scheduled night scan.</span></label>
   <p class="muted small">Changes here are saved with <strong>Save settings</strong> at the end of Schedule, below.</p>
@@ -380,9 +388,17 @@
 
   <h3 id="proposal">Proposal</h3>
   {% set fastest = bench.proposal.fastest_disks or bench.proposal.parallel_disks %}
-  {% if bench.proposal.disk_mode == "parallel" and settings.scan_pace != "full" and fastest > 2 %}
-  <p class="muted small">Gentle scans read at most 2 disks at once, so your other containers keep their share of the disks and
-    the controller. At <a href="#scan-speed">full speed</a> the benchmark proposes {{ fastest }}.</p>
+  {% if bench_for.shared %}
+  <p class="muted small" id="proposal-why">Gentle scans keep each disk about {{ bench_for.shared.target }}% busy, so each disk is read at
+    about {{ bench_for.shared.target }}% of its speed alone. At that pace
+    {% if bench_for.shared.disks >= bench.solo | length and bench_for.shared.disks > 1 %}all {{ bench_for.shared.disks }} disks fit
+    {% else %}{{ bench_for.shared.disks }} disk{{ "s" if bench_for.shared.disks > 1 }} fit{{ "" if bench_for.shared.disks > 1 else "s" }}{% endif %}
+    within what your controller and CPU delivered, with room to spare for other containers.
+    {% if bench_for.shared.fastest != bench_for.shared.disks %}At <a href="#scan-speed">full speed</a> the benchmark proposes {{ bench_for.shared.fastest }}.{% endif %}</p>
+  {% elif bench.proposal.disk_mode == "parallel" and settings.scan_pace != "full" and fastest > 2 %}
+  <p class="muted small">Gentle scans {% if settings.gentle_limit == "mbps" %}with a fixed MB/s cap {% endif %}read at most 2 disks at once,
+    so your other containers keep their share of the disks and the controller. At <a href="#scan-speed">full speed</a> the benchmark proposes {{ fastest }}.
+    {% if settings.gentle_limit != "mbps" %}Run the benchmark again to see how many disks fit at the busy target.{% endif %}</p>
   {% endif %}
   {% set to_change = bench_rows | selectattr("changed") | list %}
   <table class="compare">

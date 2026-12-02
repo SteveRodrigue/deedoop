@@ -36,7 +36,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from . import av, db, review_sort, scanners
+from . import av, db, pace, review_sort, scanners
 from .categories import group_category
 from .similar import _DCT32
 
@@ -212,6 +212,7 @@ def fp_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict)
             if phys != last:
                 path = os.path.join(row["root_path"], row["dir"], row["name"])
                 st.disk(disk, current=path)
+                pace.spend(0, files=1)  # ffmpeg opens the file: the busy target counts it
                 last_vals = fingerprint_one(path, kind, row["size"], row["mtime_ns"], row["duration"])
                 last = phys
                 if last_vals[0][0].endswith("_none"):

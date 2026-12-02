@@ -18,7 +18,7 @@ import sqlite3
 import time
 from collections import defaultdict
 
-from . import av, db, media_similar, scanners
+from . import av, db, media_similar, pace, scanners
 from .categories import group_category
 
 FLUSH = 50
@@ -123,6 +123,7 @@ def probe_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: di
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             st.disk(disk, current=path)
+            pace.spend(0, files=1)  # ffprobe opens the file: the busy target counts it
             p = av.probe(path)
             if p.error:
                 st.log("warn", f"{path}: {p.error}")
@@ -217,6 +218,7 @@ def stream_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: d
                 continue
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             st.disk(disk, current=path)
+            pace.spend(row["size"], files=1)  # ffmpeg reads the whole file (gentle scans, see pace.py)
             vals = [hash_one(path, row["size"], row["mtime_ns"])]
             if vals[0][0] == "stream_none":
                 st.log("warn", f"{path}: {vals[0][1].decode(errors='replace')}")

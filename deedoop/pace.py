@@ -11,9 +11,19 @@ appdata. Reading four array disks flat out made other containers stall
   containers. Threads and the ExifTool and ffmpeg processes started later
   inherit it. How much it helps depends on the disk's I/O scheduler (BFQ
   honours it fully, mq-deadline since Linux 5.14), so it is not the only lever.
-* A read cap per disk (gentle only): each disk's reader thread spends from its
-  own token bucket before every read, so one disk is never read faster than
-  ``read_limit_mbps``. This holds whatever the scheduler does.
+* A limit per disk (gentle only): each disk's reader thread spends from its
+  own token bucket before every read, and before every file it opens. By
+  default (``gentle_limit`` "busy") the bucket's rate follows how busy
+  the disk is: the kernel's busy time for the drive (``/proc/diskstats``, the
+  Busy % of the header's monitor) is read about once a second and the rate goes
+  down while the drive is busier than ``busy_target_pct``, whoever keeps it
+  busy (another container, a parity update, the index), and up while it is
+  quieter and the bucket was what held the reader back. A fixed byte cap could
+  not do this: 40 MB/s of films keeps a drive about a third busy, 40 MB/s of
+  small photos can keep it busy all the time, because the heads mostly seek.
+  Where the drive cannot be found (not Linux, an odd mount), or with
+  ``gentle_limit`` "mbps", the rate is fixed at ``read_limit_mbps``. This
+  holds whatever the scheduler does.
 * Fewer, larger index commits (gentle only): new rows and hashes are written
   every ``GENTLE_FLUSH_SECONDS`` instead of every 2 seconds, so the cache pool
   sees fewer small writes.
@@ -25,11 +35,13 @@ import contextlib
 import ctypes
 import functools
 import logging
+import os
 import platform
+import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 log = logging.getLogger("deedoop.pace")
@@ -47,9 +59,26 @@ GENTLE_FLUSH_SECONDS = 10.0
 ARRAY_FLUSH_SECONDS = 60.0
 ARRAY_BATCH_ROWS = 50_000
 ARRAY_AUTOCHECKPOINT_PAGES = 16_384  # 64 MB of 4 KB pages, the WAL size limit
-# The benchmark proposes at most this many disks at once while the scan shares
-# the server; full speed may use every disk the benchmark found worth it.
+# The benchmark proposes at most this many disks at once while a gentle scan
+# shares the server with a fixed MB/s cap; full speed may use every disk the
+# benchmark found worth it, and the busy target as many as fit half the
+# controller's measured throughput (see benchmark.for_pace).
 SHARED_MAX_DISKS = 2
+
+# -- the busy target (gentle_limit "busy") ---------------------------------------------
+GENTLE_LIMITS = ("busy", "mbps")
+DEFAULT_BUSY_PCT = 50
+MIN_BUSY_PCT, MAX_BUSY_PCT = 10, 90
+BUSY_DEADBAND = 5          # percentage points either side of the target where the rate is left alone
+GOVERN_SECONDS = 1.0       # how often the drive's busy time is read
+START_RATE = DEFAULT_LIMIT_MBPS * 1_000_000
+MIN_RATE = 1_000_000       # never slower than 1 MB/s: a scan always moves
+MAX_RATE = MAX_LIMIT_MBPS * 1_000_000
+STEP_DOWN, STEP_UP = 0.5, 1.25  # the most the rate changes in one second
+# Opening a file costs one seek on a spinning disk, about as long as reading
+# this many bytes. Charged per file, so a disk of small files slows down by
+# files a second, not only by bytes.
+FILE_COST = 256 * 1024
 
 # ioprio_set(2): which, class and level.
 IOPRIO_WHO_PROCESS = 1
@@ -63,8 +92,25 @@ def pace_of(settings: dict) -> str:
     return settings.get("scan_pace") if settings.get("scan_pace") in PACES else "gentle"
 
 
+def gentle_limit(settings: dict) -> str:
+    return settings.get("gentle_limit") if settings.get("gentle_limit") in GENTLE_LIMITS else "busy"
+
+
+def busy_target(settings: dict) -> int:
+    """The busy percentage a gentle scan keeps each disk near (0: not used)."""
+    if pace_of(settings) != "gentle" or gentle_limit(settings) != "busy":
+        return 0
+    try:
+        pct = int(settings.get("busy_target_pct") or DEFAULT_BUSY_PCT)
+    except (TypeError, ValueError):
+        pct = DEFAULT_BUSY_PCT
+    return max(MIN_BUSY_PCT, min(pct, MAX_BUSY_PCT))
+
+
 def limit_bytes(settings: dict) -> int:
-    """Bytes per second one disk may be read at, 0 for no cap."""
+    """Bytes per second one disk may be read at with a fixed cap, 0 for no
+    cap. With the busy target this is the cap used where the drive's busy
+    time cannot be read."""
     if pace_of(settings) != "gentle":
         return 0
     mbps = int(settings.get("read_limit_mbps") or DEFAULT_LIMIT_MBPS)
@@ -79,9 +125,12 @@ def flush_seconds(settings: dict, on_array: bool = False) -> float:
 
 def describe(settings: dict) -> str:
     """One line for the scan log."""
-    if pace_of(settings) == "gentle":
-        return f"gentle: other programs' disk reads first, at most {limit_bytes(settings) // 1_000_000} MB/s per disk"
-    return "full speed"
+    if pace_of(settings) != "gentle":
+        return "full speed"
+    if busy_target(settings):
+        return (f"gentle: other programs' disk reads first, each disk kept about {busy_target(settings)}% busy "
+                f"({limit_bytes(settings) // 1_000_000} MB/s per disk where that cannot be measured)")
+    return f"gentle: other programs' disk reads first, at most {limit_bytes(settings) // 1_000_000} MB/s per disk"
 
 
 # -- I/O priority ------------------------------------------------------------------------
@@ -121,34 +170,178 @@ class Bucket:
         self.rate, self.burst, self.clock, self.sleep = rate, burst, clock, sleep
         self.t = clock() - burst
 
-    def spend(self, n: int) -> None:
+    def spend(self, n: int, files: int = 0) -> None:
         now = self.clock()
         self.t = max(self.t, now - self.burst) + n / self.rate
         if (wait := self.t - now) > 0:
             self.sleep(wait)
 
 
+class Governor(Bucket):
+    """A bucket whose rate keeps the drive near ``target`` percent busy.
+
+    ``busy_ms()`` returns each drive's busy time so far in milliseconds (the
+    kernel's io_ticks), or None when it cannot be read; with several drives
+    (an encrypted or LVM device) the busiest counts. About once a second the
+    busy share since the last look is compared with the target: busier, and the
+    rate drops in proportion (at most by half); quieter, and the rate rises (at
+    most by a quarter), but only if the reader spent most of what the bucket
+    allowed, so time spent hashing or decoding never inflates it. Within
+    ``BUSY_DEADBAND`` points of the target nothing changes."""
+
+    def __init__(self, busy_ms: Callable[[], dict[str, int] | None], target: int, rate: int = START_RATE,
+                 file_cost: int = FILE_COST, clock=time.monotonic, sleep=time.sleep):
+        super().__init__(rate, clock=clock, sleep=sleep)
+        self.busy_ms, self.target, self.file_cost = busy_ms, target, file_cost
+        self.spent = 0
+        self.since = clock()
+        self.ticks = busy_ms()
+        self.busy: float | None = None  # the last busy share seen, for the status line
+
+    def spend(self, n: int, files: int = 0) -> None:
+        self._adjust()
+        cost = n + files * self.file_cost
+        self.spent += cost
+        super().spend(cost)
+
+    def _adjust(self) -> None:
+        now = self.clock()
+        window = now - self.since
+        if window < GOVERN_SECONDS:
+            return
+        ticks = self.busy_ms()
+        if ticks and self.ticks and ticks.keys() == self.ticks.keys() \
+                and all(ticks[d] >= self.ticks[d] for d in ticks):
+            busy = min(100.0, 100.0 * max(ticks[d] - self.ticks[d] for d in ticks) / (window * 1000))
+            used = self.spent / (window * self.rate)
+            self.busy = busy
+            if busy > self.target + BUSY_DEADBAND:
+                factor = max(STEP_DOWN, self.target / busy)
+            elif busy < self.target - BUSY_DEADBAND and used >= 0.8:
+                factor = min(STEP_UP, self.target / max(busy, 1.0))
+            else:
+                factor = 1.0
+            self.rate = int(max(MIN_RATE, min(self.rate * factor, MAX_RATE)))
+        self.ticks, self.since, self.spent = ticks, now, 0
+
+
 _local = threading.local()
 
 
 @contextlib.contextmanager
-def limited(rate: int) -> Iterator[None]:
-    """Reads made by this thread inside the block are capped at ``rate``
-    bytes a second (0: no cap). One reader thread works on one disk, so this
-    is a cap per disk."""
+def _with_bucket(bucket: Bucket | None) -> Iterator[Bucket | None]:
     before = getattr(_local, "bucket", None)
-    _local.bucket = Bucket(rate) if rate > 0 else None
+    _local.bucket = bucket
     try:
-        yield
+        yield bucket
     finally:
         _local.bucket = before
 
 
-def spend(n: int) -> None:
-    """Called by every reader before it reads ``n`` bytes of a file on /mnt."""
+def limited(rate: int) -> contextlib.AbstractContextManager[Bucket | None]:
+    """Reads made by this thread inside the block are capped at ``rate``
+    bytes a second (0: no cap). One reader thread works on one disk, so this
+    is a cap per disk."""
+    return _with_bucket(Bucket(rate) if rate > 0 else None)
+
+
+def for_disk(settings: dict, folder: str | Path | None, proc: str | Path = "/proc",
+             sys_block: str | Path = "/sys/dev/block") -> contextlib.AbstractContextManager[Bucket | None]:
+    """The limit for one disk's reader thread: the busy target when the
+    drive holding ``folder`` can be found, else the fixed cap (or none at
+    full speed)."""
+    target = busy_target(settings)
+    if target and folder is not None:
+        devices = drives_of(folder, proc, sys_block)
+        if devices:
+            return _with_bucket(Governor(lambda: busy_ms(devices, proc), target))
+    return limited(limit_bytes(settings))
+
+
+def spend(n: int, files: int = 0) -> None:
+    """Called by every reader before it reads ``n`` bytes of a file on /mnt,
+    with ``files=1`` when it is the first read of a file."""
     b = getattr(_local, "bucket", None)
-    if b is not None and n > 0:
-        b.spend(n)
+    if b is not None and (n > 0 or files):
+        b.spend(n, files)
+
+
+def current() -> Bucket | None:
+    """This thread's bucket, if any (for the status line)."""
+    return getattr(_local, "bucket", None)
+
+
+# -- which drive a folder is on ----------------------------------------------------------
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text()
+    except (OSError, ValueError):
+        return None
+
+
+def drives_of(folder: str | Path, proc: str | Path = "/proc", sys_block: str | Path = "/sys/dev/block") -> list[str]:
+    """The whole drives (as /proc/diskstats names them) holding ``folder``.
+
+    The folder's device number leads to its block device in /sys. A partition
+    becomes its drive; an encrypted or LVM device (dm-N) becomes the drives
+    under it. On Unraid, array disk N is md N (``mdN`` or ``mdNp1``) and
+    /proc/mdstat names its physical drive (``rdevName.N``). Empty when nothing
+    could be found, for example /mnt/user (shfs spans every disk)."""
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return []
+    sys_block = Path(sys_block)
+    try:
+        node = (sys_block / f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}").resolve(strict=True)
+    except (OSError, RuntimeError):
+        return []
+    mdstat = _read(Path(proc) / "mdstat") or ""
+    return sorted(set(_whole_drives(node, mdstat, 0)))
+
+
+def _whole_drives(node: Path, mdstat: str, depth: int) -> list[str]:
+    if depth > 4:
+        return []
+    if (node / "partition").exists():
+        node = node.parent
+    name = node.name
+    m = re.fullmatch(r"md(\d+)(?:p\d+)?", name)
+    if m:
+        dev = re.search(rf"^rdevName\.{m.group(1)}=(\w+)$", mdstat, re.M)
+        # md's own counters say nothing about how busy the drive is: without
+        # mdstat's drive name, fall back to the fixed cap.
+        return [dev.group(1)] if dev else []
+    slaves = node / "slaves"
+    try:
+        under = sorted(slaves.iterdir()) if slaves.is_dir() else []
+    except OSError:
+        under = []
+    if under:
+        out: list[str] = []
+        for s in under:
+            try:
+                out += _whole_drives(s.resolve(strict=True), mdstat, depth + 1)
+            except (OSError, RuntimeError):
+                continue
+        return out
+    return [name]
+
+
+def busy_ms(devices: list[str], proc: str | Path = "/proc") -> dict[str, int] | None:
+    """Each drive's busy time so far in milliseconds (io_ticks, field 13 of
+    /proc/diskstats). None when a drive is missing."""
+    text = _read(Path(proc) / "diskstats")
+    if text is None:
+        return None
+    ticks: dict[str, int] = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 13 and f[2] in devices and f[12].isdigit():
+            ticks[f[2]] = int(f[12])
+    return ticks if len(ticks) == len(devices) else None
 
 
 # -- where the index lives ---------------------------------------------------------------
@@ -233,7 +426,9 @@ def array_checklist(place: dict, settings: dict, thumbs_dir: Path, config_dir: P
         {"label": "Scan speed", "ok": pace_of(settings) == "gentle",
          "now": "Gentle" if pace_of(settings) == "gentle" else "Full speed",
          "fix": "Gentle reads only when other containers are not waiting on a disk, and caps each disk."},
-        {"label": "Disks read at once", "ok": slots <= SHARED_MAX_DISKS,
-         "now": str(slots),
-         "fix": f"{SHARED_MAX_DISKS} at most: each disk read also competes with the index writes for the controller."},
+        {"label": "Disks read at once", "ok": slots <= SHARED_MAX_DISKS or bool(busy_target(settings)),
+         "now": str(slots) + (f", each kept about {busy_target(settings)}% busy" if busy_target(settings) else ""),
+         "fix": f"{SHARED_MAX_DISKS} at most with a fixed MB/s cap: each disk read also competes with the index "
+                "writes for the controller. With Gentle's busy target, a disk holding the index slows down by "
+                "itself while the index is written."},
     ]

@@ -787,10 +787,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 'single': one disk at a time. 'parallel': up to parallel_disks at once.
     "disk_mode": "single",
     "parallel_disks": 2,
-    # Sharing the server (see pace.py). 'gentle': idle I/O priority, reads capped
-    # at read_limit_mbps per disk, fewer index commits. 'full': as fast as the
-    # disks go, at the lowest normal I/O priority.
+    # Sharing the server (see pace.py). 'gentle': idle I/O priority, each disk
+    # kept about busy_target_pct busy (gentle_limit 'busy') or capped at
+    # read_limit_mbps (gentle_limit 'mbps', and wherever busy time cannot be
+    # read), fewer index commits. 'full': as fast as the disks go, at the
+    # lowest normal I/O priority.
     "scan_pace": "gentle",
+    "gentle_limit": "busy",
+    "busy_target_pct": 50,
     "read_limit_mbps": 40,
     # BLAKE3 threads per large file. 1 is right for spinning disks.
     "hash_threads": 1,

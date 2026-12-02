@@ -129,13 +129,17 @@ deedoop scans:
 
 1. **Keep Setup > Disk mode > Sharing the server on Gentle** (the default from
    0.12.0). deedoop then reads at the lowest I/O priority (only when no other
-   program is waiting on that disk), at most 40 MB/s per disk (change the
-   number there), and writes its index every 10 seconds instead of every 2.
-   **Full speed** is for when nothing else needs the server, for example a
-   scheduled night scan.
-2. **Read fewer disks at once.** Parallel mode with 4 disks also shares one
-   controller and the CPU with everyone else. While gentle, the benchmark
-   proposes at most 2 disks; one disk at a time is the quietest.
+   program is waiting on that disk), keeps each disk about **50% busy** (the
+   Busy column of the monitor at the top right; change the number there), and
+   writes its index every 10 seconds instead of every 2. When Plex, a parity
+   update or the index keeps a disk busier, deedoop slows down on that disk by
+   itself. You can choose a fixed cap in MB/s instead (40 MB/s before this
+   option existed). **Full speed** is for when nothing else needs the server,
+   for example a scheduled night scan.
+2. **Lower the busy target, or read fewer disks at once.** At 50% busy the
+   benchmark proposes as many disks as fit in half the speed your controller
+   and CPU delivered, often all of them. If your other containers still
+   stutter, try 30%, or one disk at a time, the quietest.
 3. **Keep the index on a pool, not the array.** In **Shares > appdata**, the
    primary storage should be your cache pool with no move to the array (no pool:
    see [No cache pool](#no-cache-pool)). An
@@ -169,7 +173,8 @@ reading, which the next scan redoes. What you can do on top:
    `/tmp/deedoop-thumbs` (the template has it under advanced settings). They
    are rebuilt after a restart; `DEEDOOP_THUMB_CACHE_MB` caps them (default
    1024).
-4. Keep **Gentle**, and scan one disk at a time or two.
+4. Keep **Gentle**. Its busy target slows a disk down while it also holds the
+   index and the index is being written.
 
 Keeping the whole index in RAM is not offered: a restart or update would lose
 it, and the first scan of a big array takes days.
