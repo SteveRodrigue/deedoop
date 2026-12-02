@@ -359,9 +359,16 @@ class Worker:
         with self._parity_lock:
             before = self.array
             self.array = state
+            if state.running and self.current_job is not None and self.status.value("type") == "benchmark" \
+                    and not self.control.stopping:
+                # Its numbers would include Unraid's reads: stop it, whatever the Setup option says.
+                self.status.log("warning", f"Unraid started a {state.op.label.lower()}: the benchmark stopped, "
+                                           "its numbers would be wrong. Run it again when that ends.")
+                self.control.stop(f"Unraid started a {state.op.label.lower()}")
             if state.op is None:
                 self._parity_override = False  # the operation is over: the next one waits again
-            if self.holding and not self._parity_held and self.current_job is not None:
+            if self.holding and not self._parity_held and self.current_job is not None \
+                    and not self.control.stopping:
                 self._parity_held = True
                 self.status.log("info", f"Unraid started a {state.op.label.lower()}: paused until it ends "
                                         f"(Setup, Unraid parity checks)")
@@ -460,6 +467,8 @@ class Worker:
             job = conn.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
             if job is None or self.holding:
                 return False  # during a parity check the job waits in the queue (parity.py)
+            if job["type"] == "benchmark" and self.array.running:
+                return False  # it would measure the parity check too, even with "Run anyway"
             params = json.loads(job["params"])
             self._clear_the_way()  # a compaction of the index stops for the job
             with self._parity_lock:

@@ -805,6 +805,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 # It reads the same disks as a scan, so the numbers would be wrong.
                 err = "The benchmark cannot run while a scan or another job is running. Run it when that finishes."
                 return RedirectResponse(f"/setup?error={_q(err)}#benchmark", status_code=303)
+            if worker.array.running:
+                # A parity check reads every disk too: the benchmark would measure it (parity.py).
+                err = (f"Unraid is running a {worker.array.op.label.lower()}, which reads every disk, so the "
+                       "benchmark's numbers would be wrong. Run it when that ends.")
+                return RedirectResponse(f"/setup?error={_q(err)}#benchmark", status_code=303)
             db.enqueue_job(c, "benchmark")
         finally:
             c.close()

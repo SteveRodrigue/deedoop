@@ -14,8 +14,10 @@ The template maps:
 | `/mnt` | `/mnt` | **read-only**, always |
 | `/mnt/diskN/<folder>` (optional, one per folder) | the same path | read-write: the folders deedoop may change (see below) |
 | `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
-| `/var/local/emhttp` (optional) | `/var/local/emhttp` | **read-only**: Unraid's array status, so jobs wait during a parity check ([Parity checks](install-unraid.md#parity-checks)) |
+| `/var/local/emhttp` | `/var/local/emhttp` | **read-only**: Unraid's array status, so jobs wait during a parity check ([Parity checks](install-unraid.md#parity-checks)) |
 | `8080` | `8080` | web UI |
+
+**Add `/var/local/emhttp` on Unraid.** Without it deedoop can't tell whether a parity check, parity sync or data rebuild is running, so it never waits: a scan during one can make both very slow and deedoop's pages unresponsive. The Dashboard and Setup warn until the path is added; outside Unraid, untick **Setup > Unraid parity checks** to hide the warning. A container created before this option existed doesn't get the path from the template: add it by hand (see [Parity checks](install-unraid.md#parity-checks)).
 
 Keep `/config` on a pool (cache), not the array: every index write on an array disk also updates parity (no pool: see [No cache pool](install-unraid.md#no-cache-pool)). Mapping it to the pool directly (for example `/mnt/cache/appdata/deedoop`) also keeps the index writes off `/mnt/user`, Unraid's share layer; see [Sharing the server with other containers](install-unraid.md#sharing-the-server-with-other-containers).
 

@@ -18,9 +18,10 @@
     whether reading several disks at once would scan faster, then shows its proposal next to your current
     <a href="/setup#disk-mode">Disk mode</a> settings. Nothing changes until you apply it.</p>
   <div class="row">
-    <form method="post" action="/setup/benchmark">{% include "_csrf.html" %}<button {{ "disabled" if active }}>Run benchmark</button></form>
+    <form method="post" action="/setup/benchmark">{% include "_csrf.html" %}<button {{ "disabled" if active or (parity.op and parity.op.running) }}>Run benchmark</button></form>
     <form method="post" action="/setup/benchmark/dismiss">{% include "_csrf.html" %}<button class="secondary">Not now</button></form>
-    {% if active %}<span class="muted small">It cannot run during a scan: start it when this one finishes.</span>{% endif %}
+    {% if parity.op and parity.op.running %}<span class="muted small">It cannot run during Unraid's {{ parity.op.label | lower }}: start it when that ends.</span>
+    {% elif active %}<span class="muted small">It cannot run during a scan: start it when this one finishes.</span>{% endif %}
   </div>
   <p class="muted small">You can run it any time from <a href="/setup#benchmark">Setup</a>.</p>
 </section>
@@ -35,6 +36,7 @@
 <p class="flash ok">Raw content only: every scanner is off on the <a href="/setup#scanners">Setup</a> screen, so deedoop finds byte-identical files and nothing else.</p>
 {% endif %}
 {% include "_restart_notice.html" %}
+{% with parity_id = "parity-missing-dash" %}{% include "_parity_missing.html" %}{% endwith %}
 <section class="card">
   <h2>Scan</h2>
   {% include "_status.html" %}

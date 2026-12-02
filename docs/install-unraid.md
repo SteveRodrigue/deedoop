@@ -192,6 +192,9 @@ also updates parity. So deedoop waits while Unraid works on the array:
 - When Unraid pauses its own check (its **Pause** button, or the Parity Check
   Tuning plugin outside its hours), deedoop carries on.
 - **Run anyway** on the Dashboard lets the job share the disks this time.
+- The **benchmark** never runs during such an operation, whatever the setting:
+  its numbers would include Unraid's reads. It can't be started then, and one
+  that is running stops (run it again afterwards).
 - **Setup > Unraid parity checks** turns the waiting off and shows whether
   deedoop can see the array status.
 
@@ -201,8 +204,11 @@ array state in RAM (reading it never spins up a disk). The template mounts
 If your container was created before this option existed, add it: **Docker** tab > deedoop >
 **Edit** > **Add another Path, Port, Variable, Label or Device**, Config Type
 **Path**, Container Path and Host Path `/var/local/emhttp`, Access Mode
-**Read Only**, then **Apply**. Without it deedoop can't tell, never waits, and
-Setup says so.
+**Read Only**, then **Apply**. Without it deedoop can't tell whether a parity check is
+running and never waits: a scan during a check can make both very slow and
+deedoop's pages unresponsive. The Dashboard and Setup show a warning until the
+path is added (or until you untick the option, for example on a server that is
+not Unraid).
 
 That file also holds settings of the Unraid web UI, including its form token.
 deedoop reads only the four `mdResync…` fields that describe the operation and

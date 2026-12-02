@@ -280,3 +280,94 @@ def test_watcher_thread_polls(unraid, varini, monkeypatch):
         assert w.array.running
     finally:
         w.shutdown(2)
+
+
+def test_dashboard_warns_while_the_status_is_missing(client, unraid, varini):
+    cl, w = client
+    w._check_parity()
+    html = cl.get("/").text
+    assert "parity-missing-dash" in html and "can't tell whether Unraid is running a parity check" in html
+    assert "very slow" in html and "/var/local/emhttp" in html
+    varini(IDLE)
+    w._check_parity()
+    assert "parity-missing-dash" not in cl.get("/").text
+
+
+def test_unreadable_status_warns_too(client, varini, tmp_path, monkeypatch):
+    cl, w = client
+    monkeypatch.setenv("DEEDOOP_UNRAID_VAR", str(tmp_path))  # a folder: can't be read as the file
+    w._check_parity()
+    assert "can't read it" in cl.get("/").text
+
+
+def test_turning_the_option_off_hides_the_warning(client, unraid, varini):
+    cl, w = client
+    c = db.connect(unraid.db_path)
+    try:
+        db.set_settings(c, {"pause_for_parity": False})
+    finally:
+        c.close()
+    w.wake()
+    w._check_parity()
+    assert "parity-missing-dash" not in cl.get("/").text
+    assert "parity-missing" not in cl.get("/setup").text
+
+
+# -- the benchmark only runs during normal Unraid operation --------------------------------
+
+def test_benchmark_refused_during_a_check(client, unraid, varini):
+    cl, w = client
+    varini(CHECK)
+    w._check_parity()
+    r = cl.post("/setup/benchmark", follow_redirects=False)
+    assert "error=" in r.headers["location"] and "parity" in r.headers["location"]
+    c = db.connect(unraid.db_path)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM jobs WHERE type = 'benchmark'").fetchone()[0] == 0
+    finally:
+        c.close()
+    html = cl.get("/setup").text
+    assert 'id="bench-parity"' in html
+
+
+def test_benchmark_refused_even_when_waiting_is_off(client, unraid, varini):
+    cl, w = client
+    c = db.connect(unraid.db_path)
+    try:
+        db.set_settings(c, {"pause_for_parity": False})
+    finally:
+        c.close()
+    varini(CHECK)
+    w.wake()
+    w._check_parity()
+    assert "error=" in cl.post("/setup/benchmark", follow_redirects=False).headers["location"]
+
+
+def test_queued_benchmark_waits_even_with_run_anyway(unraid, conn, varini):
+    varini(CHECK)
+    w = _worker(unraid)
+    w._check_parity()
+    db.enqueue_job(conn, "benchmark")
+    w.resume()  # Run anyway
+    assert not w.holding
+    assert w._run_next() is False
+
+
+def test_running_benchmark_stops_when_a_check_starts(unraid, varini):
+    w = _worker(unraid)
+    w.current_job = 1
+    w.status.reset(job=1, type="benchmark")
+    varini(IDLE)
+    w._check_parity()
+    assert not w.control.stopping
+    varini(CHECK)
+    w._check_parity()
+    assert w.control.stopping and "parity check" in w.control.stop_reason
+    assert not w.parity_view()["held"]
+
+
+def test_benchmark_allowed_when_unraid_paused_its_check(client, unraid, varini):
+    cl, w = client
+    varini(PAUSED)
+    w._check_parity()
+    assert "error=" not in cl.post("/setup/benchmark", follow_redirects=False).headers["location"]

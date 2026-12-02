@@ -1,0 +1,11 @@
+{# Unraid's array status is not mounted (parity.py): say what that risks and how to fix it. Shown in Setup and on the Dashboard while "Wait while Unraid checks or rebuilds the array" is on. #}
+{% if parity.enabled and parity.state in ("missing", "unreadable") %}
+<div class="flash warn small parity-missing" id="{{ parity_id | default('parity-missing') }}" role="status">
+  <strong>deedoop can't tell whether Unraid is running a parity check.</strong>
+  {% if parity.state == "missing" %}The container can't see Unraid's array status{% else %}deedoop found <code>/var/local/emhttp/var.ini</code> but can't read it{% endif %},
+  so scans and changes never wait for a parity check, parity sync or data rebuild. If one runs at the same time, the scan
+  and Unraid's check can both become very slow, and deedoop's pages can stop responding until one of them ends.
+  <br>To fix it, edit the container and add a Path: container and host path <code>/var/local/emhttp</code>, access mode
+  <strong>Read Only</strong>. <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/install-unraid.md#parity-checks">Step by step</a>{% if signed_in %} · not on Unraid? Untick the option in <a href="/setup#parity">Setup</a> to hide this{% endif %}.
+</div>
+{% endif %}

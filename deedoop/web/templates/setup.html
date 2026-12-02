@@ -171,8 +171,9 @@
     <p><strong>Not benchmarked yet.</strong> One disk at a time is a safe default on any server. The
       <a href="#benchmark">benchmark</a> measures your disks for a minute or two and proposes faster settings if they help;
       you compare them with these and choose.</p>
-    <button type="submit" form="bench-run" class="secondary" {{ "disabled" if active }}>Run benchmark</button>
-    {% if active %}<span class="muted small">Available when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</span>{% endif %}
+    <button type="submit" form="bench-run" class="secondary" {{ "disabled" if active or (parity.op and parity.op.running) }}>Run benchmark</button>
+    {% if parity.op and parity.op.running %}<span class="muted small">Available when Unraid's {{ parity.op.label | lower }} ends.</span>
+    {% elif active %}<span class="muted small">Available when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</span>{% endif %}
   </div>
   {% elif bench_rows | selectattr("changed") | list %}
   <p class="bench-note" id="disk-mode-bench">The benchmark of {{ bench.created_at | time }} proposes different settings.
@@ -231,13 +232,9 @@
     scans, changes and other jobs pause while one runs and carry on by themselves when it ends, so neither slows the
     other down. When Unraid pauses its own check (its Pause button, or the Parity Check Tuning plugin outside its
     hours), deedoop carries on. You can still press <strong>Run anyway</strong> on the Dashboard.</p>
-  {% if parity.state == "missing" %}
-  <p class="flash warn small" id="parity-missing">deedoop can't see Unraid's array status yet, so it never waits. Add a path to the
-    container: <code>/var/local/emhttp</code>, same path inside, <strong>Read Only</strong>.
-    <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/install-unraid.md#parity-checks">How</a></p>
-  {% elif parity.state == "unreadable" %}
-  <p class="flash err small">deedoop found <code>/var/local/emhttp/var.ini</code> but can't read it, so it never waits.
-    Check that the path is mounted from the Unraid server's <code>/var/local/emhttp</code>.</p>
+  {% if parity.state in ("missing", "unreadable") %}
+  {% if parity.enabled %}{% include "_parity_missing.html" %}
+  {% else %}<p class="muted small">Off, and deedoop can't see Unraid's array status either (<code>/var/local/emhttp</code> is not mounted).</p>{% endif %}
   {% elif parity.op %}
   <p class="small"><span class="pill {{ 'warn' if parity.op.running else '' }}">{{ "running" if parity.op.running else "paused by Unraid" }}</span>
     Unraid: {{ parity.op.label }}{% if parity.op.pct is not none %}, {{ parity.op.pct }}%{% endif %}.</p>
@@ -380,8 +377,9 @@
   {% if active and active.type == "benchmark" %}
     {% include "_status.html" %}
   {% else %}
-    <form method="post" action="/setup/benchmark" id="bench-run">{% include "_csrf.html" %}<button {{ "disabled" if active }}>{{ "Run the benchmark again" if bench else "Run benchmark" }}</button></form>
-    {% if active %}<p class="muted small">The benchmark reads the same disks as a scan, so it waits: run it when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</p>{% endif %}
+    <form method="post" action="/setup/benchmark" id="bench-run">{% include "_csrf.html" %}<button {{ "disabled" if active or (parity.op and parity.op.running) }}>{{ "Run the benchmark again" if bench else "Run benchmark" }}</button></form>
+    {% if parity.op and parity.op.running %}<p class="flash warn small" id="bench-parity">Unraid is running a {{ parity.op.label | lower }}: it reads every disk, so the benchmark would measure it too. Run it when the {{ parity.op.label | lower }} ends.</p>
+    {% elif active %}<p class="muted small">The benchmark reads the same disks as a scan, so it waits: run it when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</p>{% endif %}
   {% endif %}
   {% if bench %}
   <h3>Last result <span class="muted small">{{ bench.created_at | time }}</span></h3>
