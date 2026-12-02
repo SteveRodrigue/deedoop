@@ -264,3 +264,33 @@ def test_an_old_tar_waits_for_the_next_scan(unraid, conn):
     assert changes.covered_archives(conn, "exact", None) == []
     scan(unraid)  # read once more
     assert [r["name"] for r in changes.covered_archives(conn, "exact", None)] == ["one.tar"]
+
+
+# -- issue #66: "exact or similar" counts only similar photos chosen in Review -------
+
+
+def test_a_similar_photo_counts_only_once_kept_in_review(unraid, conn):
+    """A Takeout's original and a recompressed copy on disk look alike. That is
+    not enough to remove the original: only once Review keeps the loose copy."""
+    from deedoop import similar
+    from tests.test_similar import jpg, saver, scene
+
+    m = unraid.mnt
+    write(m / "disk1/Photos/Trip/small.jpg", saver(scene(3)))  # Storage saver copy
+    write(m / "disk2/Backups/Takeout/takeout-20240404T000000Z-001.zip", make_zip({GP + "orig.jpg": jpg(scene(3))}))
+    for share in ("Photos", "Backups"):
+        (m / "user" / share).mkdir(parents=True, exist_ok=True)
+    db.set_settings(conn, {"shares": ["Photos", "Backups"]})
+    scan(unraid)
+    allow(conn)
+    loose = conn.execute("SELECT id FROM files WHERE name = 'small.jpg'").fetchone()[0]
+    member = conn.execute("SELECT id FROM files WHERE name = 'orig.jpg'").fetchone()[0]
+    assert conn.execute("SELECT 1 FROM similar_pairs WHERE ? IN (a, b) AND ? IN (a, b)", (loose, member)).fetchone()
+    assert changes.covered_archives(conn, "similar", 8) == []  # looks alike, nobody chose
+    a, b = sorted((loose, member))
+    similar.decide(conn, a, b, "keep_a" if a == loose else "keep_b")  # keep the loose copy
+    rows = changes.covered_archives(conn, "similar", 8)
+    assert [r["name"] for r in rows] == ["takeout-20240404T000000Z-001.zip"]
+    aid = changes.create_archive_removal(conn, m, "quarantine", "similar", 8)
+    run(unraid, aid)
+    assert changes.action_items(conn, aid)[0][0]["status"] == "done"

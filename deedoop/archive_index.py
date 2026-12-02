@@ -385,37 +385,73 @@ def member_status_sql(top_expr: str, threshold: int | None = None) -> str:
     return MEMBER_STATUS.replace("{similar}", similar).replace("{top}", top_expr)
 
 
-def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None) -> None:
-    """For every archive: how many members are already on disk (exact or same
-    photo), only in another archive, or new. Takeout JSON sidecars and
-    folders' metadata.json are counted apart."""
-    archives = {r[0]: r[1] or 0 for r in conn.execute("SELECT file_id, unstored FROM archives")}
+def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
+                     only: set[int] | None = None) -> None:
+    """For every archive (or those in ``only``): how many members are already on
+    disk (exact or same photo), only in another archive, or new. Takeout JSON
+    sidecars and folders' metadata.json are counted apart.
+
+    Every count is worked out first and only the results are written, in one
+    short transaction: the reads (several lookups per member, every member of
+    every archive) used to run inside it and held the write lock all along,
+    so pages waiting to write gave up with "database is locked" (issue #77)."""
+    archives = {r[0]: r[1] or 0 for r in conn.execute("SELECT file_id, unstored FROM archives")
+                if only is None or r[0] in only}
     status_sql = member_status_sql(":top", threshold)
+    rows: list[tuple] = []
+    for aid, unstored in archives.items():
+        counts: dict[str, int] = defaultdict(int)
+        new_bytes = 0
+        for r in conn.execute(
+            f"""SELECT m.size, m.ext, sj.file_id IS NOT NULL AS is_sidecar, {status_sql} AS status
+                FROM files m
+                LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
+                LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
+                LEFT JOIN sidecar_json sj ON sj.file_id = m.id
+                WHERE {LEAF_MEMBERS_OF_TOP}""",
+            {"top": aid},
+        ):
+            if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
+                continue
+            counts[r["status"]] += 1
+            if r["status"] == "new":
+                new_bytes += r["size"]
+        # members the index could not hold count as new: never compared (issue #65)
+        rows.append((sum(counts.values()) + unstored, counts["exact"], counts["image"], counts["similar"],
+                     counts["archive"], counts["new"] + counts["unreadable"] + unstored, new_bytes, aid))
     with db.Tx(conn):
-        for aid in archives:
-            counts = defaultdict(int)
-            new_bytes = 0
+        conn.executemany(
+            "UPDATE archives SET media_members = ?, cov_exact = ?, cov_image = ?, cov_similar = ?, cov_archive = ?, "
+            "cov_new = ?, new_bytes = ? WHERE file_id = ?", rows)
+
+
+def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
+    """Top-level archives with a member whose content (byte for byte, or the
+    same photo) one of ``file_ids`` has: their coverage may have changed when
+    those files changed (issue #76)."""
+    out: set[int] = set()
+    ids = list(file_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"""SELECT DISTINCT COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
+                                          AND p.container_id != 0), m.container_id)
+                FROM hashes h JOIN hashes hm ON hm.kind = h.kind AND hm.value = h.value
+                JOIN files m ON m.id = hm.file_id
+                WHERE h.file_id IN ({marks}) AND h.kind IN ('blake3', 'img_exact') AND m.container_id != 0""",  # noqa: S608
+                chunk):
+            out.add(r[0])
+        # members that only look like one of the files (similar photos)
+        for x, y in (("a", "b"), ("b", "a")):
             for r in conn.execute(
-                f"""SELECT m.size, m.ext, sj.file_id IS NOT NULL AS is_sidecar, {status_sql} AS status
-                    FROM files m
-                    LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
-                    LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
-                    LEFT JOIN sidecar_json sj ON sj.file_id = m.id
-                    WHERE {LEAF_MEMBERS_OF_TOP}""",
-                {"top": aid},
-            ):
-                if r["is_sidecar"] or (r["ext"] == "json" and r["size"] < 64 * 1024):
-                    continue
-                counts[r["status"]] += 1
-                if r["status"] == "new":
-                    new_bytes += r["size"]
-            conn.execute(
-                "UPDATE archives SET media_members = ?, cov_exact = ?, cov_image = ?, cov_similar = ?, cov_archive = ?, "
-                "cov_new = ?, new_bytes = ? WHERE file_id = ?",
-                # members the index could not hold count as new: never compared (issue #65)
-                (sum(counts.values()) + archives[aid], counts["exact"], counts["image"], counts["similar"],
-                 counts["archive"], counts["new"] + counts["unreadable"] + archives[aid], new_bytes, aid),
-            )
+                f"""SELECT DISTINCT COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
+                                              AND p.container_id != 0), m.container_id)
+                    FROM similar_pairs sp JOIN files m ON m.id = sp.{y}
+                    WHERE sp.{x} IN ({marks}) AND m.container_id != 0""",  # noqa: S608 - SC5: fixed names, placeholders
+                    chunk):
+                out.add(r[0])
+    return out
 
 
 # -- fully covered archives ------------------------------------------------------
@@ -499,11 +535,28 @@ def _loose_copies(conn: sqlite3.Connection, member: sqlite3.Row, status: str, th
     if status == "image":
         return conn.execute(base + "f.id IN (SELECT file_id FROM hashes WHERE kind = 'img_exact' AND value = ?)",
                             (member["hi"],)).fetchall()
-    if status == "similar" and threshold is not None:
+    if status == "similar" and threshold is not None and member["hi"] is not None:
+        # Only a similar photo you chose to keep over this one in Review (issue
+        # #66): looking alike is not enough to delete an original for it, the
+        # loose one may be a recompressed copy or another shot of a burst.
         return conn.execute(base + """f.id IN (SELECT CASE WHEN sp.a = ? THEN sp.b ELSE sp.a END FROM similar_pairs sp
-                                               WHERE (sp.a = ? OR sp.b = ?) AND sp.pdist <= ?)""",
-                            (member["id"], member["id"], member["id"], int(threshold))).fetchall()
+                                               WHERE (sp.a = ? OR sp.b = ?) AND sp.pdist <= ?)
+                                      AND EXISTS (SELECT 1 FROM hashes y JOIN reviews rv
+                                                    ON rv.key_a = MIN(?, y.value) AND rv.key_b = MAX(?, y.value)
+                                                  WHERE y.file_id = f.id AND y.kind = 'img_exact'
+                                                    AND rv.decision IN ('keep_a', 'keep_b') AND rv.keep = y.value)""",
+                            (member["id"], member["id"], member["id"], int(threshold),
+                             member["hi"], member["hi"])).fetchall()
     return []
+
+
+def unreviewed_similar(conn: sqlite3.Connection, rows: list, threshold: int | None) -> sqlite3.Row | None:
+    """The first member that counts only as a similar photo with no Review
+    decision keeping the loose one, or None (issue #66)."""
+    for m in rows:
+        if m["status"] == "similar" and not _loose_copies(conn, m, "similar", threshold):
+            return m
+    return None
 
 
 def _unchanged(r) -> bool:
@@ -541,6 +594,9 @@ def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, thresho
         if m["status"] not in allowed:
             return f"{where} is not on disk any more"
         # ``exclude``: loose files another waiting change will remove (issue #64)
-        if not any(_unchanged(r) for r in _loose_copies(conn, m, m["status"], threshold) if r["id"] not in exclude):
+        copies = _loose_copies(conn, m, m["status"], threshold)
+        if m["status"] == "similar" and not copies:
+            return f"{where} only looks like a photo on disk: keep that photo over it in Review first"
+        if not any(_unchanged(r) for r in copies if r["id"] not in exclude):
             return f"{where}: its copy on disk changed or is gone"
     return None
