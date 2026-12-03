@@ -365,6 +365,10 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
         snap("similar-light.png", "/duplicates?method=similar", "light")
         snap("phone-dark.png", "/duplicates?method=similar", "dark", PHONE, scale=2, mobile=True,
              scroll_to="details.group")
+        if extra:  # the per-disk progress table of the running scan, fixed columns
+            snap("disks-table-light.png", "/", "light", scroll_to="table.disks")
+            snap("disks-table-dark.png", "/", "dark", scroll_to="table.disks")
+            snap("disks-table-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="table.disks")
         client.post("/scan/stop")
         if extra:  # not in the README: screens for pull requests (video stills, archives, removing every copy)
             import sqlite3

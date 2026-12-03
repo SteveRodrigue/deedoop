@@ -379,6 +379,25 @@ audio.player { height: 40px; }
 @media (max-width: 640px) { .jobbar progress { width: 80px; } .jobbar { font-size: 13px; } }
 /* Live paths: keep the end (the file name) when the column is too narrow; the ellipsis goes on the left. */
 .path.tail { direction: rtl; text-align: left; }
+/* Per-disk scan progress: fixed columns and tabular figures, so the live counts and the file
+   being read never resize the table. Current takes what is left and keeps the end of the path. */
+.disks-wrap { overflow-x: auto; }
+table.disks { table-layout: fixed; min-width: 900px; font-variant-numeric: tabular-nums; }
+table.disks .dc-disk { width: 96px; }
+table.disks .dc-state { width: 170px; }
+table.disks .dc-walked { width: 120px; }
+table.disks .dc-new { width: 150px; }
+table.disks .dc-progress { width: 260px; }
+table.disks td { overflow-wrap: anywhere; }
+table.disks td.num { white-space: normal; }
+table.disks td.disk-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.disks td.path { max-width: none; }
+@media (max-width: 640px) {
+  table.disks { min-width: 0; }
+  table.disks .dc-disk { width: 24%; }
+  table.disks .dc-state { width: 38%; }
+  table.disks .dc-progress { width: auto; }
+}
 /* With the status bar showing, a toast at the bottom sits above it, not on it. */
 @media (min-width: 641px) { body:has(.jobbar:not(.idle)) .toasts { bottom: 72px; } }
 
