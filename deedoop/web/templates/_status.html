@@ -74,12 +74,14 @@
     <span class="muted small path tail" title="{{ live.current }}"><bdi>{{ live.current | tail }}</bdi></span></p>
   {% endif %}
   {% if live.disks %}
+  {# Fixed columns: live numbers and file names change every second, so the table must not resize with them. #}
+  <div class="disks-wrap">
   <table class="disks">
-    <thead><tr><th>Disk</th><th>State</th><th class="num hide-phone">Files walked</th><th class="num hide-phone">New / changed</th><th>Progress</th><th class="hide-phone">Current</th></tr></thead>
+    <thead><tr><th class="dc-disk">Disk</th><th class="dc-state">State</th><th class="dc-walked num hide-phone">Files walked</th><th class="dc-new num hide-phone">New / changed</th><th class="dc-progress">Progress</th><th class="dc-current hide-phone">Current</th></tr></thead>
     <tbody>
     {% for name in live.get("disks_order", live.disks.keys()) %}{% set d = live.disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}
       <tr>
-        <td>{{ name }}</td>
+        <td class="disk-name" title="{{ name }}">{{ name }}</td>
         <td><span class="pill {{ 'warn' if d.failed else 'ok' if (dv and (dv.busy or dv.finding)) or d.state in ('walking','hashing','reading') }}">{% if dv and (dv.busy or dv.finding) and not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ d.state or "waiting" }}</span>
           {% if dv and (dv.busy or dv.finding) and dv.phase_no %}<div class="muted small">Phase {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.finding %}: {{ dv.phase_name }}{% endif %}{% if dv.catch_up and not dv.finding %}, catch-up{% endif %}</div>{% endif %}</td>
         <td class="num hide-phone">{{ "{:,}".format(d.walked or 0) }}{% if d.walked_bytes %}<div class="muted small">{{ d.walked_bytes | bytes }}</div>{% endif %}</td>
@@ -113,6 +115,7 @@
     {% endfor %}
     </tbody>
   </table>
+  </div>
   {% endif %}
   {% if log_tail %}
   <ol class="log-tail">
