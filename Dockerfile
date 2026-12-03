@@ -1,7 +1,7 @@
 # deedoop: dedupe your hoard, safely.
 # SC9: the base image is pinned by digest and Python packages by hash
 # (requirements.lock, made with `make lock`). Dependabot proposes updates.
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS build
 WORKDIR /src
 COPY requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes --prefix=/install -r requirements.lock
@@ -10,7 +10,7 @@ COPY deedoop ./deedoop
 RUN pip install --no-cache-dir --no-deps --prefix=/install .
 
 # What the app needs at run time, shared by the test stage and the image.
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS base
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS base
 # ExifTool reads photo and video metadata; ffmpeg (with ffprobe) reads video and
 # audio for milestone 7. `upgrade` pulls in Debian security
 # fixes newer than the pinned base image (Trivy fails the build without them).
