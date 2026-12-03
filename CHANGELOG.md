@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.32.1] - 2026-12-03
+
+The per-disk progress table no longer jumps around while a scan runs. ([#101](https://github.com/SteveRodrigue/deedoop/pull/101))
+
+### Fixed
+
+- The Disk, State, Files walked, New / changed, Progress and Current columns keep their widths during a scan: numbers line up in fixed-width figures, and a long Current file is cut with "…" (its end stays in view). Point at it to see the whole path. On a phone the three columns shown keep their widths too.
+
 ## [0.32.0] - 2026-12-02
 
 Gentle scans now keep each disk about 50% busy instead of reading it at a fixed 40 MB/s, and the benchmark can propose reading every disk at once at that pace. ([#100](https://github.com/SteveRodrigue/deedoop/pull/100))
