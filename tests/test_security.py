@@ -955,3 +955,20 @@ def test_sc8_unraid_var_ini_keeps_only_the_resync_fields(tmp_path, monkeypatch):
     assert set(parity.parse(f.read_text())) == set(parity.FIELDS)
     state = parity.read()
     assert state.running and "SECRET" not in repr(state)
+
+
+def test_sc8_the_deedoop_itself_log_never_holds_a_setup_code(unraid):
+    # The Log page's "deedoop itself" entry keeps lines from a list of modules only:
+    # the setup code auth.py writes to the container log must never reach a page.
+    from deedoop import applog
+
+    applog.install()
+    code = auth.SetupCode().current()  # written to the container log by deedoop.auth
+    logging.getLogger("deedoop.auth").warning("setup code: ABCD-EFGH-JKLM-NPQR")
+    logging.getLogger("deedoop.web").warning("signed in as admin with ABCD-EFGH-JKLM-NPQR")
+    logging.getLogger("deedoop.compact").info("Compacting the index: still working (2 min so far)")
+    text = repr(applog.lines())
+    assert "ABCD-EFGH" not in text and code not in text and "Compacting the index: still working" in text
+    with make_client(unraid) as client:
+        page = client.get("/log?job=-1").text
+        assert "Compacting the index: still working" in page and "ABCD-EFGH" not in page and code not in page

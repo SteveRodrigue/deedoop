@@ -79,6 +79,7 @@ Everything is in `deedoop/`:
 - `tls.py`: built-in HTTPS
 - `control.py`: progress, ETA and the scan log lines
 - `heartbeat.py`: progress lines and "still working" heartbeats in a running job's log (log detail in Setup)
+- `applog.py`: the Log page's "deedoop itself": the latest lines of work outside any job (allowlisted modules only, SC8)
 - `summaries.py`: heavy page totals and checks, shown at once and refreshed in the background
 
 ### Slow queries and pages

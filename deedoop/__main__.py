@@ -18,8 +18,10 @@ from .config import load
 def serve() -> None:
     import uvicorn
 
-    from . import tls
+    from . import applog, tls
     from .tls_port import sniffing_protocol
+
+    applog.install()  # the Log page's "deedoop itself": from the first line on
     from .web.app import create_app
     from .web.startup import StartupGate
     from .worker import Worker

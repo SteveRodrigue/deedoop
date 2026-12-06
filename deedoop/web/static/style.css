@@ -258,7 +258,7 @@ ol.log-tail time { color: var(--muted); flex: none; font-variant-numeric: tabula
 ol.log-tail .msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 ol.log-tail li.warn .msg { color: var(--warn); }
 ol.log-tail li.error .msg { color: var(--err); }
-table.scan-log td.msg { white-space: normal; overflow-wrap: anywhere; }
+table.scan-log td.msg { white-space: pre-wrap; overflow-wrap: anywhere; }  /* a stack trace keeps its lines */
 table.scan-log tr.warn td.msg { color: var(--warn); }
 table.scan-log tr.error td.msg { color: var(--err); }
 table.scan-log tr.progress td.msg { color: var(--muted); }

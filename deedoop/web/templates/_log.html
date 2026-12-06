@@ -2,6 +2,8 @@
 <div id="scan-log" {% if running %}hx-get="/log?job={{ job.id }}&level={{ level }}&partial=1" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
 {% if not job %}
   <p class="muted">No scan yet.</p>
+{% elif job.app and not rows %}
+  <p class="muted">{% if level == "warn" %}No warnings or errors{% else %}Nothing logged{% endif %} since deedoop started.</p>
 {% elif rows %}
   <table class="log scan-log">
     <thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead>
@@ -17,5 +19,6 @@
 {% else %}
   <p class="muted">{% if level == "warn" %}No warnings or errors.{% else %}Nothing logged for this job{% if job.id and not running %} (it ran before deedoop kept logs){% endif %}.{% endif %}</p>
 {% endif %}
+{% if job and job.app and rows %}<p class="muted small">The latest {{ rows | length }} lines since deedoop started; a restart clears them. The container log has them too.</p>{% endif %}
 {% if running %}<p class="muted small">This job is running; new lines appear every few seconds.</p>{% endif %}
 </div>

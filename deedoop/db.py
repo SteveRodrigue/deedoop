@@ -9,6 +9,7 @@ that later milestones fill (``media``, ``sidecars``, ``reviews``,
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import review_sort
+from . import heartbeat, review_sort
 
 # -- upgrades that run in batches ---------------------------------------------
 # A step that rewrites much of a big index (millions of rows, gigabytes of song
@@ -1038,7 +1039,8 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
             started = time.monotonic()
             log.warning("Folding the %.1f GB write-ahead log into the database (once); this can take several "
                         "minutes on a slow disk. The web UI shows a waiting page meanwhile.", wal_size / 1e9)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with heartbeat.ticking(log, "Folding the write-ahead log into the database"):
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             log.warning("Write-ahead log folded in after %.0f s", time.monotonic() - started)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version and version < len(MIGRATIONS):
@@ -1056,11 +1058,13 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
             if isinstance(script, Batched):
                 _run_batched(conn, path, script, i, log)
             else:
-                conn.execute("BEGIN")
-                for stmt in _split(script):
-                    conn.execute(stmt)
-                conn.execute(f"PRAGMA user_version={i}")
-                conn.execute("COMMIT")
+                # one transaction, often one long statement (an index on every file): a line now and then
+                with heartbeat.ticking(log, f"Database version {i}") if version else contextlib.nullcontext():
+                    conn.execute("BEGIN")
+                    for stmt in _split(script):
+                        conn.execute(stmt)
+                    conn.execute(f"PRAGMA user_version={i}")
+                    conn.execute("COMMIT")
             if version and time.monotonic() - started > 5:
                 log.warning("Database version %d done in %.0f s", i, time.monotonic() - started)
         if version and version < len(MIGRATIONS):

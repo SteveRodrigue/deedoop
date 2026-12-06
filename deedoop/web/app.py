@@ -18,7 +18,7 @@ import zipfile
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Form, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -28,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import (
     __version__,
+    applog,
     auth,
     av,
     benchmark,
@@ -66,6 +67,7 @@ from .security import safe_next
 
 HERE = Path(__file__).parent
 LOG_PAGE_LINES = 2000  # lines of a job's log on the /log page: its start and its latest
+APP_LOG = -1           # the Log page's "deedoop itself" entry (applog.py)
 
 # Typed, bounded query and form values (SC7).
 Page = Annotated[int, Query(ge=1, le=1_000_000)]
@@ -166,6 +168,7 @@ class ChangeCounter:
 def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start_worker: bool = True,
                tls_info: TlsInfo | None = None, warm_summaries: bool = True) -> FastAPI:
     cfg = cfg or load_config()
+    applog.install()  # the "deedoop itself" log, from the database upgrade on
     db.init(cfg.db_path)
     # Thumbnails of photos with damaged EXIF made Pillow print warnings with no file
     # name into the container log; scans record them, with the path, in the scan log.
@@ -1686,17 +1689,22 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             c.close()
 
     @app.get("/log", response_class=HTMLResponse)
-    def scan_log(request: Request, job: Annotated[int, Query(ge=0)] = 0, level: Annotated[str, Query(max_length=8)] = "all",
-                 partial: bool = False):
-        """The scan log of one job (milestone 7.5); the latest job by default."""
+    def scan_log(request: Request, job: Annotated[int, Query(ge=APP_LOG)] = 0,
+                 level: Annotated[str, Query(max_length=8)] = "all", partial: bool = False):
+        """The scan log of one job (milestone 7.5); the latest job by default.
+        ``job=-1``: what deedoop itself did outside any job (applog.py)."""
         c = conn()
         try:
             jobs = c.execute("SELECT id, type, state, started_at, finished_at FROM jobs "
                              "WHERE started_at IS NOT NULL ORDER BY id DESC LIMIT ?", (db.LOG_KEEP_JOBS,)).fetchall()
-            chosen = next((j for j in jobs if j["id"] == job), jobs[0] if jobs else None)
             level = level if level in db.LOG_LEVELS else "all"
-            rows, skipped = db.job_log_view(c, chosen["id"], level, LOG_PAGE_LINES) if chosen else ([], 0)
-            running = bool(chosen and chosen["state"] in ("queued", "running"))
+            if job == APP_LOG:
+                chosen: Any = {"id": APP_LOG, "app": True}
+                rows, skipped = applog.lines(db.LOG_LEVELS[level])[-LOG_PAGE_LINES:], 0
+            else:
+                chosen = next((j for j in jobs if j["id"] == job), jobs[0] if jobs else None)
+                rows, skipped = db.job_log_view(c, chosen["id"], level, LOG_PAGE_LINES) if chosen else ([], 0)
+            running = bool(chosen and job != APP_LOG and chosen["state"] in ("queued", "running"))
             ctx = {"jobs": jobs, "job": chosen, "rows": rows, "level": level, "skipped": skipped,
                    "head": db.LOG_HEAD, "running": running, "limit": LOG_PAGE_LINES}
             if partial:

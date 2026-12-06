@@ -554,6 +554,18 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("log-progress-light.png", f"/log?job={jid}", "light")
             snap("log-progress-dark.png", f"/log?job={jid}", "dark")
             snap("log-progress-phone.png", f"/log?job={jid}", "light", PHONE, scale=2, mobile=True)
+            # "deedoop itself": work outside any job, here a compaction of the index as it would log it.
+            import logging
+            clog = logging.getLogger("deedoop.compact")
+            clog.warning("Compacting the index (9.1 GB, 2.9 GB of it free space): more than a quarter of it is free "
+                         "space. Pages keep working; a scan or a saved form stops it, and it is tried again later.")
+            for t in ("2 min", "5 min", "10 min"):
+                clog.info("Compacting the index: still working (%s so far, write-ahead log %s)", t,
+                          {"2 min": "1.2 GB", "5 min": "3.0 GB", "10 min": "5.9 GB"}[t])
+            clog.warning("Index compacted in 13 min: 9.10 GB -> 6.20 GB")
+            snap("log-itself-light.png", "/log?job=-1", "light")
+            snap("log-itself-dark.png", "/log?job=-1", "dark")
+            snap("log-itself-phone.png", "/log?job=-1", "light", PHONE, scale=2, mobile=True)
         browser.close()
 
 
