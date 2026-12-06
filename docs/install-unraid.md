@@ -95,6 +95,8 @@ terminal: copy [`unraid/deedoop.xml`](../unraid/deedoop.xml) through the
 The template also runs the container as `nobody:users` (99:100) with a
 read-only root filesystem, a private `/tmp`, no Linux capabilities and
 `no-new-privileges` (**Extra Parameters**, in the advanced view). Leave them.
+`--cpu-shares=256` there gives other containers the CPU first; see
+[Sharing the server](#sharing-the-server-with-other-containers).
 
 ## 7. Create the admin account
 
@@ -137,16 +139,34 @@ deedoop scans:
    itself. You can choose a fixed cap in MB/s instead (40 MB/s before this
    option existed). **Full speed** is for when nothing else needs the server,
    for example a scheduled night scan.
-2. **Lower the busy target, or read fewer disks at once.** At 50% busy the
+2. **Leave "Step aside while another app reads a disk" on** (from this
+   version). When Jellyfin plays a film, or Plex loads posters, from a disk
+   deedoop is reading, deedoop stops reading that disk until no other app has
+   read it for 15 seconds; its other disks keep their pace. A film or a long
+   library scan holds that disk's part of the scan for as long as it runs. The busy
+   target alone shared the disk's time half and half, and each of deedoop's
+   seeks between the player's reads made the player wait. deedoop tells the
+   two apart from the kernel's counters (the bytes each disk read and the
+   bytes deedoop read); the scan log says when it steps aside.
+3. **Give deedoop a lower CPU share.** Docker gives every container the same
+   share of the CPU, whatever priority the programs inside run at, so
+   deedoop's ffmpeg and ExifTool compete with a Jellyfin transcode as equals.
+   Add `--cpu-shares=256` to **Extra Parameters** (advanced view; the template
+   has it from this version, but a container you already created keeps its
+   own settings): under load deedoop then gets about a tenth of a default
+   container's share, and all the CPU the others leave idle. Setup says
+   when the share is still the default. A gentle scan also runs ffmpeg with
+   one thread instead of one per core.
+4. **Lower the busy target, or read fewer disks at once.** At 50% busy the
    benchmark proposes as many disks as fit in half the speed your controller
    and CPU delivered, often all of them. If your other containers still
    stutter, try 30%, or one disk at a time, the quietest.
-3. **Keep the index on a pool, not the array.** In **Shares > appdata**, the
+5. **Keep the index on a pool, not the array.** In **Shares > appdata**, the
    primary storage should be your cache pool with no move to the array (no pool:
    see [No cache pool](#no-cache-pool)). An
    index on an array disk makes every write update parity too. Setup warns when
    it finds deedoop's database on an array disk.
-4. **Optional: map `/config` to the pool directly**, for example
+6. **Optional: map `/config` to the pool directly**, for example
    `/mnt/cache/appdata/deedoop` instead of `/mnt/user/appdata/deedoop`. The
    `/mnt/user` path goes through Unraid's share layer (`shfs`), which every
    container goes through; the direct path takes deedoop's writes off it. Stop

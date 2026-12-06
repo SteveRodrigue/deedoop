@@ -459,11 +459,19 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
                 "proposal": {"disk_mode": "parallel", "parallel_disks": 2, "fastest_disks": 2, "hash_threads": 1,
                              "solo_mbps": solo, "capacity_mbps": 431.0, "hash_mbps": 5200.0, "cpus": 8}})))
             dbc.commit()
+            # The CPU share tip as a container with Docker's default share sees it.
+            from deedoop import pace
+            cg = work / "cgroup"
+            cg.mkdir(exist_ok=True)
+            (cg / "cpu.weight").write_text("100\n")
+            real_note = pace.cpu_share_note
+            pace.cpu_share_note = lambda cgroup=cg: real_note(cgroup)
             snap("setup-pace-light.png", "/setup", "light", scroll_to="#scan-speed")
             snap("setup-pace-dark.png", "/setup", "dark", scroll_to="#scan-speed")
             snap("setup-pace-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#scan-speed")
             snap("proposal-light.png", "/setup", "light", scroll_to="#proposal")
             snap("proposal-phone.png", "/setup", "light", PHONE, scale=2, mobile=True, scroll_to="#proposal")
+            pace.cpu_share_note = real_note
         browser.close()
 
 

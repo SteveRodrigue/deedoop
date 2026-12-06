@@ -163,6 +163,7 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
     folders = {r["disk"]: r["path"] for r in scan.conn.execute(
         "SELECT disk, path FROM roots WHERE enabled = 1 ORDER BY path DESC")}
     told: set[str] = set()
+    aside_log: dict[str, Callable[[float], None]] = {}  # one "stepping aside" logger per disk, quiet for 10 minutes
     order = {d: i for i, d in enumerate(disks)}
     plan = [s.phase for s in steps]
     pending: dict[str, list[int]] = {d: list(range(len(steps))) for d in disks}
@@ -243,12 +244,20 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
         size = f", {fmt_bytes(todo_bytes)}" if byte_phase else ""
         extra = "; catch-up for files that match files found on other disks since" if catch_up else ""
         st.log("info", f"{disk}: {phase_name(step.phase)} ({len(rows):,} {what}{size}{extra})")
-        with pace.for_disk(settings, folders.get(disk)) as limit:  # gentle: see pace.py
+        if disk not in aside_log:
+            aside_log[disk] = pace.seldom(lambda bps, disk=disk: st.log(
+                "info", f"{disk}: another program is reading this disk ({fmt_bytes(int(bps))}/s), so deedoop waits "
+                        f"until it has been free for {pace.ASIDE_SECONDS:.0f} s"))
+        with pace.for_disk(settings, folders.get(disk), on_aside=aside_log[disk],
+                           checkpoint=ctx.control.checkpoint) as limit:  # gentle: see pace.py
             if disk not in told and pace.busy_target(settings):
                 told.add(disk)
                 st.log("info", f"{disk}: kept about {pace.busy_target(settings)}% busy" if isinstance(limit, pace.Governor)
                        else f"{disk}: its drive's busy time cannot be read here, so it is read at most "
                             f"{pace.limit_bytes(settings) // 1_000_000} MB/s")
+                if isinstance(limit, pace.Governor) and limit.others and limit.seen is None:
+                    st.log("info", f"{disk}: this kernel does not say which program read what, so deedoop cannot "
+                                   "step aside when another program reads this disk")
             got = step.worker(ctx, disk, step.phase, rows, settings)
         st.disk_phase_done(disk)
         return (got if isinstance(got, int) else len(rows)), True

@@ -34,6 +34,7 @@ import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+from . import pace
 from .categories import exts_for
 
 log = logging.getLogger("deedoop.av")
@@ -227,7 +228,8 @@ def parse_probe(data: dict) -> Probe:
 
 def _run(args: list[str], timeout: float) -> bytes:
     # SC3: a list of fixed options plus one checked path; never a shell.
-    res = subprocess.run(args, capture_output=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)  # noqa: S603
+    with pace.helper():  # ffmpeg's reads are not the disk thread's (see pace.py, stepping aside)
+        res = subprocess.run(args, capture_output=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)  # noqa: S603
     if res.returncode != 0:
         msg = res.stderr.decode(errors="replace").strip().splitlines()
         raise RuntimeError((msg[-1] if msg else f"exit code {res.returncode}")[:200])
@@ -257,7 +259,7 @@ FRAME = 32                 # video fingerprint frames are FRAME x FRAME greyscal
 def audio_fingerprint(path: str) -> bytes:
     """The raw Chromaprint fingerprint (little-endian 32-bit words, about 8
     per second) of the first audio stream's first two minutes."""
-    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *_input_args(path),
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *pace.decode_args(), *_input_args(path),
             "-map", "0:a:0", "-t", str(AUDIO_FP_SECONDS), "-f", "chromaprint", "-fp_format", "raw", "-"]
     try:
         out = _run(args, FP_TIMEOUT)
@@ -275,7 +277,7 @@ def _seek(t: float) -> list[str]:
 def video_frame(path: str, t: float) -> bytes:
     """One frame near ``t`` seconds as FRAME x FRAME greyscale bytes (empty if
     there is no frame there)."""
-    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *_seek(t), *_input_args(path),
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *pace.decode_args(), *_seek(t), *_input_args(path),
             "-map", "0:V:0", "-frames:v", "1", "-vf", f"scale={FRAME}:{FRAME}:flags=area,format=gray",
             "-f", "rawvideo", "-"]
     try:
@@ -288,7 +290,7 @@ def video_frame(path: str, t: float) -> bytes:
 def poster(path: str, t: float, width: int = 640) -> bytes:
     """A JPEG of the frame near ``t`` seconds, ``width`` pixels wide. Works for
     any video ffmpeg can decode, including ones a browser cannot play."""
-    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *_seek(t), *_input_args(path),
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *pace.decode_args(), *_seek(t), *_input_args(path),
             "-map", "0:V:0", "-frames:v", "1", "-vf", f"scale={int(width)}:-2", "-q:v", "4",
             "-f", "image2pipe", "-c:v", "mjpeg", "-"]
     try:
@@ -301,7 +303,7 @@ def stream_hash(path: str, size: int) -> bytes:
     """BLAKE2b-256 over the per-stream SHA-256 hashes of the compressed audio and
     video packets (cover art left out). Raises ``RuntimeError`` when ffmpeg
     cannot read the file."""
-    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *_input_args(path),
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-hide_banner", *pace.decode_args(), *_input_args(path),
             "-map", "0:V?", "-map", "0:a?", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"]
     try:
         out = _run(args, HASH_TIMEOUT_BASE + size / HASH_MIN_SPEED)

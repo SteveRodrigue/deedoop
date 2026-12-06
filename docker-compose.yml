@@ -16,6 +16,7 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    cpu_shares: 256  # other containers (Jellyfin, Plex) get the CPU first; deedoop gets what they leave
     # environment:
     #   DEEDOOP_ADMIN_PASSWORD: a long passphrase   # first run only; otherwise use the setup code in the log
     #   DEEDOOP_TRUSTED_PROXIES: 172.18.0.0/16      # only behind a reverse proxy

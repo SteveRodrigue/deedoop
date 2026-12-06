@@ -37,6 +37,12 @@ def test_container_is_locked_down(tpl):
     assert tpl.findtext("Privileged") == "false"
 
 
+def test_other_containers_get_the_cpu_first(tpl):
+    """Docker shares the CPU equally between containers whatever deedoop's
+    priority inside its own; a lower share leaves Jellyfin's transcodes the cores."""
+    assert "--cpu-shares=256" in tpl.findtext("ExtraParams").split()
+
+
 def test_variables_are_ones_the_app_reads(tpl):
     read = set(re.findall(r'env\("([A-Z_]+)"', (ROOT / "deedoop" / "config.py").read_text()))
     for target in _configs(tpl, "Variable"):

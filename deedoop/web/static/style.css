@@ -124,6 +124,8 @@ label.radio.pace { flex-wrap: nowrap; align-items: baseline; }
 .pace-limits { margin: 0 0 8px 26px; }
 .pace-limits label.radio { flex-wrap: nowrap; align-items: baseline; }
 .pace-limits label.radio > span { flex: 1; min-width: 0; }
+.pace-limits label.aside { display: flex; gap: 8px; align-items: baseline; margin: 2px 0 6px 26px; }
+.pace-limits label.aside > span { flex: 1; min-width: 0; }
 .pill { display: inline-block; white-space: nowrap; font-size: 11.5px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .pill.ok { color: var(--ok); border-color: var(--ok); }
 .pill.warn { color: var(--warn); border-color: var(--warn); }

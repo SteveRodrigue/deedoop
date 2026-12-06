@@ -24,6 +24,23 @@ appdata. Reading four array disks flat out made other containers stall
   Where the drive cannot be found (not Linux, an odd mount), or with
   ``gentle_limit`` "mbps", the rate is fixed at ``read_limit_mbps``. This
   holds whatever the scheduler does.
+* Stepping aside (the busy target, ``step_aside`` on): the kernel counts the
+  bytes read from each drive (``/proc/diskstats``) and the bytes each of
+  deedoop's threads read (``/proc/self/task/N/io``). Whatever the drive read
+  that deedoop did not is another program: Jellyfin playing a film, Plex
+  loading posters, a parity update. While that is more than ``OTHERS_BPS``,
+  deedoop does not read that drive at all (Steve chose a full pause over a
+  trickle, 2026-12-06), until the drive has been free of other readers for
+  ``ASIDE_SECONDS``; its other disks keep their pace. Stop and Pause still
+  work while a disk waits.
+  The busy target alone shared the drive's time half and half, and every
+  seek deedoop made between a player's reads made the player wait. While
+  deedoop's own ExifTool or ffmpeg reads (their reads are not the thread's),
+  the drive is not judged.
+* The CPU (gentle only): ffmpeg decodes with one thread. The job's process
+  runs at a lower CPU priority, but Docker gives each container an equal
+  share of the CPU whatever its processes' priority, so Setup suggests a lower
+  ``--cpu-shares`` for the container (:func:`cpu_share_note`).
 * Fewer, larger index commits (gentle only): new rows and hashes are written
   every ``GENTLE_FLUSH_SECONDS`` instead of every 2 seconds, so the cache pool
   sees fewer small writes.
@@ -80,6 +97,14 @@ STEP_DOWN, STEP_UP = 0.5, 1.25  # the most the rate changes in one second
 # files a second, not only by bytes.
 FILE_COST = 256 * 1024
 
+# -- stepping aside (the busy target with step_aside on) ---------------------------------
+# Other programs reading more than this from a drive, in bytes a second, make
+# deedoop step aside on it. Below it: a container's database touching a page,
+# Unraid reading a disk's SMART data, rounding between the two counters.
+OTHERS_BPS = 256 * 1024
+ASIDE_SECONDS = 15.0       # how long the drive must be free of other readers before deedoop speeds up again
+ASIDE_LOG_SECONDS = 600.0  # the scan log says so at most this often per disk
+
 # ioprio_set(2): which, class and level.
 IOPRIO_WHO_PROCESS = 1
 IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE = 2, 3
@@ -107,6 +132,11 @@ def busy_target(settings: dict) -> int:
     return max(MIN_BUSY_PCT, min(pct, MAX_BUSY_PCT))
 
 
+def step_aside(settings: dict) -> bool:
+    """Whether a gentle scan steps aside on a drive another program reads."""
+    return bool(busy_target(settings)) and settings.get("step_aside", True) is not False
+
+
 def limit_bytes(settings: dict) -> int:
     """Bytes per second one disk may be read at with a fixed cap, 0 for no
     cap. With the busy target this is the cap used where the drive's busy
@@ -128,7 +158,8 @@ def describe(settings: dict) -> str:
     if pace_of(settings) != "gentle":
         return "full speed"
     if busy_target(settings):
-        return (f"gentle: other programs' disk reads first, each disk kept about {busy_target(settings)}% busy "
+        aside = ", left alone while another program reads it" if step_aside(settings) else ""
+        return (f"gentle: other programs' disk reads first, each disk kept about {busy_target(settings)}% busy{aside} "
                 f"({limit_bytes(settings) // 1_000_000} MB/s per disk where that cannot be measured)")
     return f"gentle: other programs' disk reads first, at most {limit_bytes(settings) // 1_000_000} MB/s per disk"
 
@@ -170,9 +201,9 @@ class Bucket:
         self.rate, self.burst, self.clock, self.sleep = rate, burst, clock, sleep
         self.t = clock() - burst
 
-    def spend(self, n: int, files: int = 0) -> None:
+    def spend(self, n: int, files: int = 0, rate: int | None = None) -> None:
         now = self.clock()
-        self.t = max(self.t, now - self.burst) + n / self.rate
+        self.t = max(self.t, now - self.burst) + n / (rate or self.rate)
         if (wait := self.t - now) > 0:
             self.sleep(wait)
 
@@ -187,19 +218,45 @@ class Governor(Bucket):
     rate drops in proportion (at most by half); quieter, and the rate rises (at
     most by a quarter), but only if the reader spent most of what the bucket
     allowed, so time spent hashing or decoding never inflates it. Within
-    ``BUSY_DEADBAND`` points of the target nothing changes."""
+    ``BUSY_DEADBAND`` points of the target nothing changes.
+
+    ``others()``, when given, returns the bytes other programs have read from
+    the drive so far (the drive's reads less deedoop's), or None when that
+    cannot be told. More than ``OTHERS_BPS`` in a look and the reader steps
+    aside: ``spend`` waits, reading nothing, until ``ASIDE_SECONDS`` pass
+    without other readers, calling ``checkpoint()`` (the job's pause and stop)
+    about once a second. The learned rate is kept for when it ends.
+    ``on_aside(bps)`` is called when a step aside begins."""
 
     def __init__(self, busy_ms: Callable[[], dict[str, int] | None], target: int, rate: int = START_RATE,
-                 file_cost: int = FILE_COST, clock=time.monotonic, sleep=time.sleep):
+                 file_cost: int = FILE_COST, clock=time.monotonic, sleep=time.sleep,
+                 others: Callable[[], int | None] | None = None,
+                 on_aside: Callable[[float], None] | None = None,
+                 checkpoint: Callable[[], None] | None = None):
         super().__init__(rate, clock=clock, sleep=sleep)
         self.busy_ms, self.target, self.file_cost = busy_ms, target, file_cost
+        self.others, self.on_aside, self.checkpoint = others, on_aside, checkpoint
         self.spent = 0
         self.since = clock()
         self.ticks = busy_ms()
+        self.seen = others() if others else None
+        self.helpers = 0            # deedoop's own ExifTool or ffmpeg reading for this thread right now
+        self.helper_seen = False    # ... at any time since the last look
+        self.aside_until = 0.0
         self.busy: float | None = None  # the last busy share seen, for the status line
+        self.other_bps: float | None = None  # what other programs read in the last look, bytes a second
+
+    @property
+    def aside(self) -> bool:
+        return self.clock() < self.aside_until
 
     def spend(self, n: int, files: int = 0) -> None:
         self._adjust()
+        while self.aside:  # another program is reading this drive: wait for it to finish
+            if self.checkpoint:
+                self.checkpoint()
+            self.sleep(max(0.01, min(GOVERN_SECONDS, self.aside_until - self.clock())))
+            self._adjust()
         cost = n + files * self.file_cost
         self.spent += cost
         super().spend(cost)
@@ -210,19 +267,29 @@ class Governor(Bucket):
         if window < GOVERN_SECONDS:
             return
         ticks = self.busy_ms()
+        seen = self.others() if self.others else None
+        if seen is not None and self.seen is not None and not self.helper_seen and not self.helpers:
+            self.other_bps = max(0, seen - self.seen) / window
+            if self.other_bps >= OTHERS_BPS:
+                if now >= self.aside_until and self.on_aside:
+                    self.on_aside(self.other_bps)
+                self.aside_until = now + ASIDE_SECONDS
         if ticks and self.ticks and ticks.keys() == self.ticks.keys() \
                 and all(ticks[d] >= self.ticks[d] for d in ticks):
             busy = min(100.0, 100.0 * max(ticks[d] - self.ticks[d] for d in ticks) / (window * 1000))
             used = self.spent / (window * self.rate)
             self.busy = busy
-            if busy > self.target + BUSY_DEADBAND:
+            if now < self.aside_until:
+                factor = 1.0  # the reader waits for the other program: keep what was learned
+            elif busy > self.target + BUSY_DEADBAND:
                 factor = max(STEP_DOWN, self.target / busy)
             elif busy < self.target - BUSY_DEADBAND and used >= 0.8:
                 factor = min(STEP_UP, self.target / max(busy, 1.0))
             else:
                 factor = 1.0
             self.rate = int(max(MIN_RATE, min(self.rate * factor, MAX_RATE)))
-        self.ticks, self.since, self.spent = ticks, now, 0
+        self.ticks, self.since, self.spent, self.seen = ticks, now, 0, seen
+        self.helper_seen = self.helpers > 0
 
 
 _local = threading.local()
@@ -246,16 +313,71 @@ def limited(rate: int) -> contextlib.AbstractContextManager[Bucket | None]:
 
 
 def for_disk(settings: dict, folder: str | Path | None, proc: str | Path = "/proc",
-             sys_block: str | Path = "/sys/dev/block") -> contextlib.AbstractContextManager[Bucket | None]:
+             sys_block: str | Path = "/sys/dev/block",
+             on_aside: Callable[[float], None] | None = None,
+             checkpoint: Callable[[], None] | None = None) -> contextlib.AbstractContextManager[Bucket | None]:
     """The limit for one disk's reader thread: the busy target when the
     drive holding ``folder`` can be found, else the fixed cap (or none at
-    full speed)."""
+    full speed). ``on_aside(bps)`` is told when the reader steps aside for
+    another program; ``checkpoint()`` is called while it waits."""
     target = busy_target(settings)
     if target and folder is not None:
         devices = drives_of(folder, proc, sys_block)
         if devices:
-            return _with_bucket(Governor(lambda: busy_ms(devices, proc), target))
+            others = None
+            if step_aside(settings):
+                def others() -> int | None:
+                    drive, own = drive_reads(devices, proc), own_reads(proc)
+                    return None if drive is None or own is None else drive - own
+            return _governed(Governor(lambda: busy_ms(devices, proc), target, others=others, on_aside=on_aside,
+                                      checkpoint=checkpoint))
     return limited(limit_bytes(settings))
+
+
+def seldom(fn: Callable[[float], None], every: float = ASIDE_LOG_SECONDS,
+           clock=time.monotonic) -> Callable[[float], None]:
+    """``fn``, but called at most once every ``every`` seconds (for the scan log)."""
+    last = [-every]
+
+    def call(bps: float) -> None:
+        if clock() - last[0] >= every:
+            last[0] = clock()
+            fn(bps)
+    return call
+
+
+# Native ids of the threads reading one disk each under a governor: what one
+# of them read is not "deedoop" for the drives the others read.
+_disk_threads: set[int] = set()
+_disk_threads_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _governed(gov: Governor) -> Iterator[Bucket | None]:
+    me = threading.get_native_id()
+    with _disk_threads_lock:
+        _disk_threads.add(me)
+    try:
+        with _with_bucket(gov) as b:
+            yield b
+    finally:
+        with _disk_threads_lock:
+            _disk_threads.discard(me)
+
+
+@contextlib.contextmanager
+def helper() -> Iterator[None]:
+    """Around a run of ExifTool or ffmpeg for this thread: their reads are not
+    the thread's, so the drive is not judged for other readers meanwhile."""
+    b = getattr(_local, "bucket", None)
+    if isinstance(b, Governor):
+        b.helpers += 1
+        b.helper_seen = True
+    try:
+        yield
+    finally:
+        if isinstance(b, Governor):
+            b.helpers -= 1
 
 
 def spend(n: int, files: int = 0) -> None:
@@ -342,6 +464,84 @@ def busy_ms(devices: list[str], proc: str | Path = "/proc") -> dict[str, int] | 
         if len(f) >= 13 and f[2] in devices and f[12].isdigit():
             ticks[f[2]] = int(f[12])
     return ticks if len(ticks) == len(devices) else None
+
+
+def drive_reads(devices: list[str], proc: str | Path = "/proc") -> int | None:
+    """Bytes read from these drives so far (sectors read, field 6 of
+    /proc/diskstats, are 512 bytes whatever the drive's sector size). None
+    when a drive is missing."""
+    text = _read(Path(proc) / "diskstats")
+    if text is None:
+        return None
+    total, found = 0, set()
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 13 and f[2] in devices and f[5].isdigit():
+            total += int(f[5]) * 512
+            found.add(f[2])
+    return total if len(found) == len(devices) else None
+
+
+def _io_read_bytes(path: Path) -> int | None:
+    m = re.search(r"^read_bytes:\s*(\d+)$", _read(path) or "", re.M)
+    return int(m.group(1)) if m else None
+
+
+def own_reads(proc: str | Path = "/proc") -> int | None:
+    """Bytes deedoop's job process has had read from storage so far, less what
+    its other disk threads read: this thread's reads plus the index's, the
+    finished ExifTool and ffmpeg runs' and other threads'. Needs the kernel's
+    per-task I/O accounting; None without it."""
+    proc = Path(proc)
+    total = _io_read_bytes(proc / "self" / "io")
+    if total is None:
+        return None
+    me = threading.get_native_id()
+    with _disk_threads_lock:
+        others = [t for t in _disk_threads if t != me]
+    return total - sum(_io_read_bytes(proc / "self" / "task" / str(t) / "io") or 0 for t in others)
+
+
+# -- the CPU -----------------------------------------------------------------------------
+
+_gentle_cpu = False
+
+
+def set_cpu_pace(pace: str) -> None:
+    """In the job's process: how much CPU its helpers may take (see
+    :func:`decode_args`)."""
+    global _gentle_cpu
+    _gentle_cpu = pace == "gentle"
+
+
+def decode_args() -> list[str]:
+    """ffmpeg options for a gentle job: one decoding thread and one filter
+    thread, instead of one per core, so a Jellyfin or Plex transcode keeps the
+    cores. Fingerprints read a few frames and two minutes of sound, so they
+    hardly slow down."""
+    return ["-threads", "1", "-filter_threads", "1"] if _gentle_cpu else []
+
+
+CPU_SHARES = 256  # the template's --cpu-shares: about a tenth of a default container's share
+
+
+def cpu_share_note(cgroup: str | Path = "/sys/fs/cgroup") -> str | None:
+    """A Setup tip when the container still has Docker's default CPU share,
+    the same as every other container's, whatever its processes' priority.
+    None when the share is already lower or cannot be read."""
+    cg = Path(cgroup)
+    weight = _read(cg / "cpu.weight")  # cgroup v2: 100 by default, --cpu-shares=256 gives 10
+    shares = _read(cg / "cpu" / "cpu.shares") or _read(cg / "cpu,cpuacct" / "cpu.shares")  # v1: 1024 by default
+    try:
+        default = int(weight) >= 100 if weight else int(shares) >= 1024 if shares else False
+    except ValueError:
+        return None
+    if not default:
+        return None
+    return (f"deedoop has the same CPU share as every other container, so while ffmpeg or ExifTool work it competes "
+            f"with Jellyfin or Plex as an equal. Add --cpu-shares={CPU_SHARES} to Extra Parameters in the "
+            "container's settings (Advanced view): deedoop then gets the CPU that the others leave over, and all of "
+            "it when they are idle.")
 
 
 # -- where the index lives ---------------------------------------------------------------
