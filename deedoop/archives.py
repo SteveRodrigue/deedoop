@@ -31,7 +31,7 @@ import blake3
 import xxhash
 
 from . import pace
-from .hashing import EDGE, SMALL, Expected, FileChanged, _open
+from .hashing import EDGE, SMALL, Expected, FileChanged, _drop_cache, _open
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, image_hash_for
 from .limits import MAX_DEPTH, ArchiveTooLarge, Budget
 from .metadata import Media, camera_name, normalise_date
@@ -401,6 +401,7 @@ def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
             raise FileChanged()
+        _drop_cache(f.fileno())  # a 50 GB Takeout would push every other container's files out of RAM
 
 
 def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,

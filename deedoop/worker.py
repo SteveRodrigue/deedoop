@@ -178,6 +178,7 @@ def _lower_io_priority(cfg: AppConfig) -> None:
     except Exception:  # noqa: BLE001 - no settings yet: be gentle
         which = "gentle"
     pace.set_io_priority(which)
+    pace.set_cpu_pace(which)  # gentle: ffmpeg decodes with one thread
 
 
 def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, control: Control,

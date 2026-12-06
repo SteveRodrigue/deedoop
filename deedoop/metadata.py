@@ -14,6 +14,8 @@ import shutil
 from dataclasses import dataclass
 from typing import Self
 
+from . import pace
+
 log = logging.getLogger("deedoop.metadata")
 
 TAGS = [
@@ -154,7 +156,8 @@ class Reader:
         if not all(safe_for_exiftool(p) for p in paths):
             raise ValueError("unsafe path for ExifTool")  # read() filters them first; never reached
         args = [f"-{t}" for t in TAGS] + ["-j", "-charset", "filename=utf8", *paths]
-        out = self._et.execute(*args)
+        with pace.helper():  # ExifTool's reads are not the disk thread's (see pace.py, stepping aside)
+            out = self._et.execute(*args)
         return json.loads(out) if out else []
 
     def read(self, paths: list[str]) -> dict[str, Media]:

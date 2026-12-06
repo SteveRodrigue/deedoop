@@ -191,6 +191,7 @@
     <span class="muted small">1 suits spinning disks; more helps only on fast SSDs</span></label>
   <h3 id="scan-speed">Sharing the server</h3>
   <p class="muted small">The disks deedoop reads are the ones your other containers use, and the index sits with their appdata.</p>
+  {% if cpu_note %}<p class="bench-note small">{{ cpu_note }}</p>{% endif %}
   {% for n in index_notes %}<p class="{{ 'flash err' if n.level == 'err' else 'bench-note' }} small">{{ n.text }}{% if n.guide %}
     <a href="{{ n.guide }}">What this means and what you can do</a>{% endif %}</p>{% endfor %}
   <label class="radio pace"><input type="radio" name="scan_pace" value="gentle" {{ "checked" if settings.scan_pace != "full" }}>
@@ -201,6 +202,10 @@
       <span>How busy it is: about <input type="number" name="busy_target_pct" min="10" max="90" value="{{ settings.busy_target_pct }}" aria-label="Busy percent per disk" style="width:4.5em">% busy
       <span class="muted small">(default 50%: the Busy column of the monitor at the top right. deedoop slows down when
       another container, a parity update or the index keeps the disk busier, and speeds up when it is quiet.)</span></span></label>
+    <label class="aside"><input type="checkbox" name="step_aside" value="1" {{ "checked" if settings.step_aside is not false }}>
+      <span>Step aside while another app reads a disk
+      <span class="muted small">(Jellyfin playing a film, Plex loading posters: deedoop stops reading that disk until the
+      app has left it alone for 15 seconds, so playback and browsing never wait on deedoop. Its other disks keep their pace.)</span></span></label>
     <label class="radio"><input type="radio" name="gentle_limit" value="mbps" {{ "checked" if settings.gentle_limit == "mbps" }}>
       <span>A fixed speed: at most <input type="number" name="read_limit_mbps" min="5" max="2000" value="{{ settings.read_limit_mbps }}" aria-label="MB/s per disk" style="width:5em"> MB/s
       <span class="muted small">(also used for a disk whose busy time this container cannot see)</span></span></label>

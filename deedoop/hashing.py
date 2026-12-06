@@ -98,6 +98,9 @@ def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
             h.update(tail)
             full = None
         _check(fd, exp)
+        # Millions of small photos would push other containers' files out of
+        # the page cache (Jellyfin's posters, its database): read once, dropped.
+        _drop_cache(fd)
         return h.digest(), full
     finally:
         os.close(fd)
@@ -131,8 +134,7 @@ def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpo
         if read != exp.size:
             raise FileChanged()
         _check(fd, exp)
-        if exp.size > SMALL:
-            _drop_cache(fd)
+        _drop_cache(fd)  # see partial_hash
         return h.digest()
     finally:
         os.close(fd)

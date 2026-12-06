@@ -32,7 +32,7 @@ The image is built by GitHub Actions and published to `ghcr.io/steverodrigue/dee
 ```sh
 docker build -t deedoop .
 docker run -d --name deedoop -p 8080:8080 --user 99:100 \
-  --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+  --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges --cpu-shares=256 \
   -v /mnt:/mnt:ro,rslave -v /mnt/user/appdata/deedoop:/config deedoop
 ```
 

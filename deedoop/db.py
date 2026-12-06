@@ -801,6 +801,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scan_pace": "gentle",
     "gentle_limit": "busy",
     "busy_target_pct": 50,
+    # With the busy target: read a disk at a trickle while another program
+    # reads it (Jellyfin playing a film), until it is free again (pace.py).
+    "step_aside": True,
     "read_limit_mbps": 40,
     # BLAKE3 threads per large file. 1 is right for spinning disks.
     "hash_threads": 1,

@@ -652,6 +652,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           chromaprint=av.tools_available() and av.chromaprint_available(),
                           tls=tls_info or TlsInfo(), request_https=network.is_https(request),
                           renew_days=RENEW_DAYS, index_notes=pace.index_notes(cfg.config_dir, cfg.mnt),
+                          cpu_note=pace.cpu_share_note(),
                           events=auth.recent_events(c) if request.state.session else [], **job_view(c))
         finally:
             c.close()
@@ -708,6 +709,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         read_limit_mbps: int = Form(pace.DEFAULT_LIMIT_MBPS),
         gentle_limit: str = Form("busy"),
         busy_target_pct: int = Form(pace.DEFAULT_BUSY_PCT),
+        step_aside: str = Form(""),
         schedule_enabled: str = Form(""),
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
@@ -763,6 +765,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "read_limit_mbps": max(pace.MIN_LIMIT_MBPS, min(read_limit_mbps, pace.MAX_LIMIT_MBPS)),
                 "gentle_limit": gentle_limit,
                 "busy_target_pct": max(pace.MIN_BUSY_PCT, min(busy_target_pct, pace.MAX_BUSY_PCT)),
+                "step_aside": bool(step_aside),
                 "schedule_enabled": bool(schedule_enabled),
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,
