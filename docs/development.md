@@ -80,18 +80,18 @@ Everything is in `deedoop/`:
 - `control.py`: progress, ETA and the scan log lines
 - `heartbeat.py`: progress lines and "still working" heartbeats in a running job's log (log detail in Setup)
 - `applog.py`: the Log page's "deedoop itself": the latest lines of work outside any job (allowlisted modules only, SC8)
-- `summaries.py`: heavy page totals and checks, shown at once and refreshed in the background
+- `totals.py`: the page totals (Dashboard, disks, Duplicates tabs, Checks), saved at the end of each job that changes them; pages only read them
+- `summaries.py`: the counts that still follow web changes (marks, Review removals) and the Organize preview, refreshed in the background
 
 ### Slow queries and pages
 
-A page never runs a query that reads much of the index while you wait.
-Profile a new list or total against a two-million-file index, and put
-anything slow behind `summaries.py`: `sums.get(conn, key, compute)` returns
-the last result at once (fresh or not) and starts a refresh; pass the
-snapshot and the ids of the elements that show it as `heavy=` to `render()`,
-and `_counts_status.html` fetches the page again with htmx (`hx-select-oob`)
-until it is fresh. Results that should be ready after a scan are registered
-with `sums.register`. Check the plan of every new query with `EXPLAIN QUERY
+A page never runs a query that reads much of the index while you wait, and
+nothing counts in the background on its own. Profile a new list or total
+against a two-million-file index. A total that only jobs change goes in
+`totals.COMPUTES`: the job works it out at its end, while the index is still
+in memory, and pages read it with `totals.read(conn, key)` and show
+`as_of(total)` (`_as_of.html`). Counts that a click changes stay small live
+queries, or (until they move) behind `summaries.py`. Check the plan of every new query with `EXPLAIN QUERY
 PLAN`: without `ANALYZE`, SQLite often starts from `files_size` and reads
 every file (`CROSS JOIN` or `INDEXED BY` fix the order).
 

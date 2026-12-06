@@ -397,6 +397,13 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("disks-table-dark.png", "/", "dark", scroll_to="table.disks")
             snap("disks-table-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="table.disks")
         client.post("/scan/stop")
+        if extra:  # page totals: the "As of" line and Setup's Recount totals card
+            wait_idle(client)
+            snap("totals-setup-light.png", "/setup", "light", scroll_to="#totals")
+            snap("totals-setup-dark.png", "/setup", "dark", scroll_to="#totals")
+            snap("totals-setup-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#totals")
+            snap("totals-dashboard-dark.png", "/", "dark")
+            snap("totals-dashboard-phone.png", "/", "light", PHONE, scale=2, mobile=True)
         if extra:  # not in the README: screens for pull requests (video stills, archives, removing every copy)
             import sqlite3
             ids = dict(sqlite3.connect(work / "config/deedoop.db").execute(
