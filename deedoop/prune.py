@@ -39,6 +39,11 @@ _GONE = """
                        AND a.undone_at IS NULL AND ai.status = 'done')
 """
 _ALL = _GONE.replace("AND state = 'gone' ", "")
+# An archive file that was read is parked, not dropped, until the archive phase
+# has run: it may only have moved, and then its contents move with it instead
+# of being read again (archive_index.move_archive). drop_parked drops the rest.
+_PARK = " AND id NOT IN (SELECT file_id FROM archives)"
+_PARKED = _GONE.replace("root_id = ? AND ", "") + " AND id IN (SELECT file_id FROM archives)"  # noqa: S608 - SC5: fixed text, no values
 
 
 def _delete_ids(conn: sqlite3.Connection, ids: list[int], batch: int = BATCH) -> int:
@@ -56,7 +61,14 @@ def drop_gone(conn: sqlite3.Connection, root_id: int, batch: int = BATCH) -> int
     noted gone before this version, or by a change), except undoable removals.
     Their archive members, hashes and the rest go with them. Returns how many
     files on disk were dropped."""
-    ids = [r[0] for r in conn.execute(_GONE, (root_id,))]
+    ids = [r[0] for r in conn.execute(_GONE + _PARK, (root_id,))]
+    return _delete_ids(conn, ids, batch)
+
+
+def drop_parked(conn: sqlite3.Connection, batch: int = BATCH) -> int:
+    """Drop the archive files a walk found gone that did not turn up anywhere
+    else (see _PARK), with their members. Returns how many."""
+    ids = [r[0] for r in conn.execute(_PARKED)]
     return _delete_ids(conn, ids, batch)
 
 
