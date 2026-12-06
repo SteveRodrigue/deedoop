@@ -1198,7 +1198,7 @@ def _refresh_groups(conn, file_ids: set[int]) -> None:
 
         rebuild_similar_groups(conn, _threshold(s) or 0)
     if scanners.media_kinds(s) and _ids(
-            conn, "SELECT gm.file_id FROM group_members gm JOIN groups g ON g.id = gm.group_id "
+            conn, "SELECT gm.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
                   "WHERE g.method IN ('media', 'media_similar') AND gm.file_id IN ({0})", ids):
         from . import media_similar
         from .media_index import rebuild_media_groups
