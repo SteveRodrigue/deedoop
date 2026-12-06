@@ -11,6 +11,20 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.39.0] - 2026-12-06
+
+Nothing counts in the background any more: Review decisions and marks update their own numbers at once, so no page says "being worked out". ([#115](https://github.com/SteveRodrigue/deedoop/pull/115))
+
+### Changed
+
+- Review's counts, the "copies you chose not to keep in Review" line on the Changes screen and the similar-photo numbers on the Dashboard and Duplicates now follow each decision at once, without counting again. They are saved by the jobs like the other page totals; a new match closeness counts them again as a job.
+- The marked total (Duplicates, Changes) is read from the marks alone: each mark keeps its file's size. On a cold array disk it took a minute for 20,000 marks, and with no marks at all SQLite read every file.
+- Finding the copies you chose not to keep in Review starts from your decisions instead of every similar pair: about ten minutes on a cold two-million-file index before, seconds now.
+
+### Removed
+
+- The background counting behind the pages, and its "newer ones are being worked out" line. An uncounted number shows "–".
+
 ## [0.38.0] - 2026-12-06
 
 The Dashboard, Duplicates and Checks totals no longer recount in the background: each job saves them as it ends. ([#114](https://github.com/SteveRodrigue/deedoop/pull/114))
