@@ -1,6 +1,8 @@
 # Pitch: find other versions of the same song
 
-Status: idea, not scheduled. Listed in [ROADMAP.md](../../ROADMAP.md).
+Status: part 1 (offline wider matching) shipped in December 2026: any length,
+any start in the first two minutes, labelled "Other version" in Review. Parts 2
+to 4 (online, opt-in) are still ideas, listed in [ROADMAP.md](../../ROADMAP.md).
 
 ## The problem
 
@@ -73,11 +75,12 @@ write, so a later step through the Changes screen and `safepath`).
 
 ## Open questions
 
-1. Ship part 1 (offline wider matching) on its own first?
+1. ~~Ship part 1 (offline wider matching) on its own first?~~ Yes (Steve, 2026-12-06).
 2. How loose may the offline matching get before Review fills with false
    pairs? This needs testing on a real collection.
-3. Should "same recording, different master" pair automatically, or only when
-   lengths are close too (a radio edit is shorter, but is it a duplicate)?
+3. ~~Should "same recording, different master" pair automatically, or only when
+   lengths are close too?~~ Any length, labelled "Other version" in Review
+   (Steve, 2026-12-06).
 4. Ship a project AcoustID key, or ask each user to register one? A project key
    has to be registered under a public name, which touches the no-publishing
    rule.

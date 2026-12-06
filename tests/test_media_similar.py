@@ -29,6 +29,17 @@ def tune(path: Path, seed: int, color: str = "pink", base: int = 220, step: int 
     return path
 
 
+def song(path: Path, seed: int, seconds: int = 100) -> Path:
+    """Like :func:`tune`, but the notes follow a hash of the time, so the song
+    never repeats itself and only one line-up of two copies matches."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    note = f"floor(mod(abs(sin(floor(t*3)*12.9898+{seed})*43758.5453),12))"
+    ff("-f", "lavfi", "-i", f"anoisesrc=d={seconds}:c=pink:seed={seed}:a=0.3",
+       "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(2*PI*t*(220*pow(2,{note}/12)))':d={seconds}",
+       "-filter_complex", "[0][1]amix=inputs=2", "-ar", "44100", "-ac", "2", str(path))
+    return path
+
+
 def encode(src: Path, dst: Path, *args: str) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     ff("-i", str(src), *args, str(dst))
@@ -82,6 +93,49 @@ def test_audio_score_finds_the_offset():
     assert off == 16 and score > 0.97
     other = rng.integers(0, 2**32, 900, dtype=np.uint64).astype(np.uint32)
     assert media_similar.audio_score(a, other)[0] < 0.6
+
+
+def _fp(n: int, seed: int) -> np.ndarray:
+    return np.random.default_rng(seed).integers(0, 2**32, n, dtype=np.uint64).astype(np.uint32)
+
+
+def _row(i: int, fp: np.ndarray, seconds: float) -> dict:
+    return {"id": i, "dev": 1, "inode": i, "duration": seconds, "fp": fp.astype("<u4").tobytes(), "b3": None, "sh": None}
+
+
+def _noisy(fp: np.ndarray, every: int = 9) -> np.ndarray:
+    out = fp.copy()
+    out[::every] ^= np.uint32(0x0101)  # a few bits flipped by the re-encode, never the index bits of most words
+    return out
+
+
+def test_offset_peaks_find_any_line_up():
+    a = _fp(948, 11)
+    for off in (0, 96, 300, -200):
+        b = _noisy(a[off:] if off >= 0 else np.r_[_fp(-off, 12), a])
+        assert media_similar.offset_peaks(a, b)[0] == off
+    assert media_similar.offset_peaks(a, _fp(948, 13)) == []
+
+
+def test_other_versions_pair_at_any_length():
+    """Songs beyond the re-encode window pair as other versions: leading
+    silence, a cut intro (radio edit), a song cut from a longer file. A short
+    accidental overlap and an unrelated song do not."""
+    album = _fp(948, 21)  # 120 s fingerprinted of a 4:40 song
+    silence = _noisy(np.r_[np.zeros(96, dtype=np.uint32), album[:852]])  # 12 s of silence first
+    edit = _noisy(album[200:])  # a radio edit: 25 s shorter intro, 1:30 shorter overall
+    part = _noisy(album[480:840])  # 45 s cut from the middle of the opening
+    brief = np.r_[_fp(800, 22), album[100:200]]  # only 12 s in common: not another version
+    items = [_row(1, album, 280.0), _row(2, silence, 292.0), _row(3, edit, 190.0), _row(4, part, 45.0),
+             _row(5, _fp(948, 23), 280.0), _row(6, brief, 120.0)]
+    found = {(a, b): off for a, b, _, off in media_similar.audio_pairs(items)}
+    assert {(1, 2), (1, 3), (1, 4)} <= set(found)
+    assert found[(1, 2)] == -12.0 and found[(1, 3)] == 25.0
+    assert not any(5 in p or 6 in p for p in found)
+    assert media_similar.other_version("audio", 280.0, 190.0, 25.0)
+    assert media_similar.other_version("audio", 280.0, 281.0, 12.0)
+    assert not media_similar.other_version("audio", 280.0, 281.0, 1.5)
+    assert not media_similar.other_version("video", 280.0, 190.0, 0.0)
 
 
 def test_blank_frames_are_left_out():
@@ -205,6 +259,37 @@ def test_turning_it_off_drops_pairs_groups_and_marks(unraid, conn, library):
     assert conn.execute("SELECT COUNT(*) FROM marks WHERE method = 'media_similar'").fetchone()[0] == 0
     # The decision is kept for when it is turned back on.
     assert conn.execute("SELECT COUNT(*) FROM media_reviews").fetchone()[0] == 1
+
+
+@needs_chromaprint
+def test_other_versions_of_a_song_go_to_review(unraid, conn):
+    from tests.test_web import make_client
+
+    m = unraid.mnt
+    album = song(m / "disk1/Docs/Music/Album/04 Harbour Lights.flac", seed=3)
+    (m / "disk1/Docs/Music/Best Of").mkdir(parents=True)
+    ff("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-i", str(album), "-filter_complex",
+       "[0]atrim=duration=12[s];[s][1]concat=n=2:v=0:a=1", "-c:a", "libmp3lame", "-b:a", "192k",
+       str(m / "disk1/Docs/Music/Best Of/11 Harbour Lights.mp3"))  # 12 s of silence first
+    (m / "disk2/Docs/Radio").mkdir(parents=True)
+    ff("-i", str(album), "-ss", "20", "-t", "60", "-c:a", "libmp3lame", "-b:a", "128k",
+       str(m / "disk2/Docs/Radio/Harbour Lights (radio edit).mp3"))
+    song(m / "disk2/Docs/Music/Other/Paper Boats.flac", seed=9)
+    db.set_settings(conn, {"shares": ["Docs"]})
+    scan(unraid)
+    found = pairs(conn)
+    assert ("audio", frozenset({"04 Harbour Lights.flac", "11 Harbour Lights.mp3"})) in found
+    assert ("audio", frozenset({"04 Harbour Lights.flac", "Harbour Lights (radio edit).mp3"})) in found
+    assert not any("Paper Boats.flac" in p for _, p in found)
+    # All three are one group, with the lossless album track as the keeper.
+    gid = conn.execute("SELECT group_id FROM group_members WHERE file_id = ?",
+                       (fid(conn, "04 Harbour Lights.flac"),)).fetchone()[0]
+    members = queries.group_members(conn, [gid])[gid]
+    assert len(members) == 3 and next(x for x in members if x["keeper"])["user_path"].endswith(".flac")
+    with make_client(unraid) as client:
+        r = client.get("/review?kind=media")
+        assert "Other version" in r.text and "Another version of the same song" in r.text
+        assert "Keeping the suggested copy frees" in r.text and "longer on the" in r.text
 
 
 @needs_ffmpeg

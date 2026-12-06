@@ -1107,7 +1107,7 @@ def _recording(conn: sqlite3.Connection, file_id: int) -> dict | None:
 
 def media_pair_view(conn: sqlite3.Connection, pair: sqlite3.Row) -> dict | None:
     """Both copies of a re-encoded pair, the fields that differ and the suggested keeper."""
-    from .media_similar import keeper_rank
+    from .media_similar import keeper_rank, other_version
 
     a, b = _recording(conn, pair["a"]), _recording(conn, pair["b"])
     if a is None or b is None:
@@ -1119,14 +1119,20 @@ def media_pair_view(conn: sqlite3.Connection, pair: sqlite3.Row) -> dict | None:
         hints.append("same name")
     if a["title"] and a["title"] == b["title"]:
         hints.append("same title")
+    version = other_version(pair["kind"], a["seconds"], b["seconds"], pair["offset"])
+    if version and a["seconds"] and b["seconds"] and abs(a["seconds"] - b["seconds"]) > 1:
+        hints.append(f"{fmt_duration(abs(a['seconds'] - b['seconds']))} longer on the "
+                     f"{'left' if a['seconds'] > b['seconds'] else 'right'}")
     if pair["offset"]:
-        hints.append(f"{abs(pair['offset']):g} s offset")
+        hints.append(f"starts {abs(pair['offset']):g} s apart")
+    keeper = "a" if keeper_rank(a) >= keeper_rank(b) else "b"
+    frees = (b if keeper == "a" else a)["size"]  # pairs are never one file twice (media_similar._same)
     kept = None
     if pair["decision"] in ("keep_a", "keep_b") and pair["keep"] is not None:
         kept = a["name"] if pair["keep"] == pair["ka"] else b["name"]
     score = round(100 * pair["score"])
     return {"a": a, "b": b, "kind": pair["kind"], "score": score, "offset": pair["offset"], "hints": hints,
-            "differs": differs, "keeper": "a" if keeper_rank(a) >= keeper_rank(b) else "b", "kept": kept,
+            "differs": differs, "keeper": keeper, "kept": kept, "version": version, "frees": frees,
             "decision": pair["decision"], "decided_at": pair["decided_at"],
             "strength": "close" if score >= 95 else "likely" if score >= (90 if pair["kind"] == "audio" else 75)
             else "loose"}
