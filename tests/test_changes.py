@@ -659,42 +659,32 @@ def test_a_hardlinked_archive_is_not_read_again(unraid, conn, dups):
 
 
 # -- issue #79: the Changes page never checks every mark's folder itself -----------------
+# Since 2026-12-06 it checks them in the page, from the marks first (it used to
+# read every file of the index for 53 marks, in the background, for minutes),
+# and past PREVIEW_MARKS not at all: the removal skips and lists them.
 
 
-def test_the_changes_page_checks_the_folders_in_the_background(unraid, conn, dups, monkeypatch):
-    import threading
-
+def test_the_changes_page_checks_the_marks_folders_from_the_marks(unraid, conn, dups, monkeypatch):
+    from deedoop.web import app as app_mod
     from tests.test_web import make_client
 
     allow(conn)
     gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
     changes.mark_group(conn, gid, fid(conn, "a.bin"))
-    release, calls = threading.Event(), []
     real = changes.removal_preview
-
-    def slow(c, mnt, mode="quarantine"):
-        calls.append(threading.current_thread().name)
-        release.wait(10)
-        return {**real(c, mnt, mode), "skipped": 1, "skips": {"a test reason": {"files": 1, "bytes": 5}}}
-
-    from deedoop import summaries
-
-    monkeypatch.setattr(changes, "removal_preview", slow)
-    monkeypatch.setattr(summaries, "WAIT", 0.2)  # as in the app (the tests wait longer)
+    monkeypatch.setattr(changes, "removal_preview", lambda c, mnt, mode="quarantine": {
+        **real(c, mnt, mode), "skipped": 1, "skips": {"a test reason": {"files": 1, "bytes": 5}}})
+    plan = " ".join(r[3] for r in conn.execute(
+        "EXPLAIN QUERY PLAN " + changes.MARKED_SQL + " WHERE f.state = 'present' AND f.container_id = 0"))
+    assert plan.startswith("SCAN mk"), plan  # the marks first, never every file
     with make_client(unraid) as client:
-        t0 = time.monotonic()
         r = client.get("/changes")
-        assert time.monotonic() - t0 < 3 and "Checking which marked copies" in r.text
-        assert "Remove 1 copy" in r.text and 'id="remove-go"' in r.text
-        assert calls and all(name != threading.current_thread().name for name in calls)
-        release.set()
-        for _ in range(50):
-            r = client.get("/changes")
-            if "a test reason" in r.text:
-                break
-            time.sleep(0.1)
-        assert "a test reason" in r.text and "Checking which marked copies" not in r.text
-        assert "Remove 0 copies" in r.text
+        assert "a test reason" in r.text and "Remove 0 copies" in r.text
+        assert "Working out" not in r.text and "Checking which" not in r.text
+        monkeypatch.setattr(app_mod, "PREVIEW_MARKS", 0)
+        monkeypatch.setattr(changes, "removal_preview", lambda *a, **k: pytest.fail("checked every folder"))
+        r = client.get("/changes")
+        assert "checked as the removal goes" in r.text and "Remove 1 copy" in r.text
 
 
 # -- issue #73: Undo and emptying the quarantine never race --------------------------------

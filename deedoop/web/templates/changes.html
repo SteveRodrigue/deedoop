@@ -39,7 +39,7 @@
       still there and not the same file (when a copy is kept), and both copies are read again: exact copies must still hash the same, same photos must hold the same image data and same recordings the same audio and video streams (similar photos you checked yourself in Review). Anything that fails is skipped.
       {% if gate.quarantine_days %}Quarantined files are deleted after {{ gate.quarantine_days }} days.{% else %}Quarantined files stay until you empty the quarantine.{% endif %}</p>
     <div id="remove-go">
-    {% if checking %}<p class="muted small" id="skip-checking">Checking which marked copies are in folders deedoop can change…</p>{% endif %}
+    {% if too_many_to_check %}<p class="muted small" id="skip-later">With this many marks, the folders are checked as the removal goes: copies deedoop cannot change are skipped, stay marked and are listed in its report.</p>{% endif %}
     {% if preview and preview.skipped %}
     <div class="skip-preview" id="skip-preview">
       <p><span class="pill warn">{{ "{:,}".format(preview.skipped) }} will be skipped</span> and stay marked:</p>
