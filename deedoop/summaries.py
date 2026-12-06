@@ -107,8 +107,6 @@ class Summaries:
         self._pending: dict[str, threading.Event] = {}
         self._started: dict[str, float] = {}  # key -> when its count got the slot (time.time())
         self._failed: dict[str, tuple[str, float]] = {}  # key -> signature it failed at, and when
-        self._computes: dict[str, Callable[[sqlite3.Connection], Any]] = {}  # saved after each job
-        self._save: set[str] = set()
         self._lock = threading.Lock()
         self._slots = threading.Semaphore(workers)
 
@@ -151,57 +149,6 @@ class Summaries:
             return False
         return not running or time.time() - failed[1] < self.running_every
 
-    def register(self, key: str, compute: Callable[[sqlite3.Connection], Any]) -> None:
-        """A summary to work out and save after every job, even before a page asks for it."""
-        with self._lock:
-            self._computes[key] = compute
-
-    def job_finished(self) -> None:
-        """A job ended (called by the worker after it recorded the outcome):
-        work out every summary again now and save it for the next start."""
-        self._save_all(only_missing=False)
-
-    def warm(self) -> None:
-        """At start: work out and save the summaries that were never saved (an
-        index from before they were kept, or no job finished since), so this
-        is the only start that shows "Counting" for minutes."""
-        self._save_all(only_missing=True)
-
-    def _save_all(self, only_missing: bool) -> threading.Thread:
-        """In a thread of its own, one summary after the other in the order they
-        were registered (the Dashboard's first), each waiting for the last: the
-        one slot is free in between, so a page that needs another count is not
-        stuck behind all of them, and the worker can start its next job."""
-
-        def run() -> None:
-            c = db.connect(self.db_path)
-            try:
-                with self._lock:
-                    todo = list(self._computes.items())
-                saved: set[str] = set()
-                if only_missing:
-                    if c.execute("SELECT 1 FROM files LIMIT 1").fetchone() is None:
-                        return  # nothing indexed yet: every count is instant, nothing to keep
-                    try:
-                        saved = {r[0] for r in c.execute("SELECT key FROM summaries")}
-                    except sqlite3.OperationalError:
-                        pass
-                for key, compute in todo:
-                    if key in saved:
-                        continue
-                    sig = self.signature(c, key)
-                    with self._lock:
-                        self._save.add(key)
-                    self._refresh(key, compute, sig, True).wait()
-            except Exception:
-                log.exception("Could not work out the page summaries")
-            finally:
-                c.close()
-
-        t = threading.Thread(target=run, daemon=True, name="summaries-save")
-        t.start()
-        return t
-
     # -- reading ----------------------------------------------------------------------
 
     def get(self, conn: sqlite3.Connection, key: str, compute: Callable[[sqlite3.Connection], Any],
@@ -211,9 +158,6 @@ class Summaries:
         ``compute`` gets its own connection in a background thread. With
         ``persist`` its result must survive ``json`` (dicts, lists, numbers,
         strings), since that is how it is kept in the summaries table."""
-        if persist:
-            with self._lock:
-                self._computes.setdefault(key, compute)
         sig, running = self._state(conn)
         entry = self._lookup(conn, key, persist)
         if self._fresh(entry, sig, running):
@@ -308,15 +252,7 @@ class Summaries:
                         log.info("Worked out the %s summary in %.0f s", key.split(":")[0], took)
                     entry = _Entry(sig, time.time(), value, took)
                     if persist:
-                        text = json.dumps(value, separators=(",", ":"))
-                        entry.value = json.loads(text)  # the same types as after a restart
-                        with self._lock:
-                            save = key in self._save
-                            self._save.discard(key)
-                        if save:  # after a job only, never for a page view (SC1)
-                            # Only a cache: skipped when another job holds the write lock (db.try_write).
-                            db.try_write(c, "INSERT OR REPLACE INTO summaries(key, sig, at, took, value) "
-                                            "VALUES (?, ?, ?, ?, ?)", (key, sig, entry.at, took, text), wait_ms=2000)
+                        entry.value = json.loads(json.dumps(value))  # the same types as after a restart
                 finally:
                     c.close()
             with self._lock:

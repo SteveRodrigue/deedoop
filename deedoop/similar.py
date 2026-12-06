@@ -255,6 +255,65 @@ def pair_key(conn: sqlite3.Connection, a: int, b: int) -> tuple[bytes, bytes] | 
     return (ka, kb) if ka <= kb else (kb, ka)
 
 
+# The loose files whose identity is ``key``: by image data, or by content for a
+# file that has no image hash. Read from hashes_kind_value, so the cost follows
+# the copies of one picture, never the whole index.
+FILES_WITH_IDENT = """
+    SELECT h.file_id FROM hashes h WHERE h.kind = 'img_exact' AND h.value = :k
+    UNION
+    SELECT h.file_id FROM hashes h WHERE h.kind = 'blake3' AND h.value = :k
+       AND NOT EXISTS (SELECT 1 FROM hashes x WHERE x.file_id = h.file_id AND x.kind = 'img_exact')
+"""
+
+
+def pairs_of_keys(conn: sqlite3.Connection, pairs: str, files_with_key: str, key_a: bytes, key_b: bytes,
+                  files_where: str, pair_where: str = "", params: dict | None = None) -> list[tuple[int, int, bytes, bytes]]:
+    """The pairs (a, b, key of a, key of b) between the copies of two keys:
+    what one decision covers. Reads the copies of these two files and their
+    pairs only, never the whole pair table."""
+    key_of: dict[int, bytes] = {}
+    for k in (key_a, key_b):
+        for r in conn.execute(f"SELECT f.id FROM ({files_with_key}) k CROSS JOIN files f ON f.id = k.file_id "
+                              f"WHERE {files_where}", {"k": k}):
+            key_of[r[0]] = k
+    side_a = [f for f, k in key_of.items() if k == key_a]
+    side_b = [f for f, k in key_of.items() if k == key_b]
+    found: set[tuple[int, int]] = set()
+    for x in side_a:
+        for y in side_b:
+            if x == y:
+                continue
+            for a, b in ((x, y), (y, x)):
+                if conn.execute(f"SELECT 1 FROM {pairs} p WHERE p.a = :a AND p.b = :b {pair_where}",
+                                {"a": a, "b": b, **(params or {})}).fetchone():
+                    found.add((a, b))
+    return [(a, b, key_of[a], key_of[b]) for a, b in sorted(found)]
+
+
+def removals_from_decisions(conn: sqlite3.Connection, reviews: str, pairs: str, files_with_key: str,
+                            files_where: str, pair_where: str = "", params: dict | None = None,
+                            only: tuple[bytes, bytes] | None = None) -> list[tuple[int, int | None]]:
+    """(remove, keep) pairs from "Keep left" / "Keep right" decisions, and
+    (remove, None) for both files of a "Remove both" decision, found from the
+    decisions themselves: a few clicks' worth of rows, not every pair in the
+    index (the pair tables run to millions of rows; reading them all took ten
+    minutes on a cold disk). The same rows as reading every pair with its decision.
+    ``only``: the one decision on these two keys (what a click changes)."""
+    out: list[tuple[int, int | None]] = []
+    one = " AND key_a = ? AND key_b = ?" if only else ""
+    for rv in conn.execute(f"SELECT key_a, key_b, decision, keep FROM {reviews} "
+                           f"WHERE decision IN ('keep_a', 'keep_b', 'remove_both'){one}", only or ()).fetchall():
+        for a, b, ka, kb in pairs_of_keys(conn, pairs, files_with_key, rv["key_a"], rv["key_b"],
+                                          files_where, pair_where, params):
+            if rv["decision"] == "remove_both":
+                out += [(a, None), (b, None)]
+            elif rv["keep"] == ka and rv["keep"] != kb:
+                out.append((b, a))
+            elif rv["keep"] == kb and rv["keep"] != ka:
+                out.append((a, b))
+    return out
+
+
 def decide(conn: sqlite3.Connection, a: int, b: int, decision: str) -> bool:
     """Record a decision on the pair (a, b) as shown: a on the left."""
     if decision not in DECISIONS:

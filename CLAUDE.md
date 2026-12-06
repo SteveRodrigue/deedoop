@@ -55,8 +55,10 @@ are not optional.
   `deedoop/control.py` progress, ETA and the scan log lines.
 - `deedoop/heartbeat.py` progress lines and heartbeats in a running job's log. A new long
   step reports through `status.set(step=, done=, todo=, unit=)` so it is never silent.
-- `deedoop/summaries.py` heavy page totals: shown at once, refreshed in the
-  background, saved after each job. Pages never run a slow query inline.
+- `deedoop/totals.py` page totals: saved at the end of the jobs that change them,
+  adjusted by Review decisions, only read by pages. Pages never run a slow query
+  inline and nothing counts in the background. `deedoop/summaries.py` is left for
+  previews that depend on what was asked (Organize, which marks would be skipped).
 - `deedoop/scanners.py` the scanner registry: photo, video, audio and archive
   analysis are plugins an admin can turn off. A new kind of analysis is a new
   `Scanner` row with hooks, never an `if` in the engine.

@@ -203,7 +203,7 @@ def test_no_compaction_during_a_check(unraid, varini, monkeypatch):
 def client(unraid):
     ensure_admin(unraid)
     w = Worker(unraid)
-    app = create_app(unraid, worker=w, start_worker=False, warm_summaries=False)
+    app = create_app(unraid, worker=w, start_worker=False)
     with TestClient(app) as cl:
         sign_in(cl, unraid)
         yield cl, w

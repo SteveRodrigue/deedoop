@@ -78,23 +78,6 @@ def test_a_failed_count_stops_asking_until_something_changes(unraid, conn):
     assert s.get(conn, "k", lambda c: 7).value == 7
 
 
-def test_page_views_never_write_but_a_finished_job_saves_results_for_a_restart(unraid, conn):
-    """SC1: a GET never changes the index. The worker saves the summaries after a
-    job, so after a restart pages show the last numbers at once, as updating."""
-    s = summaries.Summaries(unraid.db_path, wait=5)
-    s.register("total", lambda c: {"files": 42})
-    assert s.get(conn, "total", lambda c: {"files": 42}).fresh
-    assert conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0] == 0
-    s.job_finished()
-    for _ in range(100):
-        if conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0]:
-            break
-        time.sleep(0.02)
-    restarted = summaries.Summaries(unraid.db_path, wait=0)
-    snap = restarted.get(conn, "total", lambda c: time.sleep(1) or {"files": 43})
-    assert snap.value == {"files": 42} and not snap.fresh  # the saved numbers, refreshed in the background
-
-
 # -- the pages --------------------------------------------------------------------------
 
 

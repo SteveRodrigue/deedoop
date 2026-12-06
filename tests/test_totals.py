@@ -11,6 +11,7 @@ from deedoop.benchmark import BenchConfig
 from deedoop.control import Control, Status
 from deedoop.worker import execute
 from tests.conftest import write
+from tests.test_similar import photos  # noqa: F401  (fixture)
 from tests.test_web import make_client
 
 HEAVY = ("index_stats", "wasted_by_category", "per_disk", "root_counts", "same_path_on_two_disks", "file_errors")
@@ -136,3 +137,101 @@ def test_a_failed_count_keeps_the_jobs_outcome(unraid, monkeypatch):
         client.post("/setup/shares", data={"share": "Photos"})
     state, _ = _run(unraid, "scan")  # still done
     assert state == "done"
+
+
+# -- PR 2: marks and Review keep their own totals ----------------------------------------
+
+
+def _fresh(cfg) -> dict:
+    c = db.connect(cfg.db_path)
+    try:
+        return {"review": totals.review(c), "dashboard": totals.dashboard(c)["stats"],
+                "method_counts": totals.method_counts(c)}
+    finally:
+        c.close()
+
+
+def _saved(cfg) -> dict:
+    c = db.connect(cfg.db_path)
+    try:
+        return {"review": totals.read(c, "review").value, "dashboard": totals.read(c, "dashboard").value["stats"],
+                "method_counts": totals.read(c, "method_counts").value}
+    finally:
+        c.close()
+
+
+def _same(cfg) -> None:
+    saved, fresh = _saved(cfg), _fresh(cfg)
+    assert saved["review"] == fresh["review"]
+    assert saved["method_counts"]["similar"] == fresh["method_counts"]["similar"]
+    for k in ("similar_groups", "similar_wasted", "similar_pending"):
+        assert saved["dashboard"][k] == fresh["dashboard"][k], k
+
+
+def test_review_decisions_keep_the_saved_counts_true_without_counting(unraid, conn, photos, monkeypatch):  # noqa: F811
+    """Each decision changes the saved Review counts, the copies chosen for
+    removal and the similar-photo numbers by what it covers, and they come
+    out the same as counting everything again."""
+    from deedoop import changes, similar
+
+    _run(unraid, "scan")
+    _same(unraid)
+    with make_client(unraid) as client:
+        _no_heavy_counts(monkeypatch)
+        monkeypatch.setattr(similar, "counts", lambda *a, **k: (_ for _ in ()).throw(AssertionError("counted")))
+        p1, p2 = similar.queue(conn, 8)[:2]
+        for a, b, d in ((p1["a"], p1["b"], "keep_b"), (p2["a"], p2["b"], "later"),
+                        (p2["a"], p2["b"], "remove_both"), (p1["a"], p1["b"], "not_dup")):
+            assert client.post("/review/decide", data={"a": a, "b": b, "decision": d}).status_code == 200
+            monkeypatch.undo()
+            _same(unraid)
+            _no_heavy_counts(monkeypatch)
+            monkeypatch.setattr(similar, "counts", lambda *a, **k: (_ for _ in ()).throw(AssertionError("counted")))
+        assert client.post("/review/undo", data={"a": p2["a"], "b": p2["b"]}).status_code == 200
+        assert "Reviewed" in client.get("/review").text
+        monkeypatch.undo()
+        _same(unraid)
+        assert changes.review_removals(conn, 8) == []
+
+
+def test_the_changes_page_shows_review_choices_from_the_saved_count(unraid, conn, photos):  # noqa: F811
+    from deedoop import similar
+
+    _run(unraid, "scan")
+    with make_client(unraid) as client:
+        p = similar.queue(conn, 8)[0]
+        client.post("/review/decide", data={"a": p["a"], "b": p["b"], "decision": "keep_a"})
+        text = client.get("/changes").text
+        assert "1 copy you chose not to keep in Review" in text
+        assert "being worked out" not in text
+
+
+def test_another_closeness_queues_a_recount(unraid, conn, photos):  # noqa: F811
+    _run(unraid, "scan")
+    with make_client(unraid) as client:
+        client.post("/review/threshold", data={"threshold": "3"})
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE type = 'recount'").fetchone()[0] == 1
+        client.post("/review/threshold", data={"threshold": "4"})  # one is enough while it waits
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE type = 'recount' AND state = 'queued'"
+                            ).fetchone()[0] <= 1
+
+
+def test_the_marked_total_reads_only_the_marks(unraid, conn):
+    """Found on a cold sim: the marked total looked up every marked file (a
+    minute for 20,000 marks), and with no marks SQLite read every file."""
+    from deedoop import changes
+
+    _hoard(unraid.mnt)
+    db.set_settings(conn, {"shares": ["Photos"]})
+    _run(unraid, "scan")
+    gid, keep = conn.execute("SELECT g.id, MIN(gm.file_id) FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                             "WHERE g.method = 'exact' GROUP BY g.id").fetchone()
+    assert changes.mark_group(conn, gid, keep) == 1
+    assert changes.marks_summary(conn)["bytes"] == 200_000
+    plan = " ".join(r[3] for r in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT COUNT(*), SUM(mk.size) FROM marks mk"))
+    assert "files" not in plan
+    # Upgrading fills in the size of marks made before it was kept.
+    conn.execute("UPDATE marks SET size = 0")
+    conn.execute(db.MIGRATIONS[-1].strip().splitlines()[-1])
+    assert changes.marks_summary(conn)["bytes"] == 200_000

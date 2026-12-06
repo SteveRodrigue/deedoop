@@ -81,7 +81,7 @@ Everything is in `deedoop/`:
 - `heartbeat.py`: progress lines and "still working" heartbeats in a running job's log (log detail in Setup)
 - `applog.py`: the Log page's "deedoop itself": the latest lines of work outside any job (allowlisted modules only, SC8)
 - `totals.py`: the page totals (Dashboard, disks, Duplicates tabs, Checks), saved at the end of each job that changes them; pages only read them
-- `summaries.py`: the counts that still follow web changes (marks, Review removals) and the Organize preview, refreshed in the background
+- `summaries.py`: previews that depend on what was asked (Organize, which marked copies would be skipped), worked out in the background and kept in memory
 
 ### Slow queries and pages
 
@@ -90,8 +90,11 @@ nothing counts in the background on its own. Profile a new list or total
 against a two-million-file index. A total that only jobs change goes in
 `totals.COMPUTES`: the job works it out at its end, while the index is still
 in memory, and pages read it with `totals.read(conn, key)` and show
-`as_of(total)` (`_as_of.html`). Counts that a click changes stay small live
-queries, or (until they move) behind `summaries.py`. Check the plan of every new query with `EXPLAIN QUERY
+`as_of(total)` (`_as_of.html`). A count that a click changes is either a
+small live query that reads only what the click touches (the marked total reads
+the `marks` table alone, with each mark's size kept there), or a saved total
+that the click adjusts by what it changed (`totals.review_change` around a
+Review decision reads only the copies of the two files and their pairs). Check the plan of every new query with `EXPLAIN QUERY
 PLAN`: without `ANALYZE`, SQLite often starts from `files_size` and reads
 every file (`CROSS JOIN` or `INDEXED BY` fix the order).
 
