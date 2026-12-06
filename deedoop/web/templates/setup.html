@@ -77,7 +77,7 @@
 </section>
 
 <form method="post" action="/setup/settings">{% include "_csrf.html" %}
-<section class="card">
+<section class="card" id="scan-settings">
   <h2>Scan settings</h2>
   <div class="grid2">
     <label>Exclusions <span class="muted small">one pattern per line, matched against names and share-relative paths (* and ? work)</span>
@@ -85,6 +85,7 @@
     <p class="muted small">Archives and Google Takeout downloads are set on the <a href="#scanner-archive">archive scanner</a>, below.</p>
   </div>
   <label>Ignore files smaller than <input type="number" name="min_size" min="1" value="{{ settings.min_size }}"> bytes</label>
+  <button>Save settings</button>
 </section>
 
 <section class="card" id="scanners">
@@ -206,7 +207,7 @@
   </div>
   <label class="radio pace"><input type="radio" name="scan_pace" value="full" {{ "checked" if settings.scan_pace == "full" }}>
     <span><strong>Full speed</strong>. Reads as fast as the disks allow, for when nothing else needs the server, such as a scheduled night scan.</span></label>
-  <p class="muted small">Changes here are saved with <strong>Save settings</strong> at the end of Schedule, below.</p>
+  <button>Save settings</button>
 </section>
 
 <section class="card">
