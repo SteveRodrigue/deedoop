@@ -11,6 +11,19 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.37.0] - 2026-12-06
+
+Work that runs outside a scan or change (upgrading the database, compacting the index) now says it is still at work, and the Log page shows it. ([#113](https://github.com/SteveRodrigue/deedoop/pull/113))
+
+### Added
+
+- "Still working" lines for upgrading the database at start-up, folding a large write-ahead log and compacting the index: after 2, 5, 10 and 15 minutes, then every 15, in the container log.
+- A "deedoop itself" entry on the Log page: the latest 500 lines of what ran outside any job since deedoop started, such as the database upgrade, compaction, or a job's process that stopped. Sign-in messages and setup codes never appear there.
+
+### Changed
+
+- Log lines that span several lines, such as a stalled job's stack, keep their line breaks on the Log page.
+
 ## [0.36.0] - 2026-12-06
 
 A running scan or change no longer goes quiet in its log: it says how far it is every few minutes, and when a step is quiet it says why. ([#112](https://github.com/SteveRodrigue/deedoop/pull/112))
