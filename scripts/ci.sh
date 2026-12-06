@@ -114,7 +114,11 @@ print("  ok signed-out POST refused")'
     if docker exec "$name" sh -c 'ffprobe -version && ffmpeg -version && exiftool -ver' >/dev/null 2>&1; then
       echo "  ok ffprobe, ffmpeg and exiftool in the image"
     else echo "  ffprobe, ffmpeg or exiftool missing"; ok=0; fi
-    if docker logs "$name" 2>&1 | grep -q "setup code"; then echo "  ok setup code in the log"
+    # Read the whole log first: with pipefail, `docker logs | grep -q` fails at
+    # random when grep stops at the match and docker logs gets SIGPIPE.
+    local logs
+    logs=$(docker logs "$name" 2>&1)
+    if grep -q "setup code" <<<"$logs"; then echo "  ok setup code in the log"
     else echo "  no setup code in the log"; ok=0; fi
   fi
   if [ "$ok" != 1 ]; then
