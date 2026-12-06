@@ -11,6 +11,25 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.33.0] - 2026-12-06
+
+Each archive's contents are read once: a second copy of the same Takeout is not opened, and a big archive a scan stopped partway through carries on from where it stopped. ([#108](https://github.com/SteveRodrigue/deedoop/pull/108))
+
+Setup's Disk mode and Scan settings cards save on their own, like every other card. ([#107](https://github.com/SteveRodrigue/deedoop/pull/107))
+
+### Added
+
+- Two archive files with the same bytes (same size and BLAKE3 hash, or a hardlink) are read once: the second takes the first one's contents in the index, and the scan log says "the same file as …". The archive hashes this takes are kept, so the exact-copy steps do not read them again.
+- A big archive is saved about once a minute while it is read, and when a scan is stopped. The next scan carries on from the file where it stopped ("carrying on from file N" in the scan log): a zip skips straight there, a tar streams past what is already saved without hashing it.
+
+### Changed
+
+- An archive read only partway shows as unreadable on the Archives screen and is never offered for removal until it is read to the end.
+
+### Fixed
+
+- Disk mode and Scan settings each have their own **Save settings** button. Disk mode used to send you to the end of Schedule to save, and Scan settings had to be saved from the Scanners card.
+
 ## [0.32.2] - 2026-12-06
 
 A change (removing or moving files) no longer sits for hours in "Building duplicate groups" on a big index. ([#105](https://github.com/SteveRodrigue/deedoop/pull/105))
