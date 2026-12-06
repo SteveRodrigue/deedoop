@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.40.2] - 2026-12-06
+
+The Setup page opens at once again on a big index. ([#118](https://github.com/SteveRodrigue/deedoop/pull/118))
+
+### Fixed
+
+- Setup was slow to respond on a big index (about 1.9 million files on an array disk): every load counted the Google Takeout downloads found, and SQLite did it by reading every file in the index. The count is now saved at the end of each scan with the other Setup numbers, and starts from the archives, so the page only reads it. After updating, the "found N Takeout downloads" line comes back after the next scan, or at once with "Recount totals".
+
 ## [0.40.1] - 2026-12-06
 
 The Changes screen no longer says "Working out the numbers for this page for the first time" before a removal. ([#117](https://github.com/SteveRodrigue/deedoop/pull/117))
