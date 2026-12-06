@@ -70,17 +70,17 @@ def test_an_archive_being_saved_says_so_and_is_not_at_100_percent(unraid, conn, 
 
     write(unraid.mnt / "disk1/Photos/last.zip", make_zip({"x.txt": b"hello" * 1000}))
     db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
-    real, seen = archive_index._store_patiently, []
+    real, seen = archive_index._patiently, []
 
-    def watch(conn_, row, members, run_id, error, st, path):
+    def watch(save, st, path, *args):
         snap = st.snapshot()
         d = snap["disks"]["disk1"]
         assert d["done_bytes"] == d["todo_bytes"]  # every byte of the last archive is read
         v = progress_view({**snap, "active": snap.get("active", 0) + 3600}, time.time())
         seen.append((d["state"], v["disks"]["disk1"]["pct"]))
-        return real(conn_, row, members, run_id, error, st, path)
+        return real(save, st, path, *args)
 
-    monkeypatch.setattr(archive_index, "_store_patiently", watch)
+    monkeypatch.setattr(archive_index, "_patiently", watch)
     scan(unraid)
     assert seen == [("saving to the index", 99.9)]
 

@@ -472,13 +472,13 @@ def _scan_log(cfg) -> list[str]:
 def _count_opens(monkeypatch):
     from deedoop import archive_index
 
-    real, opened = archive_index.read_archive, []
+    real, opened = archive_index.stream_archive, []
 
     def spy(path, *a, **k):
         opened.append(os.path.basename(path))
         return real(path, *a, **k)
 
-    monkeypatch.setattr(archive_index, "read_archive", spy)
+    monkeypatch.setattr(archive_index, "stream_archive", spy)
     return opened
 
 
@@ -535,7 +535,7 @@ def test_a_busy_index_does_not_lose_an_archive_that_was_read(unraid, conn, monke
 
     write(unraid.mnt / "disk1/Photos/other.zip", make_zip({"x.txt": b"hello"}))
     db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
-    real, calls = archive_index.store_archive, []
+    real, calls = archive_index.ArchiveSaver._write, []
 
     def busy_once(*a, **k):
         calls.append(1)
@@ -543,7 +543,7 @@ def test_a_busy_index_does_not_lose_an_archive_that_was_read(unraid, conn, monke
             raise sqlite3.OperationalError("database is locked")
         return real(*a, **k)
 
-    monkeypatch.setattr(archive_index, "store_archive", busy_once)
+    monkeypatch.setattr(archive_index.ArchiveSaver, "_write", busy_once)
     opened = _count_opens(monkeypatch)
     log = _scan_log(unraid)
     assert opened == ["other.zip"] and len(calls) == 2
