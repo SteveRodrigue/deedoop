@@ -8,7 +8,7 @@ import zipfile
 import pytest
 from PIL import Image
 
-from deedoop import db
+from deedoop import db, totals
 from deedoop.archives import match_sidecars, parse_sidecar, sidecar_base, takeout_part
 from tests.conftest import scan, write
 from tests.test_images import jpeg, photo
@@ -307,6 +307,7 @@ def test_archive_pages(unraid, conn, takeout):
     from tests.test_web import make_client
 
     scan(unraid)
+    totals.refresh(conn, "scan", None, ["disks"])  # what the worker does after a scan job
     with make_client(unraid) as client:
         setup_page = " ".join(client.get("/setup").text.split())
         assert "1 Takeout download (2 archives)" in setup_page

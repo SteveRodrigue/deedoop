@@ -1142,8 +1142,12 @@ def media_pair_view(conn: sqlite3.Connection, pair: sqlite3.Row) -> dict | None:
 def takeout_found(conn: sqlite3.Connection) -> dict | None:
     """Google Takeout downloads the archive scanner found and opened, for the
     Setup card. The archives table holds one row per opened archive (a few
-    thousand at most), so this is cheap enough for a page."""
+    thousand at most), so this is cheap enough for a page, as long as SQLite
+    starts from it: with a plain JOIN and no ANALYZE it walked every present
+    file through files_size and looked each one up in archives, which made the
+    Setup page wait seconds on a 1.9M-file index on the array. CROSS JOIN keeps
+    archives first (takeout_set index, then one files lookup per archive)."""
     r = conn.execute("SELECT COUNT(DISTINCT a.takeout_set) AS sets, COUNT(*) AS files FROM archives a "
-                     "JOIN files f ON f.id = a.file_id WHERE a.takeout_set IS NOT NULL AND f.state = 'present'"
-                     ).fetchone()
+                     "CROSS JOIN files f ON f.id = a.file_id "
+                     "WHERE a.takeout_set IS NOT NULL AND f.state = 'present'").fetchone()
     return {"sets": r["sets"], "files": r["files"]} if r and r["files"] else None
