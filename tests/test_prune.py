@@ -237,6 +237,7 @@ def test_upgrade_moves_fingerprints_out_of_hashes(unraid):
     version = next(i for i, m in enumerate(db.MIGRATIONS) if getattr(m, "name", "") == "fingerprints")
     c.execute("ALTER TABLE archives DROP COLUMN unstored")  # later upgrades
     c.execute("ALTER TABLE archives DROP COLUMN resume_at")
+    c.execute("ALTER TABLE marks DROP COLUMN size")
     c.execute("DROP TRIGGER files_changed_fingerprint")
     c.execute("DROP TABLE fingerprints")
     c.execute(f"PRAGMA user_version={version}")

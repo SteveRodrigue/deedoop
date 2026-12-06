@@ -24,6 +24,7 @@ def _before_fingerprints(path, files=50):
     c.execute("DROP TABLE fingerprints")
     c.execute("ALTER TABLE archives DROP COLUMN unstored")  # later upgrades
     c.execute("ALTER TABLE archives DROP COLUMN resume_at")
+    c.execute("ALTER TABLE marks DROP COLUMN size")
     c.execute(f"PRAGMA user_version={FP}")
     c.execute("INSERT INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/mnt/disk1/M', 'disk1', 'x', 0)")
     for i in range(1, files + 1):

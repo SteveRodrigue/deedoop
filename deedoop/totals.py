@@ -17,6 +17,7 @@ random reads, so the pages said "being worked out" all day.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -55,10 +56,24 @@ def method_counts(c: sqlite3.Connection) -> dict:
                               "AND wasted > 0", (m,)).fetchone()) for m in queries.METHODS}
 
 
+def review(c: sqlite3.Connection) -> dict:
+    """The Review tabs' pair counts and the copies you chose not to keep there,
+    at the threshold of the time. Each decision keeps them up to date between
+    jobs (review_change)."""
+    from . import changes, media_similar, similar
+    from .engine import similar_threshold
+
+    t = similar_threshold(db.get_settings(c))
+    return {"t": t, "photos": similar.counts(c, t), "media": media_similar.counts(c),
+            "removals": {"similar": len(changes.review_removals(c, t)),
+                         "media_similar": len(media_similar.removals(c))}}
+
+
 # In the order they are worked out (the Dashboard's first).
-COMPUTES = {"dashboard": dashboard, "disks": disks, "method_counts": method_counts, "checks": checks}
+COMPUTES = {"dashboard": dashboard, "disks": disks, "method_counts": method_counts, "checks": checks,
+            "review": review}
 STEP_NAMES = {"dashboard": "dashboard numbers", "disks": "files per disk", "method_counts": "duplicate tabs",
-              "checks": "checks"}
+              "checks": "checks", "review": "Review counts"}
 
 
 @dataclass(frozen=True)
@@ -115,3 +130,91 @@ def refresh(conn: sqlite3.Connection, job_type: str, job_id: int | None, keys: l
                          (key, _sig(job_type, job_id), time.time(), took[key],
                           json.dumps(value, separators=(",", ":"))))
     return took
+
+
+def _patch(conn: sqlite3.Connection, key: str, change) -> None:
+    """Change a saved total in place, in one short write. Nothing to change
+    before the first job has saved it."""
+    with db.Tx(conn):
+        row = conn.execute("SELECT value FROM summaries WHERE key = ? AND sig LIKE 'total:%'", (key,)).fetchone()
+        if row is None:
+            return
+        value = json.loads(row[0])
+        change(value)
+        conn.execute("UPDATE summaries SET value = ? WHERE key = ?", (json.dumps(value, separators=(",", ":")), key))
+
+
+def _open(decision: str | None) -> int:
+    return int(decision is None or decision == "later")
+
+
+@contextlib.contextmanager
+def review_change(conn: sqlite3.Connection, method: str, key: tuple[bytes, bytes] | None, threshold: int = 0):
+    """Around a Review decision or its undo on the pair with these keys: the
+    saved Review counts follow it, reading only the copies of these two files
+    and their pairs, so nothing is counted again. Call the yielded function
+    after regrouping: the method's Dashboard and Duplicates numbers follow too."""
+    from . import changes, media_similar, similar
+
+    regrouped: list[bool] = []
+    if key is None:
+        yield lambda: regrouped.append(True)
+        if regrouped:
+            after_review(conn, method)
+        return
+    photos = method == "similar"
+    # SC5: the table name is one of two fixed strings, the keys are placeholders.
+    decision_sql = ("SELECT decision FROM reviews WHERE key_a = ? AND key_b = ?" if photos
+                    else "SELECT decision FROM media_reviews WHERE key_a = ? AND key_b = ?")
+
+    def state() -> tuple[str | None, int]:
+        row = conn.execute(decision_sql, key).fetchone()
+        if photos:
+            return (row[0] if row else None), len(changes.review_removals(conn, threshold, only=key))
+        return (row[0] if row else None), len(media_similar.removals(conn, only=key))
+
+    if photos:  # every pair counted on the photo tab, whatever its files' state
+        n = len(similar.pairs_of_keys(conn, "similar_pairs", similar.FILES_WITH_IDENT, *key, "f.container_id = 0",
+                                      "AND p.pdist <= :t", {"t": threshold}))
+    else:
+        n = len(similar.pairs_of_keys(conn, "media_pairs", media_similar.FILES_WITH_MKEY, *key, "f.state = 'present'"))
+    (d0, r0) = state()
+    yield lambda: regrouped.append(True)
+    (d1, r1) = state()
+
+    def change(v: dict) -> None:
+        if photos and v.get("t") != threshold:
+            return  # saved at another threshold: the next job counts again
+        c = v.get("photos" if photos else "media") or {}
+        if c:
+            c["open"] = max(0, int(c.get("open") or 0) + n * (_open(d1) - _open(d0)))
+            if photos:
+                c["later"] = max(0, int(c.get("later") or 0) + n * ((d1 == "later") - (d0 == "later")))
+            c["decided"] = max(0, int(c.get("pairs") or 0) - c["open"])
+        rm = v.setdefault("removals", {})
+        rm[method] = max(0, int(rm.get(method) or 0) + r1 - r0)
+
+    if (d0, r0) != (d1, r1):
+        _patch(conn, "review", change)
+    if regrouped:
+        after_review(conn, method)
+
+
+def after_review(conn: sqlite3.Connection, method: str) -> None:
+    """A Review decision regrouped similar photos or re-encoded media: bring
+    that method's numbers on the Dashboard and its Duplicates tab up to date.
+    Reads only that method's groups (groups_wasted), never the files."""
+    r = conn.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0), COALESCE(SUM(pending), 0) FROM groups "
+                     "WHERE method = ?", (method,)).fetchone()
+    w = conn.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? AND wasted > 0",
+                     (method,)).fetchone()
+
+    def stats(v: dict) -> None:
+        st = v.setdefault("stats", {})
+        st[f"{method}_groups"], st[f"{method}_wasted"], st[f"{method}_pending"] = r[0], r[1], r[2]
+
+    def counts(v: dict) -> None:
+        v[method] = [w[0], w[1]]
+
+    _patch(conn, "dashboard", stats)
+    _patch(conn, "method_counts", counts)

@@ -754,6 +754,13 @@ MIGRATIONS: list[str | Batched] = [
     """
     ALTER TABLE archives ADD COLUMN resume_at INTEGER;
     """,
+    # The marked total (Duplicates, Changes) is read from marks alone: with the
+    # size of each mark kept here, it never looks up thousands of files spread
+    # over the index (a minute on a cold array disk for 20,000 marks).
+    """
+    ALTER TABLE marks ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+    UPDATE marks SET size = COALESCE((SELECT f.size FROM files f WHERE f.id = marks.file_id), 0);
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

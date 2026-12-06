@@ -110,8 +110,8 @@ Skip = Annotated[int, Query(ge=0, le=10_000_000)]
 
 
 def fmt_count(n) -> str:
-    """1,234, or "…" for a count that is still being worked out (summaries.py)."""
-    return f"{n:,}" if isinstance(n, int) else "…"
+    """1,234, or "–" for a count not saved yet (totals.py: the next job saves it)."""
+    return f"{n:,}" if isinstance(n, int) else "–"
 
 
 def fmt_time(ts: float | None) -> str:
@@ -138,7 +138,6 @@ def _lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-REVIEWED_METHODS = frozenset({"similar", "media_similar"})  # groups that Review decisions rebuild
 
 # POSTs that change who is signed in, never what the pages count.
 ACCOUNT_POSTS = frozenset({"/login", "/first-run", "/logout", "/account/password", "/account/username",
@@ -169,7 +168,7 @@ class ChangeCounter:
 
 
 def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start_worker: bool = True,
-               tls_info: TlsInfo | None = None, warm_summaries: bool = True) -> FastAPI:
+               tls_info: TlsInfo | None = None) -> FastAPI:
     cfg = cfg or load_config()
     applog.install()  # the "deedoop itself" log, from the database upgrade on
     db.init(cfg.db_path)
@@ -274,20 +273,26 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # -- heavy parts of pages, worked out in the background (summaries.py) ----------
 
-    def review_counts(threshold: int):
-        return lambda c: {"photos": similar.counts(c, threshold), "media": media_similar.counts(c)}
+    # -- saved totals that Review decisions keep up to date (totals.py) ---------------
 
-    def reviewed_removals(c) -> int:
+    def review_totals(c, t: int) -> dict:
+        v = totals.read(c, "review").value or {}
+        return v if v.get("t") == t else {"media": v.get("media"), "removals": {}}
+
+    def reviewed_removals(c) -> int | None:
+        """Copies you chose not to keep in Review, for the matching that is on."""
         s = db.get_settings(c)
-        return len(changes.all_review_removals(c, s, threshold_of(s)))
-
-    # The Dashboard, disk, Duplicates-tab and Checks totals are saved by the jobs
-    # that change them (totals.py); these two still follow marks and decisions.
-    for key, compute in (("marks", changes.marks_summary), ("reviewed_removals", reviewed_removals)):
-        sums.register(key, compute)
-    worker.on_finished = sums.job_finished  # ready before anyone opens the page, and saved for a restart
-    if warm_summaries:
-        sums.warm()  # never saved yet (no job finished since 0.14.0): work them out now, not on the first visit
+        t = threshold_of(s)
+        v = totals.read(c, "review").value
+        if not v:
+            return None
+        rm = v.get("removals") or {}
+        n = int(rm.get("media_similar") or 0) if "media_similar" in scanners.methods(s) else 0
+        if s.get("similar_matching"):
+            if v.get("t") != t:
+                return None
+            n += int(rm.get("similar") or 0)
+        return n
 
     def live_stats(c, snap: totals.Total | None = None) -> tuple[totals.Total, dict]:
         """The dashboard numbers with the index sizes, which are cheap and always current."""
@@ -866,14 +871,13 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                                   group=group, archives=bool(archives), page=page)
         c = conn()
         try:
-            # Marks change only through POSTs and removal jobs, which both outdate them;
-            # the method counts are saved by the jobs that build the groups (totals.py).
-            msnap, mksnap = totals.read(c, "method_counts"), sums.get(c, "marks", changes.marks_summary)
+            # The method counts are saved by the jobs that build the groups and
+            # follow Review decisions (totals.py); the marked total reads only
+            # the marks table, so it is counted now.
+            msnap = totals.read(c, "method_counts")
             all_counts = msnap.value or {}
             # Unfiltered, the totals are the method's counts: no need to read every group again.
-            # Not for similar photos and re-encoded media: a Review decision changes
-            # those groups between jobs, and the saved counts follow jobs only.
-            known = all_counts.get(method) if flt.unfiltered() and method not in REVIEWED_METHODS else None
+            known = all_counts.get(method) if flt.unfiltered() else None
             groups, total, wasted = queries.list_groups(c, flt, known=tuple(known) if known else None)
             members = queries.group_members(c, [g["id"] for g in groups])
             disks = [r[0] for r in c.execute("SELECT DISTINCT disk FROM roots WHERE enabled = 1 ORDER BY disk")]
@@ -886,12 +890,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 shown.append(method)  # turned off: still reachable from a link, with a note
             counts = {m: all_counts.get(m) for m in shown}
             return render(request, "duplicates.html", groups=groups,
-                          heavy=([mksnap], ["marks-callout"]), totals_at=msnap, members=members, total=total,
+                          totals_at=msnap, members=members, total=total,
                           wasted=wasted, flt=flt, pages=pages, categories=CATEGORIES, disks=disks, qs=qs,
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
                           settings=settings, marked=changes.marked_in_groups(c, [g["id"] for g in groups]),
-                          marks=mksnap.value or {}, keeper_rules=changes.KEEPER_RULES, msg=msg, error=error,
+                          marks=changes.marks_summary(c), keeper_rules=changes.KEEPER_RULES, msg=msg, error=error,
                           back=str(request.url.path) + ("?" + str(request.url.query) if request.url.query else ""))
         finally:
             c.close()
@@ -1127,10 +1131,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             s = db.get_settings(c)
             t = threshold_of(s)
             decided = view == "decided"
-            rsnap = sums.get(c, f"review_counts:{t}", review_counts(t))
-            rc = rsnap.value or {}
+            # Saved by the jobs and kept up to date by each decision (totals.py);
+            # at another closeness they are "–" until the recount job ends.
+            rc = review_totals(c, t)
             photo_counts, media_counts = rc.get("photos"), rc.get("media")
-            heavy = ([rsnap], ["review-tabs", "review-empty"])
             if kind == "media":
                 sort = review_sort.valid(s.get("review_media_sort"))
                 pairs = [p for p in (queries.media_pair_view(c, r) for r in media_similar.queue(
@@ -1139,7 +1143,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                     for side in (p["a"], p["b"]):
                         side["play"] = av.plays_in_browser(side["ext"], side["vcodec"])
                 return render(request, "review_media.html", pairs=pairs, view="decided" if decided else "queue",
-                              counts=media_counts, photo_counts=photo_counts, settings=s, heavy=heavy,
+                              counts=media_counts, photo_counts=photo_counts, settings=s,
                               decisions=media_similar.DECISIONS, done=done, msg=msg, sort=sort,
                               sorts=review_sort.SORTS, media_on="media_similar" in scanners.methods(s))
             sort = review_sort.valid(s.get("review_sort"))
@@ -1147,7 +1151,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 c, t, decided=decided, limit=100 if decided else 2, sort=sort)) if p]
             return render(request, "review.html", pairs=pairs, view="decided" if decided else "queue",
                           sort=sort, sorts=review_sort.SORTS,
-                          counts=photo_counts, threshold=t, settings=s, decisions=similar.DECISIONS, heavy=heavy,
+                          counts=photo_counts, threshold=t, settings=s, decisions=similar.DECISIONS,
                           done=done, msg=msg, max_distance=similar.MAX_DISTANCE, media_counts=media_counts)
         finally:
             c.close()
@@ -1171,9 +1175,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_media_decide(a: int = Form(...), b: int = Form(...), decision: str = Form(...)):
         c = conn()
         try:
-            ok = media_similar.decide(c, a, b, decision)
-            if ok and decision != "later":
-                media_similar.rebuild_groups(c)
+            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
+                ok = media_similar.decide(c, a, b, decision)
+                if ok and decision != "later":
+                    media_similar.rebuild_groups(c)
+                    regroup()
         finally:
             c.close()
         # SC7: the redirect carries only a name from our own list, never the posted text.
@@ -1184,8 +1190,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_media_undo(a: int = Form(...), b: int = Form(...)):
         c = conn()
         try:
-            media_similar.undo(c, a, b)
-            media_similar.rebuild_groups(c)
+            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
+                media_similar.undo(c, a, b)
+                media_similar.rebuild_groups(c)
+                regroup()
         finally:
             c.close()
         return RedirectResponse(_with_msg("/review?kind=media&view=decided", "Decision undone"), status_code=303)
@@ -1207,9 +1215,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_decide(a: int = Form(...), b: int = Form(...), decision: str = Form(...)):
         c = conn()
         try:
-            ok = similar.decide(c, a, b, decision)
-            if ok and decision != "later":
-                similar.rebuild_similar_around(c, threshold_of(db.get_settings(c)), a, b)
+            t = threshold_of(db.get_settings(c))
+            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t) as regroup:
+                ok = similar.decide(c, a, b, decision)
+                if ok and decision != "later":
+                    similar.rebuild_similar_around(c, t, a, b)
+                    regroup()
         finally:
             c.close()
         return RedirectResponse(f"/review?done={_q(decision) if ok else ''}", status_code=303)
@@ -1218,8 +1229,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_undo(a: int = Form(...), b: int = Form(...)):
         c = conn()
         try:
-            similar.undo(c, a, b)
-            similar.rebuild_similar_around(c, threshold_of(db.get_settings(c)), a, b)
+            t = threshold_of(db.get_settings(c))
+            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t) as regroup:
+                similar.undo(c, a, b)
+                similar.rebuild_similar_around(c, t, a, b)
+                regroup()
         finally:
             c.close()
         return RedirectResponse(_with_msg("/review?view=decided", "Decision undone"), status_code=303)
@@ -1232,8 +1246,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             db.set_settings(c, {"similar_threshold": t})
             similar.rebuild_similar_groups(c, t)
             refresh_coverage(c, t)
+            totals.after_review(c, "similar")
+            # Other pairs are in or out at this closeness: the Review counts are
+            # worked out again by a job, not by this page (totals.py).
+            if not c.execute("SELECT 1 FROM jobs WHERE type = 'recount' AND state = 'queued'").fetchone():
+                db.enqueue_job(c, "recount")
         finally:
             c.close()
+        worker.wake()
         return RedirectResponse(_with_msg(f"/review?view={'decided' if view == 'decided' else 'queue'}",
                                           f"Match closeness set to {t}"), status_code=303)
 
@@ -1569,11 +1589,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         per_page = 200
         c = conn()
         try:
-            # The remove button must show the true count: the saved one only while
-            # nothing changed since (marks change through POSTs and jobs, which
-            # both outdate it), else the count is worked out now.
-            msnap = sums.get(c, "marks", changes.marks_summary, wait=0)
-            summ = msnap.value if msnap.fresh else changes.marks_summary(c)
+            summ = changes.marks_summary(c)  # the marks table alone: quick, always true
             gate = changes.gate(c, cfg.mnt)
             # Which marked copies sit outside the writable folders, shown before
             # anything starts (SC2); only while changes are possible at all.
@@ -1585,14 +1601,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             psnap = sums.get(c, "removal_preview", lambda c2: changes.removal_preview(c2, cfg.mnt), persist=False) \
                 if where is not None and summ["files"] else None
             preview = psnap.value if psnap is not None and psnap.fresh else None
-            rsnap = sums.get(c, "reviewed_removals", reviewed_removals)
-            snaps, ids = [rsnap], ["changes-reviewed"]
-            if psnap is not None:
-                snaps, ids = [rsnap, psnap], ["changes-reviewed", "remove-go"]
+            snaps, ids = ([psnap], ["remove-go"]) if psnap is not None else ([], [])
             return render(request, "changes.html", gate=gate, summ=summ, rows=rows, preview=preview,
                           checking=psnap is not None and not psnap.fresh,
-                          reviewed_snap=rsnap, heavy=(snaps, ids),
-                          page=page, pages=max(1, -(-summ["files"] // per_page)), reviewed=rsnap.value,
+                          heavy=(snaps, ids), page=page, pages=max(1, -(-summ["files"] // per_page)),
+                          reviewed=reviewed_removals(c),
                           actions=changes.list_actions(c), modes=changes.MODES, msg=msg, error=error, **job_view(c))
         finally:
             c.close()

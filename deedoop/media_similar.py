@@ -439,6 +439,7 @@ def rebuild_pairs(conn: sqlite3.Connection, kinds: list[str], progress: Callable
 # -- decisions and groups ------------------------------------------------------------------
 
 MKEY = "(SELECT value FROM hashes WHERE file_id = {f} AND kind = 'mkey')"
+FILES_WITH_MKEY = "SELECT file_id FROM hashes WHERE kind = 'mkey' AND value = :k"
 
 PAIRS_WITH_DECISION = f"""
     SELECT mp.a, mp.b, mp.kind, mp.score, mp.offset, rv.decision, rv.decided_at, rv.keep,
@@ -576,18 +577,13 @@ def counts(conn: sqlite3.Connection) -> dict:
     return {"pairs": pairs, "open": open_, "decided": pairs - open_}
 
 
-def removals(conn: sqlite3.Connection) -> list[tuple[int, int | None]]:
+def removals(conn: sqlite3.Connection, only: tuple[bytes, bytes] | None = None) -> list[tuple[int, int | None]]:
     """(remove, keep) pairs from "Keep left" / "Keep right" decisions, and
     (remove, None) for both files of a "Remove both" decision."""
-    out: list[tuple[int, int | None]] = []
-    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b', 'remove_both')"):
-        if r["decision"] == "remove_both":
-            out += [(r["a"], None), (r["b"], None)]
-        elif r["keep"] == r["ka"] and r["keep"] != r["kb"]:
-            out.append((r["b"], r["a"]))
-        elif r["keep"] == r["kb"] and r["keep"] != r["ka"]:
-            out.append((r["a"], r["b"]))
-    return out
+    from .similar import removals_from_decisions
+
+    return removals_from_decisions(conn, "media_reviews", "media_pairs", FILES_WITH_MKEY,
+                                   "f.state = 'present'", only=only)
 
 
 def other_version(kind: str, seconds_a: float | None, seconds_b: float | None, offset: float) -> bool:

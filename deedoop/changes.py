@@ -174,8 +174,8 @@ def _mark(conn: sqlite3.Connection, members: list, keeper, method: str) -> int:
             continue  # a hardlink of the kept copy: removing it frees nothing
         if conn.execute("SELECT 1 FROM marks WHERE keep_id = ?", (m["id"],)).fetchone():
             continue  # it is the kept copy of another mark
-        conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, ?, ?)",
-                     (m["id"], keeper["id"], method, now))
+        conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at, size) VALUES (?, ?, ?, ?, ?)",
+                     (m["id"], keeper["id"], method, now, m["size"]))
         n += 1
     return n
 
@@ -219,8 +219,8 @@ def mark_group_all(conn: sqlite3.Connection, group_id: int, shown: set[int]) -> 
         for m in members:
             if m["container_id"]:
                 continue
-            conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at) VALUES (?, NULL, ?, ?)",
-                         (m["id"], method, now))
+            conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at, size) "
+                         "VALUES (?, NULL, ?, ?, ?)", (m["id"], method, now, m["size"]))
             n += 1
     return n
 
@@ -258,21 +258,15 @@ def mark_groups(conn: sqlite3.Connection, group_ids: list[int], rule: str, text:
 MARK_BATCH = 500
 
 
-def review_removals(conn: sqlite3.Connection, threshold: int) -> list[tuple[int, int | None]]:
+def review_removals(conn: sqlite3.Connection, threshold: int,
+                    only: tuple[bytes, bytes] | None = None) -> list[tuple[int, int | None]]:
     """(remove, keep) pairs from "Keep left" / "Keep right" decisions in Review,
     and (remove, None) for both photos of a "Remove both" decision."""
-    from .similar import PAIRS_WITH_DECISION
+    from .similar import FILES_WITH_IDENT, removals_from_decisions
 
-    out: list[tuple[int, int | None]] = []
-    for r in conn.execute(PAIRS_WITH_DECISION + " AND rv.decision IN ('keep_a', 'keep_b', 'remove_both') "
-                          "AND fa.state = 'present' AND fb.state = 'present'", {"t": threshold}):
-        if r["decision"] == "remove_both":
-            out += [(r["a"], None), (r["b"], None)]
-        elif r["keep"] == r["ka"] and r["keep"] != r["kb"]:
-            out.append((r["b"], r["a"]))
-        elif r["keep"] == r["kb"] and r["keep"] != r["ka"]:
-            out.append((r["a"], r["b"]))
-    return out
+    return removals_from_decisions(conn, "reviews", "similar_pairs", FILES_WITH_IDENT,
+                                   "f.state = 'present' AND f.container_id = 0", "AND p.pdist <= :t",
+                                   {"t": threshold}, only=only)
 
 
 def all_review_removals(conn: sqlite3.Connection, settings: dict, threshold: int) -> list[tuple[int, int | None, str]]:
@@ -306,8 +300,9 @@ def mark_reviewed(conn: sqlite3.Connection, threshold: int, settings: dict | Non
                 continue  # "Keep left/right" elsewhere names a copy to keep for it: that mark wins
             if keep is not None:
                 conn.execute("DELETE FROM marks WHERE file_id = ?", (keep,))
-            conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at) VALUES (?, ?, ?, ?)",
-                         (rm, keep, method, now))
+            conn.execute("INSERT OR REPLACE INTO marks(file_id, keep_id, method, marked_at, size) "
+                         "VALUES (?, ?, ?, ?, COALESCE((SELECT size FROM files WHERE id = ?), 0))",
+                         (rm, keep, method, now, rm))
             done.add(rm)
             n += 1
     return n
@@ -358,13 +353,13 @@ def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0,
 
 
 def marks_summary(conn: sqlite3.Connection) -> dict:
-    r = conn.execute("""SELECT COUNT(*) AS n, COALESCE(SUM(f.size), 0) AS bytes,
+    r = conn.execute("""SELECT COUNT(*) AS n, COALESCE(SUM(mk.size), 0) AS bytes,
                                SUM(mk.method = 'exact') AS exact, SUM(mk.method = 'image') AS image,
                                SUM(mk.method = 'similar') AS similar, SUM(mk.method = 'media') AS media,
                                SUM(mk.method = 'media_similar') AS media_similar,
                                SUM(mk.keep_id IS NULL) AS no_keep,
-                               COALESCE(SUM(CASE WHEN mk.keep_id IS NULL THEN f.size END), 0) AS no_keep_bytes
-                        FROM marks mk JOIN files f ON f.id = mk.file_id""").fetchone()
+                               COALESCE(SUM(CASE WHEN mk.keep_id IS NULL THEN mk.size END), 0) AS no_keep_bytes
+                        FROM marks mk""").fetchone()
     return {"files": r["n"], "bytes": r["bytes"], "exact": r["exact"] or 0, "image": r["image"] or 0,
             "similar": r["similar"] or 0, "media": r["media"] or 0, "media_similar": r["media_similar"] or 0,
             "no_keep": r["no_keep"] or 0, "no_keep_bytes": r["no_keep_bytes"] or 0}
