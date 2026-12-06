@@ -17,7 +17,7 @@ audit:  ## known vulnerabilities in the pinned dependencies (SC9)
 	bash scripts/ci.sh audit
 
 lock:   ## regenerate requirements.lock with hashes after changing dependencies in pyproject.toml
-	uv pip compile pyproject.toml --generate-hashes --python-version 3.12 \
+	uv pip compile pyproject.toml --generate-hashes --python-version 3.14 \
 	  --python-platform x86_64-manylinux_2_28 --no-header -o requirements.lock
 
 image:

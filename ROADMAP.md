@@ -19,6 +19,9 @@ can change after testing on a real array. What has shipped is in
   [docs/pitches/song-identification.md](docs/pitches/song-identification.md).
 - **Community Applications package.** A public Unraid template so deedoop can be
   installed from Community Applications.
+- **Python 3.15.** The image moved to Python 3.14 in December 2026. Python 3.15
+  waits for `pybcj` and `inflate64` (used by `py7zr` for 7z archives) to publish
+  wheels for it; until then the image would need a compiler to build them.
 
 ## Not yet
 
