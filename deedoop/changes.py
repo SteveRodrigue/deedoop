@@ -321,9 +321,12 @@ MARKED_SQL = """
            f.size, f.mtime_ns, f.dir, f.name, f.ext, f.dev, f.state, r.disk, r.path AS root_path, r.user_path,
            k.size AS keep_size, k.mtime_ns AS keep_mtime, k.dir AS keep_dir, k.name AS keep_name, k.dev AS keep_dev,
            k.state AS keep_state, kr.path AS keep_root, kr.user_path AS keep_user, kr.disk AS keep_disk
-    FROM marks mk JOIN files f ON f.id = mk.file_id JOIN roots r ON r.id = f.root_id
+    FROM marks mk CROSS JOIN files f ON f.id = mk.file_id JOIN roots r ON r.id = f.root_id
     LEFT JOIN files k ON k.id = mk.keep_id LEFT JOIN roots kr ON kr.id = k.root_id
 """
+# CROSS JOIN: the marks first. Without ANALYZE, a filter on f.state let SQLite
+# walk every file (files_size) and probe marks for each: minutes on a
+# two-million-file index for 53 marks (found live, 2026-12-06).
 
 
 def _join(base: str, d: str, n: str) -> str:

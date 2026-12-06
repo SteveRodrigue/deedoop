@@ -109,6 +109,10 @@ AfterRoot = Annotated[int, Query(ge=0, le=2**62)]
 Skip = Annotated[int, Query(ge=0, le=10_000_000)]
 
 
+PREVIEW_MARKS = 5_000
+"""Up to this many marks, the Changes page checks which ones a removal would skip."""
+
+
 def fmt_count(n) -> str:
     """1,234, or "–" for a count not saved yet (totals.py: the next job saves it)."""
     return f"{n:,}" if isinstance(n, int) else "–"
@@ -1595,16 +1599,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # anything starts (SC2); only while changes are possible at all.
             where = gate["where"] if gate["open"] else None
             rows = changes.marked(c, per_page, (max(page, 1) - 1) * per_page, where)
-            # What a removal would skip looks at the folders of every mark on
-            # disk: worked out in the background, not in the page (issue #79).
-            # Kept in memory only, so a finished job doesn't spin the disks up for it.
-            psnap = sums.get(c, "removal_preview", lambda c2: changes.removal_preview(c2, cfg.mnt), persist=False) \
-                if where is not None and summ["files"] else None
-            preview = psnap.value if psnap is not None and psnap.fresh else None
-            snaps, ids = ([psnap], ["remove-go"]) if psnap is not None else ([], [])
+            # What a removal would skip looks at the folders of the marks on disk
+            # (issue #79). Worked out here, from the marks (a few thousand rows
+            # and their folders, once each); past PREVIEW_MARKS the removal
+            # itself skips and lists them. Nothing counts in the background.
+            check = where is not None and 0 < summ["files"]
+            preview = changes.removal_preview(c, cfg.mnt) if check and summ["files"] <= PREVIEW_MARKS else None
             return render(request, "changes.html", gate=gate, summ=summ, rows=rows, preview=preview,
-                          checking=psnap is not None and not psnap.fresh,
-                          heavy=(snaps, ids), page=page, pages=max(1, -(-summ["files"] // per_page)),
+                          too_many_to_check=check and preview is None,
+                          page=page, pages=max(1, -(-summ["files"] // per_page)),
                           reviewed=reviewed_removals(c),
                           actions=changes.list_actions(c), modes=changes.MODES, msg=msg, error=error, **job_view(c))
         finally:
