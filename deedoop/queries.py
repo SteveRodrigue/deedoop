@@ -21,7 +21,7 @@ from .imaging import THUMB_EXTS
 from .scanners import METHOD_LABELS
 
 
-def index_stats(conn: sqlite3.Connection, db_path: Path, with_total: bool = True) -> dict:
+def index_stats(conn: sqlite3.Connection, db_path: Path | None, with_total: bool = True) -> dict:
     """The dashboard's numbers. Seconds on a big index: pages read them through
     summaries.py. ``with_total=False`` leaves out the reclaimable total (0), for
     callers that add up wasted_by_category instead of reading the groups twice."""
@@ -60,8 +60,8 @@ def index_stats(conn: sqlite3.Connection, db_path: Path, with_total: bool = True
         "SELECT COUNT(*), COALESCE(SUM(a.members), 0), COALESCE(SUM(a.cov_new), 0) FROM archives a "
         "CROSS JOIN files f ON f.id = a.file_id WHERE f.state = 'present' AND f.container_id = 0"
     ).fetchone()
-    size = 0
-    for suffix in ("", "-wal", "-shm"):
+    size = 0  # db_path None: the index sizes are read by the page, live (totals.py)
+    for suffix in ("", "-wal", "-shm") if db_path is not None else ():
         try:
             size += os.path.getsize(str(db_path) + suffix)
         except OSError:
@@ -69,7 +69,8 @@ def index_stats(conn: sqlite3.Connection, db_path: Path, with_total: bool = True
     return {
         "files": row["files"], "bytes": row["bytes"], "groups": g["groups"], "wasted": g["wasted"],
         "dup_files": g["dup_files"], "built_at": g["built_at"], "full_hashed": hashed,
-        "errors": errors, "index_bytes": size, "appdata_bytes": appdata_bytes(Path(db_path).parent),
+        "errors": errors, "index_bytes": size,
+        "appdata_bytes": appdata_bytes(Path(db_path).parent) if db_path is not None else 0,
         "image_groups": gi["groups"], "image_wasted": gi["wasted"], "total_wasted": total,
         "media_groups": gm["groups"], "media_wasted": gm["wasted"], "videos": avc[0], "songs": avc[1],
         "media": media[0], "media_dated": media[1],

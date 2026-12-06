@@ -5,7 +5,9 @@
 {%- set saved_text = {"shares": "Shares saved", "folder": "Folder added", "removed": "Folder removed",
     "settings": "Settings saved", "changes": "Change settings saved", "access": "Access settings saved",
     "account": "Username changed", "password": "Password changed",
-    "bench_started": "Benchmark started. It takes a minute or two; the result appears below."} %}
+    "bench_started": "Benchmark started. It takes a minute or two; the result appears below.",
+    "recount_started": "Recount started. The totals change when it ends.",
+    "recount_queued": "A recount is already waiting or running."} %}
 {% if error %}{{ toast(error, "err") }}{% endif %}
 {% if saved == "changes" and settings.allow_changes and not gate.writable %}{{ toast("Change settings saved, but deedoop has no writable folder yet, so it cannot change files.", "err") }}
 {% elif saved == "benchmark" %}
@@ -33,7 +35,7 @@
         <td class="num" id="count-share-{{ loop.index }}">
           {% set ns = namespace(n=0) %}
           {% for r in roots if r.share == s.name and r.enabled %}{% set ns.n = ns.n + root_counts.get(r.id, 0) %}{% endfor %}
-          {{ "{:,}".format(ns.n) if ns.n else ("" if counted else "…") }}
+          {{ "{:,}".format(ns.n) if ns.n else ("" if counted else "–") }}
         </td>
       </tr>
       {% endfor %}
@@ -57,7 +59,7 @@
   <table>
     <thead><tr><th>Folder</th><th>Disk</th><th class="num">Files indexed</th><th></th></tr></thead>
     {% for r in custom %}
-    <tr><td>{{ r.path }}</td><td>{{ r.disk }}</td><td class="num" id="count-root-{{ r.id }}">{{ "{:,}".format(root_counts.get(r.id, 0)) if counted else "…" }}</td>
+    <tr><td>{{ r.path }}</td><td>{{ r.disk }}</td><td class="num" id="count-root-{{ r.id }}">{{ "{:,}".format(root_counts.get(r.id, 0)) if counted else "–" }}</td>
       <td><form method="post" action="/setup/root/{{ r.id }}/remove">{% include "_csrf.html" %}<button class="secondary small">Remove</button></form></td></tr>
     {% endfor %}
   </table>
@@ -71,7 +73,7 @@
     {% for d in disks %}
     <tr><td>{{ d.name }}</td><td class="muted">{{ d.kind }}</td><td class="small">{{ d.path }}</td>
       <td class="num">{{ d.used | bytes }}</td><td class="num">{{ d.total | bytes }}</td>
-      <td class="num" id="count-disk-{{ loop.index }}">{{ "{:,}".format(disk_files.get(d.name, 0)) if disk_files.get(d.name) else ("" if counted else "…") }}</td></tr>
+      <td class="num" id="count-disk-{{ loop.index }}">{{ "{:,}".format(disk_files.get(d.name, 0)) if disk_files.get(d.name) else ("" if counted else "–") }}</td></tr>
     {% endfor %}
   </table>
 </section>
@@ -275,6 +277,21 @@
   <button>Save settings</button>
 </section>
 </form>
+
+<section class="card" id="totals">
+  <h2>Page totals</h2>
+  <p class="muted">The totals on the Dashboard, Duplicates and Checks pages (files indexed, reclaimable space, groups)
+    are saved at the end of each scan, change or undo, while the index is still in memory. Pages only show them, so
+    they never count in the background.{% if totals_at and totals_at.ready %} Last saved {{ totals_at.at | time }}.{% endif %}</p>
+  {% if active and active.type == "recount" %}
+    {% include "_status.html" %}
+  {% else %}
+    <form method="post" action="/setup/recount">{% include "_csrf.html" %}<button>Recount totals</button></form>
+    <p class="muted small">Only needed when the totals look wrong, or after a change was stopped. It reads much of the index:
+      seconds on a small one, several minutes on millions of files from an array disk.{% if active %} It waits until the
+      current job ends.{% endif %}</p>
+  {% endif %}
+</section>
 
 <section class="card" id="access">
   <h2>Sign-in and access</h2>

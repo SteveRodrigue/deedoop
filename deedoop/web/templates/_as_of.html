@@ -1,0 +1,5 @@
+{# When the totals on a page were saved (totals.py): a quiet, static line, never a spinner. #}
+{% macro as_of(total) %}<p class="muted small as-of">{% if total and total.ready %}As of
+  {% if total.job_type == "recount" %}the recount{% elif total.job_type in job_names %}{{ job_names[total.job_type] }} #{{ total.job_id }}{% else %}the last count{% endif %},
+  {{ total.at | time }}.{% if jobbar and jobbar.running and jobbar.type in ("scan", "action", "undo", "regroup", "recount") %} Updated when {{ jobbar.name }} #{{ jobbar.id }} ends.{% endif %}
+  {% else %}No totals yet: they are saved when the first scan ends.{% endif %}</p>{% endmacro %}

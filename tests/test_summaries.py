@@ -2,7 +2,6 @@
 (found live: on ~2M files Checks took 10 s, Changes 8 s, Archives 5 s, the
 Dashboard 3 s, and longer from an array disk while a scan wrote)."""
 
-import re
 import threading
 import time
 
@@ -97,65 +96,6 @@ def test_page_views_never_write_but_a_finished_job_saves_results_for_a_restart(u
 
 
 # -- the pages --------------------------------------------------------------------------
-
-
-def test_a_slow_check_shows_a_placeholder_then_fills_in_with_htmx(unraid, monkeypatch):
-    gate = threading.Event()
-    real = queries.same_path_on_two_disks
-
-    def slow(c, limit=500):
-        gate.wait(10)
-        return real(c, limit)
-
-    monkeypatch.setattr(queries, "same_path_on_two_disks", slow)
-    c = db.connect(unraid.db_path)
-    r1, r2 = _root(c, "disk1"), _root(c, "disk2")
-    _file(c, r1, "IMG_1.jpg")
-    _file(c, r2, "IMG_1.jpg")
-    c.close()
-    with make_client(unraid) as client:
-        client.app.state.summaries.wait = 0
-        t0 = time.perf_counter()
-        r = client.get("/same-path")
-        assert time.perf_counter() - t0 < 2
-        assert "Looking through the index" in r.text and "IMG_1.jpg" not in r.text
-        poll = re.search(r'<p id="counts-status"[^>]*>', r.text).group(0)
-        assert 'hx-get="/same-path"' in poll and 'hx-select-oob="#checks-same,#checks-errors"' in poll
-        assert 'id="checks-same"' in r.text and 'id="checks-errors"' in r.text
-        gate.set()
-        for _ in range(200):
-            r = client.get("/same-path")
-            if "IMG_1.jpg" in r.text:
-                break
-            time.sleep(0.02)
-        assert "IMG_1.jpg" in r.text and "disk1, disk2" in r.text
-        assert '<p id="counts-status" hidden></p>' in r.text  # fresh: htmx stops asking
-
-
-def test_every_tab_answers_while_its_counts_are_worked_out(unraid, monkeypatch):
-    """With every heavy count stuck, each tab still answers, with placeholders."""
-    gate = threading.Event()
-    for mod, name in ((queries, "index_stats"), (queries, "wasted_by_category"), (queries, "per_disk"),
-                      (queries, "root_counts"), (queries, "same_path_on_two_disks"), (similar, "counts"),
-                      (media_similar, "counts")):
-        real = getattr(mod, name)
-        monkeypatch.setattr(mod, name, lambda *a, _real=real, **k: gate.wait(10) and _real(*a, **k))
-    c = db.connect(unraid.db_path)
-    _file(c, _root(c), "a.jpg")
-    c.close()
-    try:
-        with make_client(unraid) as client:
-            client.app.state.summaries.wait = 0
-            for path in ("/", "/duplicates", "/review", "/review?kind=media", "/same-path", "/setup", "/changes",
-                         "/archives", "/plans", "/reorganize", "/login"):
-                t0 = time.perf_counter()
-                r = client.get(path)
-                assert r.status_code == 200, path
-                assert time.perf_counter() - t0 < 2, path
-            assert "Working out the numbers for this page for the first time" in client.get("/").text
-            assert client.get("/api/status").json()["fresh"] is False
-    finally:
-        gate.set()
 
 
 def test_after_a_change_the_page_never_shows_the_old_numbers_as_current(unraid):

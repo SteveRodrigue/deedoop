@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_counting.html" import counting %}
+{% from "_as_of.html" import as_of with context %}
 {% block title %}Dashboard · deedoop{% endblock %}
 {% block content %}
 {% if notice %}<p class="flash {{ notice[0] }}" role="status">{{ notice[1] }}{% if notice[0] == "err" %} <a href="/setup">Go to Setup</a>{% endif %}</p>{% endif %}
@@ -42,6 +43,7 @@
   {% include "_status.html" %}
 </section>
 
+{{ as_of(numbers) }}
 <section class="tiles" id="dash-tiles">
   {% if not numbers.ready %}
   <div class="tile"><div class="label">Reclaimable space</div><div class="value">{{ counting(numbers, "…") }}</div>

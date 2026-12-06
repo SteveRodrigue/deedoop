@@ -20,7 +20,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, heartbeat, pace, parity, prune, restarts
+from . import changes, db, heartbeat, pace, parity, prune, restarts, totals
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
@@ -52,7 +52,7 @@ def in_window(now: dt.datetime, start: str, end: str) -> bool:
 
 
 JOB_NAMES = {"scan": "Scan", "benchmark": "Benchmark", "action": "Change", "undo": "Undo",
-             "purge": "Emptying quarantine", "regroup": "Regrouping"}
+             "purge": "Emptying quarantine", "regroup": "Regrouping", "recount": "Recount"}
 
 
 def _last_run(conn, job) -> dict:
@@ -158,6 +158,8 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                 # from the index without reading any file.
                 status.set(phase="group")
                 result = regroup(conn, db.get_settings(conn), status=status)
+            elif job["type"] == "recount":
+                pass  # "Recount totals" in Setup: only the totals, below
             elif job["type"] in ("action", "undo", "purge"):
                 run = {"action": changes.run_action, "undo": changes.run_undo,
                        "purge": changes.run_purge}[job["type"]]
@@ -172,6 +174,20 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
         except Exception as e:
             log.exception("job %s failed", job["id"])
             state, error = "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=5)}"
+        if job["type"] in totals.WRITES_TOTALS and state in ("done", "failed"):
+            # The pages' totals, worked out now while the index is in memory
+            # (totals.py). A stopped job keeps the last ones; Recount fixes them.
+            status.set(phase="totals", current="")
+            try:
+                took = totals.refresh(conn, job["type"], job["id"],
+                                      on_step=lambda key: status.set(step=totals.STEP_NAMES.get(key, key)))
+                spent = sum(took.values())
+                if spent >= 30:
+                    status.log("info", f"Updated the page totals in {fmt_seconds(spent)}")
+            except Exception as e:  # noqa: BLE001 - the job's own outcome stands; the old totals stay
+                log.exception("job %s: updating the page totals failed", job["id"])
+                status.log("warn", f"Could not update the page totals ({type(e).__name__}); "
+                                   "the pages show the last ones. Recount totals in Setup tries again.")
         return state, error, result
     finally:
         conn.close()

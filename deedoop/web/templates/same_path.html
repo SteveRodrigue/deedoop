@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% from "_counting.html" import counting %}
+{% from "_as_of.html" import as_of with context %}
 {% block title %}Checks · deedoop{% endblock %}
 {% block content %}
+{{ as_of(checks) }}
 <section class="card" id="checks-same">
   <h2>Same path on two disks</h2>
   <p class="muted">When a share spans disks, the same file path can exist on more than one disk. Unraid shows only one of

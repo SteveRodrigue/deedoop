@@ -393,7 +393,7 @@ PHASE_NAMES = {
     "hash_full": "Full hashing likely duplicates", "group": "Building duplicate groups", "done": "Finishing",
     "changes": "Changing files", "undo": "Undoing",
     "fp_audio": "Fingerprinting songs", "fp_video": "Fingerprinting videos",
-    "media_pairs": "Finding re-encoded songs and videos",
+    "media_pairs": "Finding re-encoded songs and videos", "totals": "Updating the page totals",
 }
 
 

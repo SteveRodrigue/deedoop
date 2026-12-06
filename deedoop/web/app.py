@@ -45,6 +45,7 @@ from .. import (
     review_sort,
     scanners,
     similar,
+    totals,
 )
 from .. import summaries as summaries_mod
 from ..archive_index import LEVELS, level_of, refresh_coverage
@@ -136,6 +137,8 @@ def fmt_duration(seconds: float) -> str:
 def _lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
+
+REVIEWED_METHODS = frozenset({"similar", "media_similar"})  # groups that Review decisions rebuild
 
 # POSTs that change who is signed in, never what the pages count.
 ACCOUNT_POSTS = frozenset({"/login", "/first-run", "/logout", "/account/password", "/account/username",
@@ -261,6 +264,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     templates.env.globals["build"] = build_info()
     templates.env.globals["repo_url"] = REPO_URL
     templates.env.globals["phase_names"] = PHASE_NAMES
+    templates.env.globals["job_names"] = worker_job_names
     templates.env.globals["lengths"] = queries.LENGTHS
     templates.env.filters["seconds"] = fmt_seconds
     templates.env.filters["clock"] = lambda ts: dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
@@ -270,24 +274,6 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # -- heavy parts of pages, worked out in the background (summaries.py) ----------
 
-    def dashboard_numbers(c) -> dict:
-        by_cat = summaries_mod.rows(queries.wasted_by_category(c))
-        stats = queries.index_stats(c, cfg.db_path, with_total=False)
-        stats["total_wasted"] = sum(r["wasted"] or 0 for r in by_cat)  # the same groups, read once
-        return {"stats": stats, "by_cat": by_cat}
-
-    def disk_numbers(c) -> dict:
-        return {"disks": summaries_mod.rows(queries.per_disk(c)),
-                "roots": [[k, v] for k, v in queries.root_counts(c).items()]}
-
-    def check_lists(c) -> dict:
-        return {"rows": summaries_mod.rows(queries.same_path_on_two_disks(c)),
-                "errors": summaries_mod.rows(queries.file_errors(c))}
-
-    def method_counts(c) -> dict:
-        return {m: list(c.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? "
-                                  "AND wasted > 0", (m,)).fetchone()) for m in queries.METHODS}
-
     def review_counts(threshold: int):
         return lambda c: {"photos": similar.counts(c, threshold), "media": media_similar.counts(c)}
 
@@ -295,17 +281,17 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         s = db.get_settings(c)
         return len(changes.all_review_removals(c, s, threshold_of(s)))
 
-    for key, compute in (("dashboard", dashboard_numbers), ("disks", disk_numbers), ("method_counts", method_counts),
-                         ("marks", changes.marks_summary), ("checks", check_lists),
-                         ("reviewed_removals", reviewed_removals)):
+    # The Dashboard, disk, Duplicates-tab and Checks totals are saved by the jobs
+    # that change them (totals.py); these two still follow marks and decisions.
+    for key, compute in (("marks", changes.marks_summary), ("reviewed_removals", reviewed_removals)):
         sums.register(key, compute)
     worker.on_finished = sums.job_finished  # ready before anyone opens the page, and saved for a restart
     if warm_summaries:
         sums.warm()  # never saved yet (no job finished since 0.14.0): work them out now, not on the first visit
 
-    def live_stats(c, snap: summaries_mod.Snap | None = None) -> tuple[summaries_mod.Snap, dict]:
+    def live_stats(c, snap: totals.Total | None = None) -> tuple[totals.Total, dict]:
         """The dashboard numbers with the index sizes, which are cheap and always current."""
-        snap = snap or sums.get(c, "dashboard", dashboard_numbers)
+        snap = snap or totals.read(c, "dashboard")
         stats = dict((snap.value or {}).get("stats") or {})
         size = 0
         for suffix in ("", "-wal", "-shm"):
@@ -383,7 +369,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         last = c.execute("SELECT finished_at, state FROM jobs WHERE type = 'scan' AND state NOT IN ('queued', 'running') "
                          "ORDER BY id DESC LIMIT 1").fetchone()
         # The last dashboard numbers, however old: this page must never wait for a count.
-        st = (sums.peek(c, "dashboard") or {}).get("stats", {})
+        st = (totals.read(c, "dashboard").value or {}).get("stats", {})
         return {"scanning": scan is not None and scan["state"] == "running",
                 "scan_queued": scan is not None and scan["state"] == "queued", "busy": active is not None,
                 "last_scan": last["finished_at"] if last else None, "last_state": last["state"] if last else "",
@@ -582,14 +568,13 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def dashboard(request: Request, notice: Annotated[str, Query(max_length=16)] = ""):
         c = conn()
         try:
-            snap, dsnap = sums.get_many(c, [("dashboard", dashboard_numbers), ("disks", disk_numbers)])
+            snap, dsnap = totals.read(c, "dashboard"), totals.read(c, "disks")
             snap, stats = live_stats(c, snap)
             roots = c.execute("SELECT COUNT(*) FROM roots WHERE enabled = 1").fetchone()[0]
             benchmarked = c.execute("SELECT 1 FROM benchmarks LIMIT 1").fetchone() is not None
             return render(request, "dashboard.html", stats=stats, roots=roots, benchmarked=benchmarked,
                           numbers=snap, by_cat=(snap.value or {}).get("by_cat", []), disk_snap=dsnap,
                           disks=(dsnap.value or {}).get("disks", []),
-                          heavy=([snap, dsnap], ["dash-tiles", "dash-cols"]),
                           settings=(s := db.get_settings(c)), methods_on=scanners.methods(s),
                           raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice),
                           index_on_array=pace.index_on_array(cfg.config_dir, cfg.mnt), **job_view(c))
@@ -628,7 +613,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             bench_row = c.execute("SELECT * FROM benchmarks ORDER BY id DESC LIMIT 1").fetchone()
             bench = json.loads(bench_row["result"]) if bench_row else None
             applied = settings["bench_applied"]
-            dsnap = sums.get(c, "disks", disk_numbers)
+            dsnap = totals.read(c, "disks")
             counted = dsnap.value or {}
             disk_files = {r["disk"]: r["files"] for r in counted.get("disks", [])}
             gate = changes.gate(c, cfg.mnt)
@@ -642,10 +627,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return render(request, "setup.html", disks=disks, shares=shares, settings=settings, counted=dsnap.ready,
                           share_paths=share_paths,
                           roots=roots, root_counts={k: v for k, v in counted.get("roots", [])}, disk_files=disk_files,
-                          # Only the count cells are swapped in: a half-edited form keeps its ticks.
-                          heavy=([dsnap], [f"count-share-{i + 1}" for i in range(len(shares))]
-                                + [f"count-root-{r['id']}" for r in roots if r["source"] == "custom"]
-                                + [f"count-disk-{i + 1}" for i in range(len(disks))]),
+                          totals_at=dsnap,
                           bench=bench, bench_for=bench_for,
                           bench_rows=benchmark.compare(settings, bench_for) if bench_for else [],
                           bench_applied=applied if applied and bench_row and applied.get("bench_id") == bench_row["id"]
@@ -817,6 +799,20 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             c.close()
         return RedirectResponse("/setup?saved=changes#changes", status_code=303)
 
+    @app.post("/setup/recount")
+    def setup_recount():
+        """Work out the page totals again, as a job (totals.py): for when they look
+        wrong, or files changed outside deedoop. Queued behind any running job."""
+        c = conn()
+        try:
+            if c.execute("SELECT 1 FROM jobs WHERE type = 'recount' AND state IN ('queued', 'running')").fetchone():
+                return RedirectResponse("/setup?saved=recount_queued#totals", status_code=303)
+            db.enqueue_job(c, "recount")
+        finally:
+            c.close()
+        worker.wake()
+        return RedirectResponse("/setup?saved=recount_started#totals", status_code=303)
+
     @app.post("/setup/benchmark")
     def setup_benchmark():
         c = conn()
@@ -870,11 +866,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                                   group=group, archives=bool(archives), page=page)
         c = conn()
         try:
-            # Marks change only through POSTs and removal jobs, which both outdate them.
-            msnap, mksnap = sums.get_many(c, [("method_counts", method_counts), ("marks", changes.marks_summary)])
+            # Marks change only through POSTs and removal jobs, which both outdate them;
+            # the method counts are saved by the jobs that build the groups (totals.py).
+            msnap, mksnap = totals.read(c, "method_counts"), sums.get(c, "marks", changes.marks_summary)
             all_counts = msnap.value or {}
             # Unfiltered, the totals are the method's counts: no need to read every group again.
-            known = all_counts.get(method) if flt.unfiltered() else None
+            # Not for similar photos and re-encoded media: a Review decision changes
+            # those groups between jobs, and the saved counts follow jobs only.
+            known = all_counts.get(method) if flt.unfiltered() and method not in REVIEWED_METHODS else None
             groups, total, wasted = queries.list_groups(c, flt, known=tuple(known) if known else None)
             members = queries.group_members(c, [g["id"] for g in groups])
             disks = [r[0] for r in c.execute("SELECT DISTINCT disk FROM roots WHERE enabled = 1 ORDER BY disk")]
@@ -887,7 +886,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 shown.append(method)  # turned off: still reachable from a link, with a note
             counts = {m: all_counts.get(m) for m in shown}
             return render(request, "duplicates.html", groups=groups,
-                          heavy=([msnap, mksnap], ["method-tabs", "marks-callout"] + (["dup-summary"] if known else [])), members=members, total=total,
+                          heavy=([mksnap], ["marks-callout"]), totals_at=msnap, members=members, total=total,
                           wasted=wasted, flt=flt, pages=pages, categories=CATEGORIES, disks=disks, qs=qs,
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
@@ -1682,9 +1681,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def same_path(request: Request):
         c = conn()
         try:
-            snap = sums.get(c, "checks", check_lists)
+            snap = totals.read(c, "checks")
             return render(request, "same_path.html", checks=snap, rows=(snap.value or {}).get("rows", []),
-                          errors=(snap.value or {}).get("errors", []), heavy=([snap], ["checks-same", "checks-errors"]))
+                          errors=(snap.value or {}).get("errors", []), totals_at=snap)
         finally:
             c.close()
 

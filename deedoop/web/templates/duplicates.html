@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_toast.html" import toast %}
+{% from "_as_of.html" import as_of with context %}
 {% block title %}Duplicates · deedoop{% endblock %}
 {% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
 {% block content %}
@@ -9,6 +10,7 @@
     <span class="count">{% if counts[key] %}{{ "{:,}".format(counts[key][0]) }} · {{ counts[key][1] | bytes }}{% else %}…{% endif %}</span></a>
   {% endfor %}
 </nav>
+{{ as_of(totals_at) }}
 
 <div id="marks-callout">
 {% if marks.files %}
