@@ -53,7 +53,8 @@
 
 <section class="card">
   <p style="margin:0">Songs and videos that sound or look the same but were encoded again: a FLAC and its MP3, a phone video and
-    the copy a messaging app or Google Photos made, a resized export. Listen to or watch both, then decide. Your decisions are only
+    the copy a messaging app or Google Photos made, a resized export. Other versions of a song are here too, labelled as such:
+    a radio edit and the album track, a remaster, a copy with extra silence or a cut intro. Listen to or watch both, then decide. Your decisions are only
     recorded; removing the copies you did not keep is confirmed on the <a href="/changes">Changes</a> screen.</p>
   {% if view == "queue" %}{% set sort_kind = "media" %}{% include "_review_sort.html" %}{% endif %}
   {% if not media_on %}<p class="flash err">Re-encoded songs and videos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
@@ -63,10 +64,13 @@
   {% if pairs %}{% set pr = pairs[0] %}
   <section class="card" data-review>
     <div class="row between">
-      <h2 style="margin:0">{{ "Very close" if pr.strength == "close" else "Likely the same " ~ ("song" if pr.kind == "audio" else "video") if pr.strength == "likely" else "Possibly the same " ~ ("song" if pr.kind == "audio" else "video") }}</h2>
+      <h2 style="margin:0">{% if pr.version %}{{ "Another version of the same song" if pr.strength != "loose" else "Possibly another version of the same song" }}
+        <span class="pill" title="The lengths or the starts are too far apart for a plain re-encode: a radio edit, a remaster, a copy with silence or a cut intro, or a song inside a longer file">Other version</span>
+        {%- else %}{{ "Very close" if pr.strength == "close" else "Likely the same " ~ ("song" if pr.kind == "audio" else "video") if pr.strength == "likely" else "Possibly the same " ~ ("song" if pr.kind == "audio" else "video") }}{% endif %}</h2>
       <span class="muted small" title="{{ 'Share of the audio fingerprint that agrees' if pr.kind == 'audio' else 'Share of the 12 sampled frames that look the same' }}">
         {{ pr.score }}% {{ "of the sound" if pr.kind == "audio" else "of the frames" }} match{% for h in pr.hints %} · {{ h }}{% endfor %}</span>
     </div>
+    {% if pr.frees %}<p class="muted small" style="margin:6px 0 0">Keeping the suggested copy frees {{ pr.frees | bytes }}.</p>{% endif %}
     <div class="pair" style="margin-top:10px">
       {{ side(pr.a, "a", pr) }}
       {{ side(pr.b, "b", pr) }}
@@ -98,7 +102,7 @@
           <div class="muted small">{{ pr.a.codecs or "" }}{% if pr.a.kbps %} · {{ pr.a.kbps }}{% endif %}</div></td>
         <td><div class="small path" title="{{ pr.b.user_path }}"><a href="/file/{{ pr.b.id }}">{{ pr.b.name }}</a></div>
           <div class="muted small">{{ pr.b.codecs or "" }}{% if pr.b.kbps %} · {{ pr.b.kbps }}{% endif %}</div></td>
-        <td>{% if pr.kept %}Same, keep {{ pr.kept }}{% else %}{{ decisions[pr.decision] }}{% endif %}<div class="muted small">{{ pr.score }}% match</div></td>
+        <td>{% if pr.kept %}Same, keep {{ pr.kept }}{% else %}{{ decisions[pr.decision] }}{% endif %}<div class="muted small">{{ pr.score }}% match{% if pr.version %} · other version{% endif %}</div></td>
         <td class="muted small col-mtime">{{ pr.decided_at | time }}</td>
         <td><form method="post" action="/review/media/undo">{% include "_csrf.html" %}<input type="hidden" name="a" value="{{ pr.a.id }}"><input type="hidden" name="b" value="{{ pr.b.id }}">
           <button class="secondary small">Undo</button></form></td>

@@ -101,6 +101,30 @@ def clip(size: int, pattern: str, ext: str, r) -> bytes:
         return out.read_bytes()
 
 
+def versions(album: Path, radio: Path, days_ago: int) -> None:
+    """An album track (FLAC) and its radio edit (MP3, a shorter intro and an
+    earlier fade), made by ffmpeg when it is installed: a song whose notes
+    never repeat, so only the right line-up of the two copies matches."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    note = "floor(mod(abs(sin(floor(t*3)*12.9898+5)*43758.5453),12))"
+    for p in (album, radio):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    base = [ffmpeg, "-nostdin", "-y", "-v", "error"]
+    make = [*base, "-f", "lavfi", "-i", "anoisesrc=d=150:c=pink:seed=5:a=0.3", "-f", "lavfi", "-i",
+            f"aevalsrc='0.5*sin(2*PI*t*(220*pow(2,{note}/12)))':d=150", "-filter_complex", "[0][1]amix=inputs=2",
+            "-ar", "44100", "-ac", "2", "-metadata", "title=Lantern Song", "-metadata", "artist=Northbound",
+            "-metadata", "album=Open Water", str(album)]
+    edit = [*base, "-i", str(album), "-ss", "22", "-t", "95", "-c:a", "libmp3lame", "-b:a", "192k",
+            "-metadata", "title=Lantern Song (radio edit)", str(radio)]
+    for args in (make, edit):
+        subprocess.run(args, check=True)  # noqa: S603 -- constants and demo paths only, no user input
+    for p in (album, radio):
+        t = time.time() - days_ago * 86400
+        os.utime(p, (t, t))
+
+
 def song(path: Path, freq: int, title: str, artist: str, album: str, seconds: int = 40) -> None:
     """A WAV song (two tones) with RIFF INFO tags; the same notes give the same audio stream."""
     t = np.arange(seconds * 22050) / 22050
@@ -200,6 +224,9 @@ def build_array(mnt: Path) -> None:
     song(mnt / "disk1/Music/Northbound/Open Water/02 Tidewater.wav", 523, "Tidewater", "Northbound", "Open Water")
     song(mnt / "disk2/Backups/Old laptop/Music/Harbour Lights.wav", 440, "Harbour Lights (album version)",
          "Northbound", "Best of")
+    # Another version of the same song: the album track and its radio edit.
+    versions(mnt / "disk1/Music/Northbound/Open Water/03 Lantern Song.flac",
+             mnt / "disk2/Backups/Old laptop/Music/Radio/Lantern Song (radio edit).mp3", 600)
 
 
 # -- the app in process ------------------------------------------------------------
@@ -411,6 +438,13 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("review-media-sort-phone.png", "/review?kind=media", "light", PHONE, scale=2, mobile=True,
                  scroll_to=".review-sort")
             client.post("/review/sort", data={"sort": "close"})
+            client.post("/review/sort", data={"sort": "close", "kind": "media"})
+            # Another version of a song (a radio edit), first in the songs and videos queue.
+            client.post("/review/sort", data={"sort": "name", "kind": "media"})
+            snap("review-other-version-light.png", "/review?kind=media", "light", scroll_to="[data-review]")
+            snap("review-other-version-dark.png", "/review?kind=media", "dark", scroll_to="[data-review]")
+            snap("review-other-version-phone.png", "/review?kind=media", "light", PHONE, scale=2, mobile=True,
+                 scroll_to="[data-review]")
             client.post("/review/sort", data={"sort": "close", "kind": "media"})
             loose = ",".join(str(r[0]) for r in dbc.execute(
                 "SELECT gm.file_id FROM group_members gm JOIN files f ON f.id = gm.file_id "

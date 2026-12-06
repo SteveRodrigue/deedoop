@@ -7,11 +7,18 @@ Their bytes and compressed streams differ, so only what you would hear or
 see can match them:
 
 * **Songs**: the Chromaprint fingerprint of the first two minutes (the one
-  AcoustID uses, made by ffmpeg's Chromaprint muxer). Two songs whose lengths
-  are within ``AUDIO_DURATION_SLACK`` seconds are compared at the best
-  offset (up to about 5 s), and match when at least ``AUDIO_MIN_SCORE`` of
-  the fingerprint bits agree. Candidates come from an index of fingerprint
-  values, so most songs are never compared with each other.
+  AcoustID uses, made by ffmpeg's Chromaprint muxer). Two songs are compared
+  at the best offset and match when at least ``AUDIO_MIN_SCORE`` of the
+  fingerprint bits agree. Songs whose lengths are within
+  ``AUDIO_DURATION_SLACK`` seconds are tried at every offset up to about 5 s
+  (a re-encode). Any two songs are also tried at the offsets where their
+  fingerprints line up best (:func:`offset_peaks`), whatever their lengths:
+  other versions of the same song (leading silence, a shorter intro, a radio
+  edit, a song cut from a longer file). Those need a longer stretch in common
+  (``AUDIO_VERSION_MIN_WORDS``) and Review labels them "Other version".
+  Candidates come from an index of fingerprint values, so most songs are
+  never compared with each other; matching only reads the stored
+  fingerprints, never the files.
 * **Videos**: 12 frames at fixed points through the video ((i + 0.5) / 12
   of its length), each given the same 64-bit pHash as photos. Two videos
   whose lengths are within ``VIDEO_DURATION_RATIO`` match when, at the best
@@ -47,6 +54,10 @@ AUDIO_DURATION_SLACK = 3.0     # seconds between the two lengths
 AUDIO_MAX_OFFSET = 40          # fingerprint words (about 8 per second): about 5 s
 AUDIO_MIN_SCORE = 0.85         # share of fingerprint bits that agree; unrelated songs agree on about half
 AUDIO_MIN_WORDS = 80           # overlap needed to compare (10 s)
+AUDIO_VERSION_MIN_WORDS = 240  # overlap another version needs (30 s), or all of the shorter fingerprint
+AUDIO_VERSION_PEAKS = 2        # line-ups tried per pair for other versions
+_AUDIO_PEAK_MIN_HITS = 6       # words that must line up exactly for a line-up to be tried
+_AUDIO_PEAK_MAX_REPEAT = 8     # a value this common within one song (a held note, silence) does not vote
 _AUDIO_KEY_SHIFT = 12          # the index uses the top 20 bits of each word
 _AUDIO_KEY_SAMPLE = 4          # ... and one in four values, chosen by value so both songs keep the same ones
 _AUDIO_MIN_SHARED = 4          # index hits needed to compare two songs
@@ -254,17 +265,67 @@ def _same(r1, r2) -> bool:
             or (r1["sh"] is not None and r1["sh"] == r2["sh"]))
 
 
+def _score_at(a: np.ndarray, b: np.ndarray, off: int) -> tuple[float, int]:
+    """Share of agreeing bits with ``b`` shifted ``off`` words against ``a``, and the overlap in words."""
+    x, y = (a[off:], b) if off >= 0 else (a, b[-off:])
+    n = min(len(x), len(y))
+    if n < AUDIO_MIN_WORDS:
+        return 0.0, n
+    return 1.0 - float(np.bitwise_count(x[:n] ^ y[:n]).sum()) / (32 * n), n
+
+
 def audio_score(a: np.ndarray, b: np.ndarray, max_offset: int = AUDIO_MAX_OFFSET) -> tuple[float, int]:
     """Best share of agreeing bits over offsets of ``b`` against ``a``, and that offset (in words)."""
     best, best_off = 0.0, 0
     for off in range(-max_offset, max_offset + 1):
-        x, y = (a[off:], b) if off >= 0 else (a, b[-off:])
-        n = min(len(x), len(y))
-        if n < AUDIO_MIN_WORDS:
-            continue
-        s = 1.0 - float(np.bitwise_count(x[:n] ^ y[:n]).sum()) / (32 * n)
+        s, _ = _score_at(a, b, off)
         if s > best:
             best, best_off = s, off
+    return best, best_off
+
+
+def offset_peaks(a: np.ndarray, b: np.ndarray, top: int = AUDIO_VERSION_PEAKS) -> list[int]:
+    """The offsets (in words, as in :func:`audio_score`) where most words of
+    ``a`` and ``b`` line up exactly on their top 20 bits, best first. A
+    histogram of position differences, as AcoustID's matcher does: a few
+    sorted array operations, so any offset can be found without trying each."""
+    ka = (a >> np.uint32(_AUDIO_KEY_SHIFT)).astype(np.int64)
+    kb = (b >> np.uint32(_AUDIO_KEY_SHIFT)).astype(np.int64)
+    order = np.argsort(kb, kind="stable")
+    skb = kb[order]
+    lo = np.searchsorted(skb, ka, "left")
+    cnt = np.searchsorted(skb, ka, "right") - lo
+    cnt[cnt > _AUDIO_PEAK_MAX_REPEAT] = 0
+    total = int(cnt.sum())
+    if total < _AUDIO_PEAK_MIN_HITS:
+        return []
+    ia = np.repeat(np.arange(len(a)), cnt)
+    first = np.repeat(lo, cnt)
+    within = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    diff = ia - order[first + within] + len(b)  # offset + len(b), never negative
+    hist = np.bincount(diff, minlength=len(a) + len(b) + 1)
+    smooth = hist + np.r_[0, hist[:-1]] + np.r_[hist[1:], 0]  # a word's drift either way still counts
+    out: list[int] = []
+    rank = smooth * (len(a) + 1) + hist  # ties go to the bin with the most exact line-ups itself
+    for i in np.argsort(rank, kind="stable")[::-1][: 4 * top].tolist():
+        if smooth[i] < _AUDIO_PEAK_MIN_HITS or len(out) >= top:
+            break
+        if all(abs(i - len(b) - o) > 4 for o in out):  # the same line-up, smeared
+            out.append(i - len(b))
+    return out
+
+
+def version_score(a: np.ndarray, b: np.ndarray) -> tuple[float, int]:
+    """Best score at the line-ups :func:`offset_peaks` finds (and one word
+    either side), counting only line-ups with enough in common for another
+    version: ``AUDIO_VERSION_MIN_WORDS``, or all of the shorter fingerprint."""
+    need = max(AUDIO_MIN_WORDS, min(AUDIO_VERSION_MIN_WORDS, min(len(a), len(b)) - 2))
+    best, best_off = 0.0, 0
+    for peak in offset_peaks(a, b):
+        for off in (peak - 1, peak, peak + 1):
+            s, n = _score_at(a, b, off)
+            if n >= need and s > best:
+                best, best_off = s, off
     return best, best_off
 
 
@@ -290,7 +351,8 @@ def _pairs_within_buckets(keys: np.ndarray, owners: np.ndarray, max_bucket: int,
 
 
 def audio_pairs(items: list) -> list[tuple[int, int, float, float]]:
-    """(id_a, id_b, score, offset in seconds) for matching songs."""
+    """(id_a, id_b, score, offset in seconds) for matching songs: re-encodes
+    and other versions of the same song."""
     fps = [np.frombuffer(r["fp"], dtype="<u4") for r in items]
     durs = np.array([r["duration"] or 0.0 for r in items])
     keys, owners = [], []
@@ -308,9 +370,13 @@ def audio_pairs(items: list) -> list[tuple[int, int, float, float]]:
     out = []
     for code in cand.tolist():
         i, j = divmod(code, n)
-        if abs(durs[i] - durs[j]) > AUDIO_DURATION_SLACK or _same(items[i], items[j]):
+        if _same(items[i], items[j]):
             continue
-        score, off = audio_score(fps[i], fps[j])
+        score, off = 0.0, 0
+        if abs(durs[i] - durs[j]) <= AUDIO_DURATION_SLACK:
+            score, off = audio_score(fps[i], fps[j])  # a re-encode: lined up within about 5 s
+        if score < AUDIO_MIN_SCORE:
+            score, off = max((score, off), version_score(fps[i], fps[j]))  # another version, any length
         if score >= AUDIO_MIN_SCORE:
             out.append((items[i]["id"], items[j]["id"], round(score, 4), round(off / 8.0, 1)))
     return out
@@ -522,3 +588,12 @@ def removals(conn: sqlite3.Connection) -> list[tuple[int, int | None]]:
         elif r["keep"] == r["kb"] and r["keep"] != r["ka"]:
             out.append((r["a"], r["b"]))
     return out
+
+
+def other_version(kind: str, seconds_a: float | None, seconds_b: float | None, offset: float) -> bool:
+    """A song pair found as another version (lengths or starts too far apart
+    for a plain re-encode), which Review labels as such."""
+    if kind != "audio":
+        return False
+    return (abs((seconds_a or 0.0) - (seconds_b or 0.0)) > AUDIO_DURATION_SLACK
+            or abs(offset) * 8 > AUDIO_MAX_OFFSET)
