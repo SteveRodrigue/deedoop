@@ -34,6 +34,7 @@ from .. import (
     changes,
     config,
     db,
+    heartbeat,
     media_similar,
     pace,
     plans,
@@ -64,6 +65,7 @@ from . import security
 from .security import safe_next
 
 HERE = Path(__file__).parent
+LOG_PAGE_LINES = 2000  # lines of a job's log on the /log page: its start and its latest
 
 # Typed, bounded query and form values (SC7).
 Page = Annotated[int, Query(ge=1, le=1_000_000)]
@@ -714,6 +716,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         schedule_start: str = Form("01:00"),
         schedule_end: str = Form("07:00"),
         resume_after_restart: str = Form(""),
+        log_detail: str = Form(""),
         pause_for_parity: str = Form(""),
         image_matching: str = Form(""),
         metadata: str = Form(""),
@@ -735,6 +738,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return RedirectResponse("/setup?error=Unknown+gentle+limit", status_code=303)
         if archive_scope not in ("", "off", "takeout", "every"):
             return RedirectResponse("/setup?error=Unknown+archive+choice", status_code=303)
+        if log_detail not in ("", *heartbeat.LOG_DETAILS):  # SC7: one of the known choices
+            return RedirectResponse("/setup?error=Unknown+log+detail", status_code=303)
         try:
             dt.datetime.strptime(schedule_start, "%H:%M")
             dt.datetime.strptime(schedule_end, "%H:%M")
@@ -770,6 +775,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "schedule_start": schedule_start,
                 "schedule_end": schedule_end,
                 "resume_after_restart": bool(resume_after_restart),
+                "log_detail": log_detail or before.get("log_detail", heartbeat.DEFAULT_DETAIL),
                 "pause_for_parity": bool(pause_for_parity),
                 "image_matching": bool(image_matching),
                 "metadata": bool(metadata),
@@ -1688,11 +1694,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             jobs = c.execute("SELECT id, type, state, started_at, finished_at FROM jobs "
                              "WHERE started_at IS NOT NULL ORDER BY id DESC LIMIT ?", (db.LOG_KEEP_JOBS,)).fetchall()
             chosen = next((j for j in jobs if j["id"] == job), jobs[0] if jobs else None)
-            warnings_only = level == "warn"
-            rows = db.job_log(c, chosen["id"], warnings_only) if chosen else []
+            level = level if level in db.LOG_LEVELS else "all"
+            rows, skipped = db.job_log_view(c, chosen["id"], level, LOG_PAGE_LINES) if chosen else ([], 0)
             running = bool(chosen and chosen["state"] in ("queued", "running"))
-            ctx = {"jobs": jobs, "job": chosen, "rows": rows, "level": "warn" if warnings_only else "all",
-                   "running": running, "limit": 2000}
+            ctx = {"jobs": jobs, "job": chosen, "rows": rows, "level": level, "skipped": skipped,
+                   "head": db.LOG_HEAD, "running": running, "limit": LOG_PAGE_LINES}
             if partial:
                 return templates.TemplateResponse(request, "_log.html", ctx)
             return render(request, "log.html", **ctx)

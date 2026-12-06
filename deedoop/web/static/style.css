@@ -261,6 +261,8 @@ ol.log-tail li.error .msg { color: var(--err); }
 table.scan-log td.msg { white-space: normal; overflow-wrap: anywhere; }
 table.scan-log tr.warn td.msg { color: var(--warn); }
 table.scan-log tr.error td.msg { color: var(--err); }
+table.scan-log tr.progress td.msg { color: var(--muted); }
+table.scan-log tr.gap td { text-align: center; font-style: italic; }
 
 @media (max-width: 640px) {
   table.scan-log { display: table; }

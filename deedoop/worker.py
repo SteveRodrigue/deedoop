@@ -8,16 +8,19 @@ pause/stop switches.
 from __future__ import annotations
 
 import datetime as dt
+import faulthandler
 import json
 import logging
 import multiprocessing
 import os
+import signal
+import sys
 import threading
 import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, pace, parity, prune, restarts
+from . import changes, db, heartbeat, pace, parity, prune, restarts
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
@@ -31,6 +34,8 @@ PERSIST_SECONDS = 5.0
 ARRAY_PERSIST_SECONDS = 15.0  # the index on an array disk: fewer progress writes (each one updates parity)
 WAL_SHRINK_SECONDS = 60.0
 PARITY_POLL_SECONDS = 10.0  # var.ini is on Unraid's RAM disk: reading it wakes no disk
+WATCH_SECONDS = 1.0         # how often the heartbeat looks at the running job (heartbeat.py)
+STACK_SIGNAL = getattr(signal, "SIGUSR1", None)  # asks a job's process for its Python stack
 
 
 def _parse_hhmm(s: str) -> dt.time:
@@ -48,6 +53,17 @@ def in_window(now: dt.datetime, start: str, end: str) -> bool:
 
 JOB_NAMES = {"scan": "Scan", "benchmark": "Benchmark", "action": "Change", "undo": "Undo",
              "purge": "Emptying quarantine", "regroup": "Regrouping"}
+
+
+def _last_run(conn, job) -> dict:
+    """The progress of the last job of the same kind that finished: how long
+    its phases and steps took, for the heartbeat's "slower than last time"."""
+    row = conn.execute("SELECT progress FROM jobs WHERE type = ? AND state = 'done' AND id != ? AND progress IS NOT NULL "
+                       "ORDER BY id DESC LIMIT 1", (job["type"], job["id"])).fetchone()
+    try:
+        return json.loads(row["progress"]) or {} if row else {}
+    except (TypeError, ValueError):
+        return {}
 
 
 def _outcome(state: str, error: str | None, result: dict, snap: dict) -> tuple[str, str]:
@@ -86,7 +102,8 @@ class JobLogHandler(logging.Handler):
         if record.name not in self.SOURCES:
             return
         try:
-            self.status.log("error" if record.levelno >= logging.ERROR else "warn", record.getMessage())
+            # already in the container log: Python logging wrote it there
+            self.status.log("error" if record.levelno >= logging.ERROR else "warn", record.getMessage(), echo=False)
         except Exception:  # noqa: BLE001 - logging must never break a job
             self.handleError(record)
 
@@ -140,7 +157,7 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                 # A scanner was turned on or off in Setup: rebuild the groups
                 # from the index without reading any file.
                 status.set(phase="group")
-                result = regroup(conn, db.get_settings(conn))
+                result = regroup(conn, db.get_settings(conn), status=status)
             elif job["type"] in ("action", "undo", "purge"):
                 run = {"action": changes.run_action, "undo": changes.run_undo,
                        "purge": changes.run_purge}[job["type"]]
@@ -195,7 +212,10 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
         pass
     if job["type"] != "benchmark":  # the benchmark measures the disks as a scan at full speed would see them
         _lower_io_priority(cfg)
-    status = Status()
+    if STACK_SIGNAL is not None:
+        # The heartbeat asks for this after a long stall: every thread's stack, in the container log.
+        faulthandler.register(STACK_SIGNAL, file=sys.stderr, all_threads=True)
+    status = Status(echo=True)  # its lines go to the container log from here (the web process only mirrors them)
     status.mirror(start, [])
     logging.getLogger("deedoop").addHandler(JobLogHandler(status))
     done = threading.Event()
@@ -205,6 +225,7 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
         nonlocal sent
         if control.paused != bool(status.raw().get("paused_since")):
             status.paused(control.paused)
+        status.note(db=db.activity())  # what the heartbeat needs to say why a step is quiet
         lines, sent = status.log_since(sent)
         pipe.send(("done", status.raw(), lines, final) if final else ("status", status.raw(), lines, None))
 
@@ -231,8 +252,9 @@ class Worker:
         self.bench_cfg = bench_cfg or BenchConfig()
         self.isolate = isolate
         self._mp = multiprocessing.get_context("spawn") if isolate else None
-        self.status = Status()
+        self.status = Status(echo=True)
         self.control = Control()
+        self._proc = None  # the running job's process
         self._log_handler = JobLogHandler(self.status)
         self.current_job: int | None = None
         self.on_finished = None  # called after each job's outcome is recorded (the app refreshes its summaries)
@@ -491,11 +513,17 @@ class Worker:
             stop_persist = threading.Event()
             persister = threading.Thread(target=self._persist, args=(job["id"], stop_persist), daemon=True)
             persister.start()
+            watcher = heartbeat.Watcher(self.status, detail=db.get_settings(conn).get("log_detail", "normal"),
+                                        last=_last_run(conn, job), on_stall=self._dump_stacks)
+            watching = threading.Thread(target=self._watch, args=(watcher, stop_persist), name="deedoop-heartbeat",
+                                        daemon=True)
+            watching.start()
             try:
                 state, error, result = self._run_job(dict(job), params)
             finally:
                 stop_persist.set()
                 persister.join(2)
+                watching.join(2)
             self.status.set(phase="done")
             self.status.log(*_outcome(state, error, result, self.status.snapshot()))
             db.add_log(conn, job["id"], self.status.drain_log())
@@ -521,6 +549,31 @@ class Worker:
                 self._parity_held = False
             self._job_is_scheduled = False
             conn.close()
+
+    def _watch(self, watcher: heartbeat.Watcher, stop: threading.Event) -> None:
+        """Progress lines and heartbeats in the running job's log (heartbeat.py)."""
+        failed = False
+        while not stop.wait(WATCH_SECONDS):
+            try:
+                if not self.isolate:  # the job runs in this process: its database activity is here
+                    self.status.note(db=db.activity())
+                watcher.tick()
+            except Exception:  # noqa: BLE001 - the heartbeat must never stop a job
+                if not failed:
+                    log.exception("the job's heartbeat failed")
+                failed = True
+
+    def _dump_stacks(self) -> None:
+        """Every thread's Python stack of the running job, to the container log:
+        where a job that stopped moving sits, for a bug report."""
+        proc = self._proc
+        log.warning("job %s has made no progress for a long while; its threads' stacks follow", self.current_job)
+        if proc is not None and proc.is_alive() and STACK_SIGNAL is not None:
+            os.kill(proc.pid, STACK_SIGNAL)  # its faulthandler writes them (see _job_process)
+            return
+        names = {t.ident: t.name for t in threading.enumerate()}
+        for ident, frame in sys._current_frames().items():
+            log.warning("thread %s:\n%s", names.get(ident, ident), "".join(traceback.format_stack(frame)).rstrip())
 
     def _persist(self, job_id: int, stop: threading.Event) -> None:
         conn = db.connect(self.cfg.db_path)
@@ -548,6 +601,7 @@ class Worker:
         proc = self._mp.Process(target=_job_process, name=f"deedoop-job-{job['id']}", daemon=True,
                                 args=(self.cfg, self.bench_cfg, job, params, self.control, self.status.raw(), child))
         proc.start()
+        self._proc = proc
         child.close()
         outcome = None
         try:
@@ -563,6 +617,7 @@ class Worker:
                 elif not proc.is_alive():
                     break
         finally:
+            self._proc = None
             proc.join(10)
             if proc.is_alive():
                 proc.kill()

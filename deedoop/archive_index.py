@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import time
 from collections import defaultdict
+from collections.abc import Callable
 
 from . import db, pace
 from .archives import ARCHIVE_EXTS, JSON_LIMIT, Member, archive_kind, parse_sidecar, stream_archive, takeout_part
@@ -623,7 +624,7 @@ def member_status_sql(top_expr: str, threshold: int | None = None) -> str:
 
 
 def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
-                     only: set[int] | None = None) -> None:
+                     only: set[int] | None = None, progress: Callable[..., None] | None = None) -> None:
     """For every archive (or those in ``only``): how many members are already on
     disk (exact or same photo), only in another archive, or new. Takeout JSON
     sidecars and folders' metadata.json are counted apart.
@@ -637,7 +638,9 @@ def refresh_coverage(conn: sqlite3.Connection, threshold: int | None = None,
                 if only is None or r[0] in only}
     status_sql = member_status_sql(":top", threshold)
     rows: list[tuple] = []
-    for aid, (unstored, takeout) in archives.items():
+    for n, (aid, (unstored, takeout)) in enumerate(archives.items()):
+        if progress is not None:
+            progress(done=n, todo=len(archives), unit="archives")
         counts: dict[str, int] = defaultdict(int)
         new_bytes = 0
         for r in conn.execute(
@@ -673,7 +676,8 @@ def not_counted(member: sqlite3.Row, takeout: bool) -> bool:
     return bool(member["is_sidecar"]) or (takeout and member["ext"] == "json" and member["size"] < SMALL_JSON)
 
 
-def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
+def archives_sharing(conn: sqlite3.Connection, file_ids: set[int],
+                     progress: Callable[..., None] | None = None) -> set[int]:
     """Top-level archives with a member whose content (byte for byte, or the
     same photo) one of ``file_ids`` has: their coverage may have changed when
     those files changed (issue #76).
@@ -684,7 +688,10 @@ def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
     after a change on a 2M-file index on an array disk."""
     out: set[int] = set()
     ids = list(file_ids)
+    parts = (len(ids) + 499) // 500
     for i in range(0, len(ids), 500):
+        if progress is not None:
+            progress(done=i // 500, todo=parts, unit="parts")
         chunk = ids[i:i + 500]
         marks = ",".join("?" * len(chunk))
         for r in conn.execute(

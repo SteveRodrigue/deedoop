@@ -6,7 +6,11 @@ can change after testing on a real array. What has shipped is in
 
 ## Next
 
-- Nothing planned right now. Ideas from testing on a real array land here.
+- **Progress for work outside jobs.** Compacting the index and the start-up
+  steps (folding a large write-ahead log, upgrading the database) say what they
+  are doing while they run, not only when they finish: a "deedoop itself" entry
+  on the Log page and a heartbeat in the container log. Follows the job log's
+  progress lines.
 
 ## Later
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import collections
 import copy
+import logging
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -12,7 +14,12 @@ from typing import Any
 LOG_LIMIT = 1000            # scan log entries kept per job; more are counted, not kept ...
 WARN_LIMIT = 4000           # ... except warnings and errors, kept up to this many lines in all,
                             # so one near the end of a scan of several days is still there (issue #91)
+PROGRESS_LIMIT = 20000      # progress lines kept in memory per job (the index keeps its first and latest)
 LOG_MESSAGE_MAX = 500
+LEVELS = ("info", "progress", "warn", "error")
+STEP_LOG_SECONDS = 1.0      # a step of a whole-job phase that took this long gets a line with its time
+ASIDE_GAP = 5.0             # seconds between two looks of a disk that is still stepping aside
+job_log = logging.getLogger("deedoop.job")
 RATE_WINDOW = 10.0          # seconds of samples behind the live files/s and MB/s
 
 
@@ -86,10 +93,15 @@ class Status:
     collects the scan log, which the worker writes to the database.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, echo: bool = False) -> None:
+        """``echo``: also write each line to the container log (the
+        ``deedoop.job`` logger). Only one copy of a job's status echoes: the
+        job's own process does, the web process's mirror of it does not."""
         self._lock = threading.Lock()
         self._data: dict[str, Any] = {}
         self._log: list[tuple[float, str, str]] = []
+        self._progress_lines = 0
+        self.echo = echo
         self._flushed = 0
         self._samples: collections.deque[tuple[float, str, int, int]] = collections.deque(maxlen=64)
         self._disk_samples: dict[str, collections.deque[tuple[float, str, int, int]]] = {}
@@ -101,7 +113,7 @@ class Status:
             now = time.time()
             self._data = {"disks": {}, "started": now, "paused_total": 0.0, "paused_since": None,
                           "phase_started": now, "phase_active": 0.0, "log_dropped": 0, **kw}
-            self._log, self._flushed = [], 0
+            self._log, self._flushed, self._progress_lines = [], 0, 0
             self._samples.clear()
             self._disk_samples.clear()
 
@@ -127,7 +139,10 @@ class Status:
                             d.pop(k, None)
                 self._data.update(kw)
                 return
-            if phase is not None and phase != self._data.get("phase") and self._data:
+            changing = phase is not None and phase != self._data.get("phase") and bool(self._data)
+            if self._data and ("step" in kw or changing):
+                self._step(time.time(), kw.get("step", ""))
+            if changing:
                 now = time.time()
                 prev, began = self._data.get("phase"), self._data.get("phase_active", 0.0)
                 if prev and prev != "starting":
@@ -145,6 +160,39 @@ class Status:
                 # nor its step and count (a phase run for the whole scan, such as finding similar photos)
                 kw = {"step": "", "todo": 0, "done": 0, "unit": "", **kw}
             self._data.update(kw)
+
+    def _step(self, now: float, new: str) -> None:
+        """A whole-job phase moves on to another step (``set(step=...)``):
+        the one that ends gets a line with its time, kept for the next run."""
+        old = self._data.get("step") or ""
+        if new == old:
+            return
+        if old:
+            phase = self._data.get("phase") or ""
+            took = self._active(now) - self._data.get("step_active", 0.0)
+            key = f"{phase}:{re.sub(r'[0-9][0-9,.]*', '#', old)}"  # heartbeat.step_key
+            times = self._data.setdefault("step_times", {})
+            times[key] = round(times.get(key, 0.0) + took, 1)
+            if took >= STEP_LOG_SECONDS:
+                self._add_log(now, "info", f"{phase_name(phase)} › {old}: {fmt_seconds(took)}")
+        if new:
+            self._data["step_active"] = self._active(now)
+
+    def note(self, **kw: Any) -> None:
+        """Top-level values that are not progress (the database activity for the heartbeat)."""
+        with self._lock:
+            if self._data:
+                self._data.update(kw)
+
+    def aside(self, name: str) -> None:
+        """The disk's reader is waiting for another program to leave the drive
+        (called about once a second while it waits, see pace.Governor)."""
+        with self._lock:
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            now, last = time.time(), d.get("aside_seen")
+            if last and now - last < ASIDE_GAP:
+                d["aside_total"] = d.get("aside_total", 0.0) + now - last
+            d["aside_seen"] = now
 
     def disk(self, name: str, **kw: Any) -> None:
         with self._lock:
@@ -167,7 +215,7 @@ class Status:
         with self._lock:
             now = time.time()
             d = self._data.setdefault("disks", {}).setdefault(name, {})
-            for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
+            for k in ("todo_files", "todo_bytes", "done_files", "done_bytes", "aside_total", "aside_seen"):
                 d.pop(k, None)
             d.update(phase=phase, phase_active=self._active(now), busy=True, current="", finding="", **kw)
             self._disk_samples.pop(name, None)
@@ -185,7 +233,9 @@ class Status:
             times[phase] = round(times.get(phase, 0.0) + took, 1)
             slowest = max(t.get(phase, 0.0) for t in self._data["disk_times"].values())
             self._data.setdefault("phase_times", {})[phase] = slowest
-            self._add_log(now, "info", f"{name}: {phase_name(phase)} finished in {fmt_seconds(took)}")
+            aside = d.get("aside_total", 0.0)
+            self._add_log(now, "info", f"{name}: {phase_name(phase)} finished in {fmt_seconds(took)}" + (
+                f" ({fmt_seconds(aside)} of it waiting for other programs to leave the disk)" if aside >= 60 else ""))
             return took
 
     def add(self, name: str, key: str, n: int) -> None:
@@ -228,7 +278,7 @@ class Status:
             if data:
                 self._data = data
             for at, level, message in lines:
-                self._add_log(at, level, message)
+                self._add_log(at, level, message, echo=False)  # the job's process wrote them to the container log
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -281,19 +331,30 @@ class Status:
 
     # -- scan log -----------------------------------------------------------
 
-    def log(self, level: str, message: str) -> None:
-        """Add a line to the job's scan log: ``info``, ``warn`` or ``error``."""
+    def log(self, level: str, message: str, echo: bool = True) -> None:
+        """Add a line to the job's scan log: ``info``, ``progress``, ``warn``
+        or ``error``. ``echo=False``: it is in the container log already (a
+        warning from Python logging, see worker.JobLogHandler)."""
         with self._lock:
             if self._data:
-                self._add_log(time.time(), level, message)
+                self._add_log(time.time(), level, message, echo)
 
-    def _add_log(self, now: float, level: str, message: str) -> None:
-        if len(self._log) >= (LOG_LIMIT if level not in ("warn", "error") else WARN_LIMIT):
+    def _add_log(self, now: float, level: str, message: str, echo: bool = True) -> None:
+        level = level if level in LEVELS else "warn" if level == "warning" else "info"
+        if level == "progress":
+            if self._progress_lines >= PROGRESS_LIMIT:
+                return  # the oldest are trimmed from the index anyway
+        elif len(self._log) - self._progress_lines >= (LOG_LIMIT if level == "info" else WARN_LIMIT):
             self._data["log_dropped"] = self._data.get("log_dropped", 0) + 1
             return
         # One line, no control characters (a file name may hold a line break).
-        text = "".join(ch if ch.isprintable() else "?" for ch in " ".join(str(message).split()))
-        self._log.append((now, level if level in ("info", "warn", "error") else "info", text[:LOG_MESSAGE_MAX]))
+        text = "".join(ch if ch.isprintable() else "?" for ch in " ".join(str(message).split()))[:LOG_MESSAGE_MAX]
+        self._progress_lines += level == "progress"
+        self._log.append((now, level, text))
+        if echo and self.echo:
+            # The container log tells the same story as the /log page.
+            job_log.log(logging.ERROR if level == "error" else logging.WARNING if level == "warn" else logging.INFO,
+                        "#%s %s", self._data.get("job", "?"), text)
 
     def recent_log(self, n: int = 8) -> list[tuple[float, str, str]]:
         with self._lock:

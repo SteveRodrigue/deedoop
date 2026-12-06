@@ -238,6 +238,23 @@
   <button>Save settings</button>
 </section>
 
+<section class="card" id="job-log">
+  <h2>Job log</h2>
+  <p class="muted small">Between a phase's first and last line, a running scan or change writes how far it is and,
+    when a step goes quiet, what it is waiting for, so a long silence never leaves you guessing. The lines go to the
+    <a href="/log">Log</a> page and the container log.</p>
+  {% set detail = settings.log_detail or "normal" %}
+  <label class="radio"><input type="radio" name="log_detail" value="quiet" {{ "checked" if detail == "quiet" }}>
+    Quiet <span class="muted small">(progress every 15 minutes; a quiet step is mentioned after 5 minutes)</span></label>
+  <label class="radio"><input type="radio" name="log_detail" value="normal" {{ "checked" if detail == "normal" }}>
+    Normal <span class="muted small">(default: progress after a minute, then every 5 minutes; a quiet step after 2 minutes)</span></label>
+  <label class="radio"><input type="radio" name="log_detail" value="detailed" {{ "checked" if detail == "detailed" }}>
+    Detailed <span class="muted small">(progress every minute, for chasing a problem)</span></label>
+  <p class="muted small">In every mode a step that runs three times as long as last time gets a warning, and after
+    30 minutes without progress the container log gets what deedoop was doing, for a bug report.</p>
+  <button>Save settings</button>
+</section>
+
 <section class="card" id="parity">
   <h2>Unraid parity checks</h2>
   <label class="radio"><input type="checkbox" name="pause_for_parity" value="1" {{ "checked" if settings.pause_for_parity }}>

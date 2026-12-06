@@ -42,6 +42,7 @@ import sqlite3
 import stat
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1161,7 +1162,7 @@ def _threshold(settings: dict) -> int | None:
         return DEFAULT_THRESHOLD
 
 
-def _refresh_groups(conn, file_ids: set[int]) -> None:
+def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = None) -> None:
     """Bring the groups and the archive coverage up to date with the files a
     change touched (removed, moved, linked or put back).
 
@@ -1170,15 +1171,20 @@ def _refresh_groups(conn, file_ids: set[int]) -> None:
     and the similar and re-encoded groups when one of the files is in them.
     A full regroup and coverage pass (minutes on a big index, part of it
     holding the write lock) used to run after every change, even of one file,
-    and after every Undo (issue #76)."""
+    and after every Undo (issue #76).
+
+    ``say(step=, done=, todo=, unit=)`` hears each step, for the job's status
+    and log: this part once ran for hours with nothing to show for it."""
     from . import scanners
     from .archive_index import archives_sharing, refresh_coverage
     from .engine import rebuild_exact_groups, rebuild_image_groups
 
     if not file_ids:
         return
+    say = say or (lambda **kw: None)
     s = db.get_settings(conn)
     ids = set(file_ids)
+    say(step=f"looking up {len(ids):,} changed files")
     # an archive's members (and those of archives inside it) went with it
     ids |= _ids(conn, "SELECT id FROM files WHERE container_id != 0 AND container_id IN ({0})", ids)
     ids |= _ids(conn, "SELECT id FROM files WHERE container_id != 0 AND container_id IN ({0})", ids)
@@ -1186,16 +1192,19 @@ def _refresh_groups(conn, file_ids: set[int]) -> None:
     members = scanners.active(s, "archive")
     min_size = max(1, int(s["min_size"]))
     if blake:
+        say(step="exact copies")
         rebuild_exact_groups(conn, min_size, members=members, only=blake)
     photo = scanners.active(s, "photo")
     if photo and s["image_matching"]:
         imgs = set(_values(conn, ids, "img_exact"))
         if imgs:
+            say(step="same photo, other metadata")
             rebuild_image_groups(conn, min_size, members=members, only=imgs)
     if photo and s["similar_matching"] and _ids(
             conn, "SELECT a FROM similar_pairs WHERE a IN ({0}) UNION SELECT b FROM similar_pairs WHERE b IN ({0})", ids):
         from .similar import rebuild_similar_groups
 
+        say(step="similar photos")
         rebuild_similar_groups(conn, _threshold(s) or 0)
     if scanners.media_kinds(s) and _ids(
             conn, "SELECT gm.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
@@ -1203,13 +1212,17 @@ def _refresh_groups(conn, file_ids: set[int]) -> None:
         from . import media_similar
         from .media_index import rebuild_media_groups
 
+        say(step="songs and videos")
         rebuild_media_groups(conn, scanners.media_exts(s), min_size)
         media_similar.rebuild_groups(conn)
     # A removed copy can be the one an archive counted on: its coverage is
     # worked out again, so the Archives tab never shows a stale 100%.
-    archives = archives_sharing(conn, ids) | (ids & {r[0] for r in conn.execute("SELECT file_id FROM archives")})
+    say(step="archives sharing content")
+    archives = archives_sharing(conn, ids, progress=say) | (ids & {r[0] for r in conn.execute("SELECT file_id FROM archives")})
     if archives:
-        refresh_coverage(conn, _threshold(s), only=archives)
+        say(step="archive coverage")
+        refresh_coverage(conn, _threshold(s), only=archives, progress=say)
+    say(step="")
 
 
 def _ids(conn, sql: str, ids: set[int], extra: tuple = ()) -> set[int]:
@@ -1446,7 +1459,7 @@ def run_action(ctx: RunContext) -> dict:
             raise
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "done"))
+            _refresh_groups(conn, _touched(conn, a["id"], "done"), say=ctx.status.set)
             conn.execute("UPDATE actions SET finished_at = ? WHERE id = ?", (time.time(), a["id"]))
             counts = _finish(conn, a["id"], state)
             if a["plan_id"]:
@@ -1496,7 +1509,8 @@ def run_undo(ctx: RunContext) -> dict:
                         if a["mode"] == "hardlink":
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:
-            _refresh_groups(conn, _touched(conn, a["id"], "undone"))
+            ctx.status.set(phase="group", current="")
+            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set)
             left = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done'",
                                 (a["id"],)).fetchone()[0]
             if left == 0:
