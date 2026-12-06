@@ -7,6 +7,7 @@
     <form method="get" action="/log" class="row">
       <label class="inline">Job
         <select name="job">
+          <option value="-1" {{ "selected" if job and job.app }}>deedoop itself (since it started)</option>
           {% for j in jobs %}<option value="{{ j.id }}" {{ "selected" if job and j.id == job.id }}>#{{ j.id }} {{ j.type }}, {{ j.started_at | time }} ({{ j.state }})</option>{% endfor %}
         </select></label>
       <label class="inline">Show
@@ -21,7 +22,8 @@
   <p class="muted small">What each job did: its phases and steps and how long they took, every file or folder it could
     not read, and while it runs, progress every few minutes and a line when a step goes quiet, saying why
     (<a href="/setup#job-log">how often</a>). deedoop keeps the logs of the last 30 jobs, and of a long job the first and
-    the latest progress lines.</p>
+    the latest progress lines. <strong>deedoop itself</strong> shows what ran outside any job since deedoop started:
+    upgrading the database, compacting the index, a job's process that stopped.</p>
   {% include "_log.html" %}
 </section>
 {% endblock %}

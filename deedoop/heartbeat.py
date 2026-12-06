@@ -29,6 +29,7 @@ counts, times and the paths the scan log already shows (SC8).
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -288,3 +289,54 @@ def _job_progress(snap: dict, elapsed: float, paused: bool) -> str:
     if eta := _eta(done, todo, elapsed, paused)[0]:
         bits.append(eta)
     return ", ".join(bits)
+
+
+# -- work outside a job -----------------------------------------------------------------------
+#
+# Upgrading the database at start-up, folding a large write-ahead log and
+# compacting the index are single long SQLite statements, outside any job:
+# they logged a line when they began and one when they ended, with nothing in
+# between for minutes or hours. ``ticking`` runs beside such a step and says
+# it is still at work (the container log and the "deedoop itself" log, see
+# applog.py) on the heartbeats' schedule.
+
+TICKS = CADENCES[DEFAULT_DETAIL].beats
+TICK_EVERY = CADENCES[DEFAULT_DETAIL].beat_every
+
+
+class ticking:  # noqa: N801 - used as a context manager, like contextlib's
+    """``with ticking(log, "Compacting the index", detail=fn):`` logs
+    "Compacting the index: still working (5 min so far, <detail>)" after 2,
+    5, 10 and 15 minutes, then every 15, until the block ends. ``detail()``
+    adds what can be told about the work (bytes written so far, say)."""
+
+    def __init__(self, log, what: str, detail: Callable[[], str] | None = None,
+                 ticks: tuple[float, ...] = TICKS, every: float = TICK_EVERY) -> None:
+        self.log, self.what, self.detail, self.ticks, self.every = log, what, detail, ticks, every
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="deedoop-ticking", daemon=True)
+
+    def __enter__(self) -> ticking:
+        self._started = time.monotonic()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._done.set()
+        self._thread.join(1)
+
+    def _run(self) -> None:
+        n = 0
+        while True:
+            due = self.ticks[n] if n < len(self.ticks) else self.ticks[-1] + (n - len(self.ticks) + 1) * self.every
+            if self._done.wait(max(0.0, self._started + due - time.monotonic())):
+                return
+            n += 1
+            extra = ""
+            if self.detail is not None:
+                try:
+                    extra = self.detail()
+                except Exception:  # noqa: BLE001 - a detail is a nicety
+                    extra = ""
+            self.log.info("%s: still working (%s so far%s)", self.what,
+                          fmt_seconds(time.monotonic() - self._started), f", {extra}" if extra else "")

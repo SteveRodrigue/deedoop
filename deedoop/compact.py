@@ -25,13 +25,15 @@ on an array disk it can take a while; the log says when it starts and ends.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from . import db, pace
+from . import db, heartbeat, pace
+from .control import fmt_bytes
 
 log = logging.getLogger("deedoop.compact")
 
@@ -145,10 +147,10 @@ class Compactor:
                 log.warning("Compacting the index (%.1f GB, %.1f GB of it free space): %s. Pages keep working; "
                             "a scan or a saved form stops it, and it is tried again later.",
                             st["size"] / 1e9, st["free"] / 1e9, why)
-                ok = self._convert(conn)
-            else:
-                ok = self._reclaim(conn)
-            self._fold_wal(conn)
+            # One VACUUM can run for an hour on an array disk: say it is still at work.
+            with heartbeat.ticking(log, "Compacting the index", detail=self._written):
+                ok = self._convert(conn) if what == "convert" else self._reclaim(conn)
+                self._fold_wal(conn)
             after = stats(conn)
             took = time.monotonic() - started
             if ok:
@@ -201,6 +203,13 @@ class Compactor:
                 db.shrink_wal(conn)
                 since_fold = 0
         return False
+
+    def _written(self) -> str:
+        """What the compaction has written so far: it goes through the write-ahead log."""
+        try:
+            return f"write-ahead log {fmt_bytes(os.path.getsize(str(self.db_path) + '-wal'))}"
+        except OSError:
+            return ""
 
     def _fold_wal(self, conn: sqlite3.Connection) -> None:
         """Copy the log into the index and cut it back (a full compaction wrote
