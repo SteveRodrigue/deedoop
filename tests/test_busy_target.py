@@ -137,6 +137,20 @@ def test_setup_saves_the_gentle_limit(unraid):
         c.close()
 
 
+
+def test_every_settings_card_has_its_own_save(unraid):
+    """Disk mode used to say "saved with Save settings at the end of Schedule,
+    below" (Steve, 2026-12-02): each card of the settings form saves on its own."""
+    with make_client(unraid) as client:
+        page = client.get("/setup").text
+    start = page.index('action="/setup/settings"')
+    form = page[start : page.index("</form>", start)]
+    cards = form.split('<section class="card"')[1:]
+    assert len(cards) >= 5
+    for card in cards:
+        assert "<button>Save settings</button>" in card, card[:80]
+    assert "end of Schedule" not in page
+
 # -- which drive a folder is on -----------------------------------------------------------
 
 

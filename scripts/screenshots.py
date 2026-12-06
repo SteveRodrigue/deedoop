@@ -471,6 +471,11 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("setup-pace-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#scan-speed")
             snap("proposal-light.png", "/setup", "light", scroll_to="#proposal")
             snap("proposal-phone.png", "/setup", "light", PHONE, scale=2, mobile=True, scroll_to="#proposal")
+            # Disk mode and Scan settings each end with their own Save settings button.
+            snap("disk-mode-save-light.png", "/setup", "light", scroll_to="#scan-speed")
+            snap("disk-mode-save-dark.png", "/setup", "dark", scroll_to="#scan-speed")
+            snap("disk-mode-save-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#scan-speed")
+            snap("scan-settings-save-light.png", "/setup", "light", scroll_to="#scan-settings")
             pace.cpu_share_note = real_note
         browser.close()
 

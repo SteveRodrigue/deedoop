@@ -207,10 +207,14 @@ def _pump(src, sink: Sink, checkpoint, budget: Budget | None) -> None:
 # -- readers -----------------------------------------------------------------
 
 
-def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> Iterator[Member]:
+def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
     with zipfile.ZipFile(fileobj) as zf:
+        n = 0
         for info in zf.infolist():
             if info.is_dir():
+                continue
+            n += 1
+            if n <= skip:  # saved by an earlier read: nothing to decompress
                 continue
             try:
                 ts = calendar.timegm((*info.date_time, 0, 0, 0))
@@ -231,10 +235,16 @@ def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
             yield _finish(m, sink, depth, checkpoint, budget)
 
 
-def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> Iterator[Member]:
+def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
     with tarfile.open(fileobj=fileobj, mode="r|*") as tf:
+        n = 0
         for ti in tf:
             if not ti.isfile():
+                continue
+            n += 1
+            if n <= skip:  # saved by an earlier read: streamed past, not hashed
+                if checkpoint:
+                    checkpoint()
                 continue
             if budget:
                 budget.member()
@@ -253,7 +263,7 @@ def _iter_tar(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> 
             yield _finish(m, sink, depth, checkpoint, budget)
 
 
-def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> Iterator[Member]:
+def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
     import py7zr
     from py7zr.helpers import get_sanitized_output_path
     from py7zr.io import Py7zIO, WriterFactory
@@ -340,7 +350,9 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None) -> I
         m = Member.named(name.lstrip("/") or "(no name)", info.uncompressed or 0, _ts(info))
         m.error = "not read: the 7z reader refuses this name"
         done.append(m)
-    yield from done
+    # py7zr decompresses in its own order: the members an earlier read saved are
+    # read again (7z is rare in a backup) and only the rest are handed on.
+    yield from done[skip:]
 
 
 def _strip_dot_slash(name: str) -> str:
@@ -351,22 +363,26 @@ def _strip_dot_slash(name: str) -> str:
 
 
 def iter_members(fileobj, kind: str, depth: int = 0, checkpoint: Callable | None = None,
-                 budget: Budget | None = None) -> Iterator[Member]:
+                 budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
+    """The files inside, in archive order. ``skip`` leaves out the first ones
+    (an earlier read saved them): a zip does not decompress them at all, a tar
+    streams past them without hashing."""
     if kind == "zip":
-        yield from _iter_zip(fileobj, depth, checkpoint, budget)
+        yield from _iter_zip(fileobj, depth, checkpoint, budget, skip)
     elif kind == "tar":
-        yield from _iter_tar(fileobj, depth, checkpoint, budget)
+        yield from _iter_tar(fileobj, depth, checkpoint, budget, skip)
     elif kind == "7z":
-        yield from _iter_7z(fileobj, depth, checkpoint, budget)
+        yield from _iter_7z(fileobj, depth, checkpoint, budget, skip)
     else:
         raise ValueError(kind)
 
 
-def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
-                 on_position: Callable[[int], None] | None = None) -> list[Member]:
-    """Index every member of the archive at ``path`` (read-only).
-    ``on_position(bytes)`` hears how far into the file the reading is, for the
-    progress of a big archive."""
+def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
+                   on_position: Callable[[int], None] | None = None, skip: int = 0) -> Iterator[Member]:
+    """Each top-level member of the archive at ``path`` (read-only), as soon as
+    it is read, after the first ``skip``. ``on_position(bytes)`` hears how far
+    into the file the reading is, for the progress of a big archive. Raises
+    FileChanged (at the start or the end) if the file is not the one indexed."""
     kind = archive_kind(os.path.basename(path))
     if kind is None:
         raise ValueError(f"not an archive: {path}")
@@ -381,12 +397,17 @@ def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
                 if checkpoint:
                     checkpoint()
                 on_position(f.tell())
-        members = list(iter_members(f, kind, 0, step, Budget(st.st_size)))
+        yield from iter_members(f, kind, 0, step, Budget(st.st_size), skip)
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
             raise FileChanged()
         _drop_cache(f.fileno())  # a 50 GB Takeout would push every other container's files out of RAM
-    return members
+
+
+def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
+                 on_position: Callable[[int], None] | None = None) -> list[Member]:
+    """Every member of the archive at ``path`` at once (see stream_archive)."""
+    return list(stream_archive(path, exp, checkpoint, on_position))
 
 
 def zip_repeated_names(path: str) -> int:

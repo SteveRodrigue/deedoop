@@ -6,7 +6,7 @@ import time
 
 from fastapi.testclient import TestClient
 
-from deedoop import db
+from deedoop import benchmark, db
 from deedoop.benchmark import BenchConfig
 from deedoop.config import AppConfig
 from deedoop.web.app import create_app
@@ -116,7 +116,9 @@ def test_benchmark_job_and_apply(unraid):
         bench = json.loads(c.execute("SELECT result FROM benchmarks").fetchone()[0])
         assert {s["disk"] for s in bench["solo"]} == {"disk1", "disk2"}
         assert len(bench["combos"]) == 1
-        assert db.get_settings(c)["disk_mode"] == bench["proposal"]["disk_mode"]
+        # Apply takes the proposal as the scan pace reads it (a gentle scan may fit fewer disks than measured)
+        settings = db.get_settings(c)
+        assert settings["disk_mode"] == benchmark.for_pace(bench["proposal"], settings)["disk_mode"]
         c.close()
 
 
