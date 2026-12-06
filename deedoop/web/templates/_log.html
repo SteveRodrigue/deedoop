@@ -7,13 +7,13 @@
     <thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead>
     <tbody>
     {% for r in rows %}
+      {% if skipped and loop.index0 == head %}<tr class="gap"><td colspan="3" class="muted small">{{ "{:,}".format(skipped) }} more lines here are not shown: this page shows the first {{ "{:,}".format(head) }} and the latest.</td></tr>{% endif %}
       <tr class="{{ r.level }}"><td class="nowrap">{{ r.at | clock }}</td>
-        <td>{% if r.level == "info" %}<span class="muted">info</span>{% else %}<span class="pill {{ 'warn' if r.level == 'warn' else 'err' }}">{{ "warning" if r.level == "warn" else "error" }}</span>{% endif %}</td>
+        <td>{% if r.level in ("info", "progress") %}<span class="muted">{{ r.level }}</span>{% else %}<span class="pill {{ 'warn' if r.level == 'warn' else 'err' }}">{{ "warning" if r.level == "warn" else "error" }}</span>{% endif %}</td>
         <td class="msg">{{ r.message }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
-  {% if rows | length >= limit %}<p class="muted small">Showing the first {{ "{:,}".format(limit) }} lines.</p>{% endif %}
 {% else %}
   <p class="muted">{% if level == "warn" %}No warnings or errors.{% else %}Nothing logged for this job{% if job.id and not running %} (it ran before deedoop kept logs){% endif %}.{% endif %}</p>
 {% endif %}

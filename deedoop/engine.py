@@ -218,6 +218,7 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
 
     def candidates(disk: str, step: Step) -> list:
         st.disk_finding(disk, step.phase, plan.index(step.phase) + 1)
+        st.disk(disk, thread=str(threading.get_ident()))  # the heartbeat matches its database waits to the disk
         if step.phase not in CROSS_DISK:
             return search(disk, step)
         k = plan.index(step.phase)
@@ -248,8 +249,12 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
             aside_log[disk] = pace.seldom(lambda bps, disk=disk: st.log(
                 "info", f"{disk}: another program is reading this disk ({fmt_bytes(int(bps))}/s), so deedoop waits "
                         f"until it has been free for {pace.ASIDE_SECONDS:.0f} s"))
+        def waiting_aside(disk: str = disk) -> None:  # called about once a second while the disk steps aside
+            st.aside(disk)
+            ctx.control.checkpoint()
+
         with pace.for_disk(settings, folders.get(disk), on_aside=aside_log[disk],
-                           checkpoint=ctx.control.checkpoint) as limit:  # gentle: see pace.py
+                           checkpoint=waiting_aside) as limit:  # gentle: see pace.py
             if disk not in told and pace.busy_target(settings):
                 told.add(disk)
                 st.log("info", f"{disk}: kept about {pace.busy_target(settings)}% busy" if isinstance(limit, pace.Governor)
@@ -318,7 +323,7 @@ def _query(ctx: ScanContext, step: Step, disk: str | None) -> list:
     """Run a phase's candidate query on its own connection. Stop interrupts it:
     on a large index it can run for minutes."""
     c = db.connect(ctx.db_path)
-    c.set_progress_handler(lambda: 1 if ctx.control.stopping else 0, 10_000)
+    db.watch(c, stop=lambda: ctx.control.stopping)  # also tells the heartbeat a query is running
     try:
         return step.candidates(c, disk)
     except sqlite3.OperationalError:
@@ -466,11 +471,12 @@ def _drop_vanished(conn: sqlite3.Connection, ctx: ScanContext) -> None:
         ctx.status.log("info", f"{r['path']} is no longer on {r['disk']}: {n:,} files dropped from the index")
 
 
-def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, pairs: bool = True) -> dict:
+def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, pairs: bool = True,
+            status: Status | None = None) -> dict:
     """Rebuild every duplicate group from the stored hashes, for the scanners
     that are on, and drop the groups and marks of those that are off. Runs at
     the end of a scan, after changes, and when Setup turns a scanner off."""
-    scan = scan or Scan(ScanContext(Path(), Path(), 0, Control(), Status()), conn, settings, [],
+    scan = scan or Scan(ScanContext(Path(), Path(), 0, Control(), status or Status()), conn, settings, [],
                         max(1, int(settings["min_size"])))
     scan.pairs = pairs
     st = scan.ctx.status

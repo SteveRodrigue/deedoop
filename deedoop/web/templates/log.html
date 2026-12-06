@@ -12,13 +12,16 @@
       <label class="inline">Show
         <select name="level">
           <option value="all" {{ "selected" if level == "all" }}>everything</option>
+          <option value="steps" {{ "selected" if level == "steps" }}>without progress lines</option>
           <option value="warn" {{ "selected" if level == "warn" }}>warnings and errors</option>
         </select></label>
       <button class="secondary">Show</button>
     </form>
   </div>
-  <p class="muted small">What each scan did: its phases and how long they took, and every file or folder it could not read.
-    deedoop keeps the logs of the last 30 jobs.</p>
+  <p class="muted small">What each job did: its phases and steps and how long they took, every file or folder it could
+    not read, and while it runs, progress every few minutes and a line when a step goes quiet, saying why
+    (<a href="/setup#job-log">how often</a>). deedoop keeps the logs of the last 30 jobs, and of a long job the first and
+    the latest progress lines.</p>
   {% include "_log.html" %}
 </section>
 {% endblock %}

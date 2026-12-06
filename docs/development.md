@@ -78,6 +78,7 @@ Everything is in `deedoop/`:
 - `media_similar.py`: re-encoded songs and videos: fingerprints, pairs, review decisions
 - `tls.py`: built-in HTTPS
 - `control.py`: progress, ETA and the scan log lines
+- `heartbeat.py`: progress lines and "still working" heartbeats in a running job's log (log detail in Setup)
 - `summaries.py`: heavy page totals and checks, shown at once and refreshed in the background
 
 ### Slow queries and pages

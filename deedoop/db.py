@@ -824,6 +824,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # After a restart (an update, a reboot, a crash) a job that was running waits
     # for Resume on the Dashboard. True: it carries on by itself (restarts.py).
     "resume_after_restart": False,
+    # How much a running job writes to its log between its phases' first and
+    # last lines (heartbeat.py): 'quiet', 'normal' or 'detailed'.
+    "log_detail": "normal",
     # Jobs wait while Unraid runs a parity check, sync, rebuild or disk clear, and
     # carry on when it ends (parity.py). Needs /var/local/emhttp mounted read-only.
     "pause_for_parity": True,
@@ -861,7 +864,48 @@ def connect(path: Path | str, factory: type[sqlite3.Connection] = sqlite3.Connec
     # staying as large as it once grew (it reached gigabytes in a long first scan).
     conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
     conn.execute(f"PRAGMA wal_autocheckpoint={int(AUTOCHECKPOINT_PAGES)}")
+    watch(conn)
     return conn
+
+
+# -- what this process's connections are doing ------------------------------------------
+#
+# A long query and a wait for the write lock both look like silence from the
+# outside. SQLite calls a progress handler every few thousand steps of a
+# running statement, so a thread whose handler ran a moment ago is in a query;
+# Tx records the threads waiting for the write lock. The job's heartbeat
+# (heartbeat.py) reads both, through activity(), to say why a step is quiet.
+
+QUERY_STEPS = 50_000   # SQLite steps between two calls of the progress handler
+QUERY_GAP = 5.0        # seconds without a call: the thread is no longer in a query
+_queries: dict[int, list[float]] = {}   # thread -> [busy since, last call] (wall clock)
+_waits: dict[int, float] = {}           # thread -> waiting for the write lock since
+
+
+def _tick() -> None:
+    now, t = time.time(), threading.get_ident()
+    q = _queries.get(t)
+    if q is None or now - q[1] > QUERY_GAP:
+        _queries[t] = [now, now]
+    else:
+        q[1] = now
+
+
+def watch(conn: sqlite3.Connection, stop: Callable[[], bool] | None = None) -> None:
+    """Note the connection's running queries for :func:`activity`; ``stop()``,
+    when given, interrupts a statement when it returns True."""
+    def handler() -> int:
+        _tick()
+        return 1 if stop is not None and stop() else 0
+    conn.set_progress_handler(handler, QUERY_STEPS if stop is None else 10_000)
+
+
+def activity() -> dict[str, dict[str, float]]:
+    """Threads (by ident, as text) in a database query and since when, and
+    those waiting for the write lock and since when."""
+    now = time.time()
+    return {"queries": {str(t): q[0] for t, q in list(_queries.items()) if now - q[1] <= QUERY_GAP},
+            "waits": {str(t): since for t, since in list(_waits.items())}}
 
 
 class _Pooled(sqlite3.Connection):
@@ -1041,6 +1085,40 @@ def _split(script: str) -> list[str]:
     return out
 
 
+LOCK_SLICE_MS = 30_000  # a long wait for the write lock is made of tries this long, so it shows ...
+LOCK_WATCH_MS = 120_000  # ... when the connection may wait longer than this (a job's, see worker.JOB_BUSY_MS)
+
+
+def _busy_error(e: sqlite3.OperationalError) -> bool:
+    return "locked" in str(e) or "busy" in str(e)
+
+
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """BEGIN IMMEDIATE, waiting as long as the connection's busy timeout for
+    the write lock. A long timeout (a job waits up to 15 minutes) is spent in
+    slices of LOCK_SLICE_MS, and the wait is noted for :func:`activity`, so
+    the job's log can say it is waiting rather than going quiet."""
+    total = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    if total <= LOCK_WATCH_MS:
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    t, start = threading.get_ident(), time.monotonic()
+    try:
+        while True:
+            left = total - int((time.monotonic() - start) * 1000)
+            conn.execute(f"PRAGMA busy_timeout={max(1, min(LOCK_SLICE_MS, left))}")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as e:
+                if not _busy_error(e) or (time.monotonic() - start) * 1000 >= total:
+                    raise
+                _waits.setdefault(t, time.time() - (time.monotonic() - start))
+    finally:
+        _waits.pop(t, None)
+        conn.execute(f"PRAGMA busy_timeout={total}")
+
+
 class Tx:
     """``with Tx(conn):`` runs the block in one IMMEDIATE transaction."""
 
@@ -1048,7 +1126,7 @@ class Tx:
         self.conn = conn
 
     def __enter__(self) -> sqlite3.Connection:
-        self.conn.execute("BEGIN IMMEDIATE")
+        begin_immediate(self.conn)
         return self.conn
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -1091,11 +1169,25 @@ def enqueue_job(conn: sqlite3.Connection, type_: str, params: dict | None = None
 LOG_KEEP_JOBS = 30
 
 
+PROGRESS_KEEP_FIRST = 200   # a job's progress lines kept from its start ...
+PROGRESS_KEEP_LAST = 2000   # ... and the latest ones; those in between are dropped
+
+
 def add_log(conn: sqlite3.Connection, job_id: int, lines: list[tuple[float, str, str]]) -> None:
     if lines:
         with Tx(conn):
             conn.executemany("INSERT INTO scan_log(job_id, at, level, message) VALUES (?, ?, ?, ?)",
                              [(job_id, at, level, msg) for at, level, msg in lines])
+            if any(level == "progress" for _, level, _ in lines):
+                # A scan of several days on several disks writes thousands of
+                # progress lines: its start and its recent past are what matter.
+                conn.execute(
+                    """DELETE FROM scan_log WHERE job_id = :j AND level = 'progress'
+                         AND id > (SELECT id FROM scan_log WHERE job_id = :j AND level = 'progress'
+                                   ORDER BY id LIMIT 1 OFFSET :first)
+                         AND id < (SELECT id FROM scan_log WHERE job_id = :j AND level = 'progress'
+                                   ORDER BY id DESC LIMIT 1 OFFSET :last)""",
+                    {"j": job_id, "first": PROGRESS_KEEP_FIRST - 1, "last": PROGRESS_KEEP_LAST - 1})
 
 
 def prune_logs(conn: sqlite3.Connection, keep: int = LOG_KEEP_JOBS) -> None:
@@ -1103,10 +1195,33 @@ def prune_logs(conn: sqlite3.Connection, keep: int = LOG_KEEP_JOBS) -> None:
     conn.execute("DELETE FROM scan_log WHERE job_id NOT IN (SELECT id FROM jobs ORDER BY id DESC LIMIT ?)", (keep,))
 
 
-def job_log(conn: sqlite3.Connection, job_id: int, warnings_only: bool = False, limit: int = 2000) -> list[sqlite3.Row]:
-    return conn.execute(
-        "SELECT at, level, message FROM scan_log WHERE job_id = ? AND (? = 0 OR level != 'info') ORDER BY id LIMIT ?",
-        (job_id, int(warnings_only), limit)).fetchall()
+LOG_LEVELS = {"all": ("info", "progress", "warn", "error"), "steps": ("info", "warn", "error"),
+              "warn": ("warn", "error")}
+LOG_HEAD = 500  # lines shown from a job's start when it logged more than the page shows
+
+
+def job_log(conn: sqlite3.Connection, job_id: int, warnings_only: bool = False, limit: int = 2000,
+            level: str = "") -> list[sqlite3.Row]:
+    """A job's log lines, oldest first. ``level``: ``all``, ``steps`` (no
+    progress lines) or ``warn`` (warnings and errors only)."""
+    return job_log_view(conn, job_id, level or ("warn" if warnings_only else "all"), limit)[0]
+
+
+def job_log_view(conn: sqlite3.Connection, job_id: int, level: str = "all",
+                 limit: int = 2000) -> tuple[list[sqlite3.Row], int]:
+    """At most ``limit`` lines: all of them, or the first LOG_HEAD and the
+    latest ones, so a running job's newest lines are always on the page.
+    Returns the lines and how many in the middle were left out."""
+    levels = LOG_LEVELS.get(level, LOG_LEVELS["all"])
+    marks = ",".join("?" * len(levels))
+    base = f"FROM scan_log WHERE job_id = ? AND level IN ({marks})"  # noqa: S608 - SC5: placeholders only
+    total = conn.execute(f"SELECT COUNT(*) {base}", (job_id, *levels)).fetchone()[0]
+    if total <= limit:
+        return conn.execute(f"SELECT at, level, message {base} ORDER BY id", (job_id, *levels)).fetchall(), 0
+    head = conn.execute(f"SELECT at, level, message {base} ORDER BY id LIMIT ?", (job_id, *levels, LOG_HEAD)).fetchall()
+    tail = conn.execute(f"SELECT at, level, message {base} ORDER BY id DESC LIMIT ?",
+                        (job_id, *levels, limit - LOG_HEAD)).fetchall()
+    return head + tail[::-1], total - limit
 
 
 def active_job(conn: sqlite3.Connection) -> sqlite3.Row | None:

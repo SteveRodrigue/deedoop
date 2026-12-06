@@ -511,6 +511,49 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("disk-mode-save-phone.png", "/setup", "dark", PHONE, scale=2, mobile=True, scroll_to="#scan-speed")
             snap("scan-settings-save-light.png", "/setup", "light", scroll_to="#scan-settings")
             pace.cpu_share_note = real_note
+            # The job log's progress lines and heartbeats (heartbeat.py), as a long scan on two disks
+            # and the Change after it write them: the demo's own jobs finish in seconds.
+            snap("setup-job-log-light.png", "/setup", "light", scroll_to="#job-log")
+            snap("setup-job-log-dark.png", "/setup", "dark", scroll_to="#job-log")
+            snap("setup-job-log-phone.png", "/setup", "light", PHONE, scale=2, mobile=True, scroll_to="#job-log")
+            jid = dbc.execute("INSERT INTO jobs(type, params, state, created_at, started_at, finished_at) "
+                              "VALUES ('scan', '{}', 'done', ?, ?, ?)", (time.time(), time.time() - 5400,
+                                                                         time.time())).lastrowid
+            t0 = time.time() - 5400
+            demo = [
+                (0, "info", f"Scan #{jid} started"),
+                (2, "info", "disk1: Full hashing likely duplicates (18,204 files, 1.9 TB)"),
+                (2, "info", "disk2: Full hashing likely duplicates (9,880 files, 742.0 GB)"),
+                (62, "progress", "disk1: Full hashing likely duplicates 0.4% (61 of 18,204 files, 7.6 GB of 1.9 TB), "
+                                 "41.2 MB/s, about 4 h 10 min left, now /mnt/disk1/Photos/2019/IMG_2231.CR2"),
+                (62, "progress", "disk2: Full hashing likely duplicates 1.1% (110 of 9,880 files, 8.2 GB of 742.0 GB), "
+                                 "38.9 MB/s, about 1 h 32 min left, now /mnt/disk2/Backups/Old laptop/Music/"
+                                 "Live 1998.flac"),
+                (362, "progress", "disk1: Full hashing likely duplicates 5.8% (1,051 of 18,204 files, 110.2 GB of "
+                                  "1.9 TB), 40.8 MB/s, about 1 h 32 min left, now /mnt/disk1/Videos/2014 Wedding.mkv"),
+                (482, "progress", "disk2: Full hashing likely duplicates: paused while another program reads this "
+                                  "disk (no progress for 2 min)"),
+                (662, "progress", "disk1: Full hashing likely duplicates 11.6% (2,166 of 18,204 files, 220.4 GB of "
+                                  "1.9 TB), 39.9 MB/s, about 1 h 16 min left, now /mnt/disk1/Takeout/"
+                                  "takeout-20240611T101522Z-003.zip"),
+                (782, "progress", "disk1: Full hashing likely duplicates: still on /mnt/disk1/Takeout/"
+                                  "takeout-20240611T101522Z-003.zip (2 min on this file)"),
+                (2410, "info", "disk2: Full hashing likely duplicates finished in 40 min (6 min of it waiting for "
+                               "other programs to leave the disk)"),
+                (4700, "info", "Building duplicate groups"),
+                (4704, "info", "Building duplicate groups › exact copies: 4 s"),
+                (4825, "progress", "Building duplicate groups › similar photos: a database query has been running "
+                                   "for 2 min"),
+                (5305, "warn", "Building duplicate groups › similar photos has run 10 min; the last time it took 31 s"),
+                (5380, "info", "Building duplicate groups › similar photos: 11 min"),
+                (5400, "info", "Finished in 1 h 30 min: 412 exact groups"),
+            ]
+            dbc.executemany("INSERT INTO scan_log(job_id, at, level, message) VALUES (?, ?, ?, ?)",
+                            [(jid, t0 + at, level, msg) for at, level, msg in demo])
+            dbc.commit()
+            snap("log-progress-light.png", f"/log?job={jid}", "light")
+            snap("log-progress-dark.png", f"/log?job={jid}", "dark")
+            snap("log-progress-phone.png", f"/log?job={jid}", "light", PHONE, scale=2, mobile=True)
         browser.close()
 
 

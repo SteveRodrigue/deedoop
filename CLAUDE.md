@@ -53,6 +53,8 @@ are not optional.
   pairs, review decisions.
 - `deedoop/tls.py` built-in HTTPS (your certificate or a self-signed one);
   `deedoop/control.py` progress, ETA and the scan log lines.
+- `deedoop/heartbeat.py` progress lines and heartbeats in a running job's log. A new long
+  step reports through `status.set(step=, done=, todo=, unit=)` so it is never silent.
 - `deedoop/summaries.py` heavy page totals: shown at once, refreshed in the
   background, saved after each job. Pages never run a slow query inline.
 - `deedoop/scanners.py` the scanner registry: photo, video, audio and archive
