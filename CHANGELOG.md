@@ -11,6 +11,19 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.40.0] - 2026-12-06
+
+A Takeout or other archive you move or rename is no longer read again at its new place. ([#116](https://github.com/SteveRodrigue/deedoop/pull/116))
+
+### Added
+
+- An archive moved or renamed outside deedoop keeps its contents in the index: the scan finds it at its new place with the same bytes and the scan log says "moved here from …". Same bytes is told from the same file on the same disk, the archive's BLAKE3 (a tar's is now taken while it is read), or a zip's quick hash and signature (its central directory, read from the end of the file). Zips read before this get their signature on the next scan, in seconds each.
+- Two disks never read two copies of the same archive at the same time: the second waits for the first, then takes its contents.
+
+### Changed
+
+- An archive no longer on disk stays in the index until the archive step of the scan has run, then is dropped ("archives no longer on disk dropped from the index").
+
 ## [0.39.0] - 2026-12-06
 
 Nothing counts in the background any more: Review decisions and marks update their own numbers at once, so no page says "being worked out". ([#115](https://github.com/SteveRodrigue/deedoop/pull/115))
