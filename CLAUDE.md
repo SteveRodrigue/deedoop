@@ -1,6 +1,6 @@
 # deedoop: notes for Claude and other AI agents
 
-deedoop is a duplicate finder for Unraid (Python 3.12, FastAPI + Jinja + htmx,
+deedoop is a duplicate finder for Unraid (Python 3.14 in the image, code kept 3.12-compatible; FastAPI + Jinja + htmx,
 SQLite). It can move and delete files on someone's array, so security rules
 are not optional.
 

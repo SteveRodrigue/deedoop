@@ -1,7 +1,7 @@
 # deedoop: dedupe your hoard, safely.
 # SC9: the base image is pinned by digest and Python packages by hash
 # (requirements.lock, made with `make lock`). Dependabot proposes updates.
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS build
 WORKDIR /src
 COPY requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes --prefix=/install -r requirements.lock
@@ -10,7 +10,7 @@ COPY deedoop ./deedoop
 RUN pip install --no-cache-dir --no-deps --prefix=/install .
 
 # What the app needs at run time, shared by the test stage and the image.
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS base
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 # ExifTool reads photo and video metadata; ffmpeg (with ffprobe) reads video and
 # audio for milestone 7. `upgrade` pulls in Debian security
 # fixes newer than the pinned base image (Trivy fails the build without them).
@@ -51,7 +51,7 @@ LABEL org.opencontainers.image.title="deedoop" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /install /usr/local
 # No package manager at run time: nothing can be installed into a running container.
-RUN pip uninstall -y -q pip setuptools wheel 2>/dev/null; rm -rf /usr/local/lib/python3.12/ensurepip \
+RUN pip uninstall -y -q pip setuptools wheel 2>/dev/null; rm -rf /usr/local/lib/python3.*/ensurepip \
  && mkdir -p /config && chown 99:100 /config
 # Which build this is, shown in the footer: scripts/ci.sh passes the commit and the date.
 ARG DEEDOOP_COMMIT=""
