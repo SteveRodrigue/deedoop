@@ -11,6 +11,15 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.32.2] - 2026-12-06
+
+A change (removing or moving files) no longer sits for hours in "Building duplicate groups" on a big index. ([#105](https://github.com/SteveRodrigue/deedoop/pull/105))
+
+### Fixed
+
+- After a change, "Building duplicate groups" looked for archives holding the same content by walking every hash in the index once for each batch of 500 changed files (hours on about 2 million files on an array disk), and kept the disk too busy for the page counts to finish. It now looks up only the changed files: seconds instead of hours.
+- A review decision in a big group of similar photos no longer reads every similar group to rebuild it.
+
 ## [0.32.1] - 2026-12-03
 
 The per-disk progress table no longer jumps around while a scan runs. ([#101](https://github.com/SteveRodrigue/deedoop/pull/101))
