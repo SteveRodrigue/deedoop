@@ -43,8 +43,12 @@ def dashboard(c: sqlite3.Connection) -> dict:
 
 
 def disks(c: sqlite3.Connection) -> dict:
+    """Setup's numbers: files per disk and per folder, and the Takeout
+    downloads found. Setup used to count those on every load, which made
+    the page wait seconds on a 1.9M-file index on an array disk."""
     return {"disks": _rows(queries.per_disk(c)),
-            "roots": [[k, v] for k, v in queries.root_counts(c).items()]}
+            "roots": [[k, v] for k, v in queries.root_counts(c).items()],
+            "takeout": queries.takeout_found(c)}
 
 
 def checks(c: sqlite3.Connection) -> dict:

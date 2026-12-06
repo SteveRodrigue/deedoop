@@ -644,7 +644,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           mnt=str(cfg.mnt), exiftool=exiftool_available(), gate=gate, umask=f"{config.umask():03o}",
                           folder_mode=f"{config.folder_mode():o}",
                           scanner_rows=scanners.status(settings), raw_only=scanners.raw_only(settings),
-                          takeout_found=queries.takeout_found(c),
+                          takeout_found=counted.get("takeout"),  # saved by the last scan (totals.py), never counted here
                           chromaprint=av.tools_available() and av.chromaprint_available(),
                           tls=tls_info or TlsInfo(), request_https=network.is_https(request),
                           renew_days=RENEW_DAYS, index_notes=pace.index_notes(cfg.config_dir, cfg.mnt),
