@@ -747,6 +747,12 @@ MIGRATIONS: list[str | Batched] = [
         DELETE FROM fingerprints WHERE file_id = NEW.id;
     END;
     """,
+    # A big archive is saved while it is read (archive_index.ArchiveSaver): how
+    # many of its files are in the index so far, NULL once it is read in full.
+    # A scan that stopped partway carries on from there instead of from zero.
+    """
+    ALTER TABLE archives ADD COLUMN resume_at INTEGER;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).
