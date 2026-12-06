@@ -377,12 +377,67 @@ def iter_members(fileobj, kind: str, depth: int = 0, checkpoint: Callable | None
         raise ValueError(kind)
 
 
+class _HashingReader:
+    """A file read front to back (a tar is streamed) that hashes what passes:
+    the archive's own BLAKE3 comes with its contents, no second read."""
+
+    def __init__(self, f):
+        self.f, self.pos, self.b3, self.ok = f, 0, blake3.blake3(), True
+
+    def read(self, n: int = -1) -> bytes:
+        b = self.f.read(n)
+        self.b3.update(b)
+        self.pos += len(b)
+        return b
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, *a):  # pragma: no cover - stream mode never seeks; if it did, the hash is not trusted
+        self.ok = False
+        return self.f.seek(*a)
+
+    def rest(self) -> None:
+        while self.read(CHUNK):
+            pass
+
+
+def zip_signature(f, size: int) -> bytes:
+    """A zip's own fingerprint: BLAKE3 of its size and its central directory
+    (every file's name, sizes, CRC-32 and place in the zip). Read from the end
+    of the file only, so it costs a few MB even for a 50 GB Takeout zip. Two
+    zips with the same size, quick hash and signature hold the same files."""
+    with zipfile.ZipFile(f) as zf:
+        start = zf.start_dir
+    h = blake3.blake3(size.to_bytes(8, "little"))
+    f.seek(start)
+    while b := f.read(CHUNK):
+        h.update(b)
+    return h.digest()
+
+
+def zip_signature_of(path: str, exp: Expected) -> bytes:
+    fd = _open(path)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns or not stat.S_ISREG(st.st_mode):
+            raise FileChanged()
+        sig = zip_signature(f, exp.size)
+        st = os.fstat(f.fileno())
+        if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
+            raise FileChanged()
+    return sig
+
+
 def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
-                   on_position: Callable[[int], None] | None = None, skip: int = 0) -> Iterator[Member]:
+                   on_position: Callable[[int], None] | None = None, skip: int = 0,
+                   found: dict | None = None) -> Iterator[Member]:
     """Each top-level member of the archive at ``path`` (read-only), as soon as
     it is read, after the first ``skip``. ``on_position(bytes)`` hears how far
     into the file the reading is, for the progress of a big archive. Raises
-    FileChanged (at the start or the end) if the file is not the one indexed."""
+    FileChanged (at the start or the end) if the file is not the one indexed.
+    ``found`` receives the archive's own hashes once it is read to the end: a
+    tar's BLAKE3 (it is streamed whole anyway) or a zip's signature."""
     kind = archive_kind(os.path.basename(path))
     if kind is None:
         raise ValueError(f"not an archive: {path}")
@@ -391,13 +446,21 @@ def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns or not stat.S_ISREG(st.st_mode):
             raise FileChanged()
+        src = _HashingReader(f) if kind == "tar" else f
         step = checkpoint
         if on_position is not None:
             def step() -> None:  # called between chunks: say where in the file we are
                 if checkpoint:
                     checkpoint()
-                on_position(f.tell())
-        yield from iter_members(f, kind, 0, step, Budget(st.st_size), skip)
+                on_position(src.tell())
+        yield from iter_members(src, kind, 0, step, Budget(st.st_size), skip)
+        if found is not None:
+            if isinstance(src, _HashingReader):
+                src.rest()  # the padding after the last file
+                if src.ok and src.pos == exp.size:
+                    found["blake3"] = src.b3.digest()
+            elif kind == "zip":
+                found["zip_sig"] = zip_signature(f, exp.size)
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
             raise FileChanged()

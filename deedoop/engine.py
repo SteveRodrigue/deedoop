@@ -74,6 +74,10 @@ class ScanContext:
     control: Control
     status: Status
     index_on_array: bool = False  # set by run_scan: scan results wait in memory longer (see pace.py)
+    # Archives being read now, by (size, quick hash): another disk with a copy waits
+    # for it instead of reading it too (archive_index._Claim).
+    archive_claims: threading.Condition = field(default_factory=threading.Condition)
+    archive_claimed: dict = field(default_factory=dict)
 
 
 def _disks_in_order(rows: list[sqlite3.Row]) -> list[str]:
@@ -443,6 +447,10 @@ def _run_scan(ctx: ScanContext) -> dict:
         st.set(per_disk=True, plan=[s.phase for s in scan.steps] + ["group"])
         st.set(phase="walk")
         failures = run_queue(scan, scan.steps)
+        # Archives a walk found gone that did not turn up elsewhere (moved) go now,
+        # before the groups are built. A stopped scan keeps them for the next one.
+        if n := prune.drop_parked(conn):
+            st.log("info", f"{n:,} archive{'s' if n > 1 else ''} no longer on disk dropped from the index")
 
         # 7. groups: the one step that needs every disk (with what the disks
         # that did not fail found, so the pages are as current as they can be)

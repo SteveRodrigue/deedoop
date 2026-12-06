@@ -108,7 +108,7 @@ def test_a_copy_matches_a_fresh_read_exactly(unraid, conn, monkeypatch):
     scan(unraid)
     copied = _contents(conn, "b.zip") if _archive(conn, "b.zip") else None
     # read b.zip on its own, as before this change, and compare
-    monkeypatch.setattr(archive_index, "find_twin", lambda *a, **k: None)
+    monkeypatch.setattr(archive_index, "find_same", lambda *a, **k: None)
     conn.execute("DELETE FROM archives")
     scan(unraid)
     assert copied is not None and _contents(conn, "b.zip") == copied
@@ -348,3 +348,176 @@ def test_looking_for_a_twin_never_reads_the_whole_files_table(unraid, conn, monk
     # the statements, as run, with their values filled in by SQLite's trace
     checked = [p for _, p in plans if p is not None]
     assert checked and not any(step.startswith("SCAN f") or step == "SCAN files" for p in checked for step in p), plans
+
+
+# -- moved or renamed outside deedoop ---------------------------------------------
+
+
+def _ids(conn, name: str) -> list[int]:
+    top = conn.execute("SELECT id FROM files WHERE name = ? AND container_id = 0", (name,)).fetchone()[0]
+    return [r[0] for r in conn.execute("SELECT id FROM files WHERE container_id = ? AND container_id != 0 ORDER BY id",
+                                       (top,))]
+
+
+def _no_full_hash(monkeypatch) -> list[str]:
+    calls = []
+    real = archive_index.full_hash
+    monkeypatch.setattr(archive_index, "full_hash", lambda p, *a, **k: calls.append(p) or real(p, *a, **k))
+    return calls
+
+
+def test_a_renamed_archive_keeps_its_contents(unraid, conn, monkeypatch):
+    old = write(unraid.mnt / "disk1/Photos/takeout-20240101T000000Z-001.zip", _takeout_zip())
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    before = _contents(conn, old.name)
+    ids = _ids(conn, old.name)
+    (unraid.mnt / "disk1/Photos/2024").mkdir()
+    new = unraid.mnt / "disk1/Photos/2024/takeout-20240101T000000Z-001.zip"
+    os.rename(old, new)
+    opened, hashed = _opens(monkeypatch), _no_full_hash(monkeypatch)
+    scan(unraid)
+    assert opened == [] and hashed == []
+    assert _contents(conn, new.name) == before and _ids(conn, new.name) == ids  # the same rows, moved
+    rows = conn.execute("SELECT a.*, f.dir FROM archives a JOIN files f ON f.id = a.file_id").fetchall()
+    assert len(rows) == 1 and rows[0]["dir"] == "2024" and rows[0]["takeout_set"].lower().endswith(
+        "2024/takeout-20240101t000000z")
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE state != 'present'").fetchone()[0] == 0
+    assert rows[0]["media_members"] and rows[0]["cov_new"] == rows[0]["media_members"]  # coverage worked out again
+
+
+def test_an_archive_moved_to_another_disk_is_known_by_its_signature(unraid, conn, monkeypatch):
+    old = write(unraid.mnt / "disk1/Photos/a.zip", _takeout_zip())
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    assert conn.execute("SELECT COUNT(*) FROM hashes WHERE kind = 'zip_sig'").fetchone()[0] == 1  # taken with the read
+    before = _contents(conn, "a.zip")
+    data = old.read_bytes()
+    st = old.stat()
+    old.unlink()
+    write(unraid.mnt / "disk2/Photos/moved/a.zip", data, mtime=st.st_mtime)  # a copy, then a delete: a new inode
+    opened, hashed = _opens(monkeypatch), _no_full_hash(monkeypatch)
+    log = _log(unraid)
+    assert opened == [] and hashed == []
+    assert _contents(conn, "a.zip") == before
+    assert any("moved here from" in m for m in log)
+    assert conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 1
+
+
+def test_a_moved_tar_is_known_by_the_hash_taken_while_it_was_read(unraid, conn, monkeypatch):
+    old = write(unraid.mnt / "disk1/Photos/takeout-20240101T000000Z-001.tgz",
+                make_tgz({"Takeout/x.txt": b"hello" * 100, "Takeout/y.txt": b"world"}))
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    fid = conn.execute("SELECT file_id FROM archives").fetchone()[0]
+    import blake3
+    assert conn.execute("SELECT value FROM hashes WHERE file_id = ? AND kind = 'blake3'", (fid,)).fetchone()[0] == \
+        blake3.blake3(old.read_bytes()).digest()  # the archive's own hash came with its read
+    data = old.read_bytes()
+    old.unlink()
+    write(unraid.mnt / "disk2/Photos/takeout-20240101T000000Z-001.tgz", data)
+    opened = _opens(monkeypatch)
+    scan(unraid)
+    assert opened == []
+    assert conn.execute("SELECT members FROM archives").fetchone()[0] == 2
+
+
+def test_zips_read_before_signatures_get_one_without_a_read(unraid, conn, monkeypatch):
+    old = write(unraid.mnt / "disk1/Photos/a.zip", _takeout_zip())
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    conn.execute("DELETE FROM hashes WHERE kind IN ('zip_sig', 'partial') AND file_id IN (SELECT file_id FROM archives)")
+    opened = _opens(monkeypatch)
+    scan(unraid)  # as on the first scan after an update
+    assert opened == []
+    assert conn.execute("SELECT COUNT(*) FROM hashes WHERE kind IN ('zip_sig', 'partial') "
+                        "AND file_id IN (SELECT file_id FROM archives)").fetchone()[0] == 2
+    data = old.read_bytes()
+    old.unlink()
+    write(unraid.mnt / "disk2/Photos/a.zip", data)
+    scan(unraid)
+    assert opened == []
+
+
+def test_a_gone_archive_with_nothing_to_compare_is_read_again(unraid, conn, monkeypatch):
+    # a gone archive whose bytes were never hashed whole and that is not the same
+    # file on the same disk cannot be told apart from another: read the new one
+    old = write(unraid.mnt / "disk1/Photos/a.zip", _takeout_zip())
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    conn.execute("DELETE FROM hashes WHERE file_id IN (SELECT file_id FROM archives)")
+    data = old.read_bytes()
+    old.unlink()
+    write(unraid.mnt / "disk2/Photos/a.zip", data)
+    opened = _opens(monkeypatch)
+    scan(unraid)
+    assert [n for n, _ in opened] == ["a.zip"]
+    assert conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE state != 'present'").fetchone()[0] == 0
+
+
+def test_same_size_other_bytes_is_not_a_move(unraid, conn, monkeypatch):
+    one = write(unraid.mnt / "disk1/Photos/one.zip", make_zip({"x.txt": b"aaaa"}))
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    one.unlink()
+    write(unraid.mnt / "disk2/Photos/one.zip", make_zip({"x.txt": b"bbbb"}))
+    opened = _opens(monkeypatch)
+    scan(unraid)
+    assert [n for n, _ in opened] == ["one.zip"]
+    value = conn.execute("SELECT h.value FROM hashes h JOIN files f ON f.id = h.file_id "
+                         "WHERE f.container_id != 0 AND h.kind = 'blake3'").fetchall()
+    import blake3
+    assert [v[0] for v in value] == [blake3.blake3(b"bbbb").digest()]
+
+
+def test_a_deleted_archive_leaves_the_index_by_the_end_of_the_scan(unraid, conn):
+    old = write(unraid.mnt / "disk1/Photos/a.zip", _takeout_zip())
+    write(unraid.mnt / "disk1/Photos/Takeout/b.txt", b"some notes")  # a loose copy of a member
+    db.set_settings(conn, SETTINGS)
+    scan(unraid)
+    old.unlink()
+    log = _log(unraid)
+    assert conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE container_id != 0").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE state != 'present'").fetchone()[0] == 0
+    assert any("1 archive no longer on disk dropped" in m for m in log)
+    # no duplicate group holds a member of the archive that is gone
+    assert conn.execute("SELECT COUNT(*) FROM group_members gm JOIN files f ON f.id = gm.file_id "
+                        "WHERE f.container_id != 0").fetchone()[0] == 0
+
+
+def test_two_disks_never_read_two_copies_at_once(unraid, conn, monkeypatch):
+    import time
+
+    data = _takeout_zip()
+    write(unraid.mnt / "disk1/Photos/a.zip", data)
+    write(unraid.mnt / "disk2/Photos/b.zip", data)
+    db.set_settings(conn, {**SETTINGS, "disk_mode": "parallel", "parallel_disks": 2})
+    real, opened = archive_index.stream_archive, []
+
+    def slow(path, *a, **k):
+        opened.append(os.path.basename(path))
+        for m in real(path, *a, **k):
+            time.sleep(0.2)  # long enough for the other disk to reach its copy
+            yield m
+
+    monkeypatch.setattr(archive_index, "stream_archive", slow)
+    log = _log(unraid)
+    assert len(opened) == 1
+    assert any("waiting for" in m for m in log)  # the second disk waited for the first
+    assert _contents(conn, "a.zip") == _contents(conn, "b.zip")
+
+
+def _log(cfg) -> list[str]:
+    from deedoop.control import Control, Status
+    from deedoop.engine import ScanContext, run_scan
+
+    c = db.connect(cfg.db_path)
+    try:
+        jid = db.enqueue_job(c, "scan")
+    finally:
+        c.close()
+    st = Status()
+    run_scan(ScanContext(cfg.db_path, cfg.mnt, jid, Control(), st))
+    return [m for _, _, m in st.recent_log(500)]

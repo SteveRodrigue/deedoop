@@ -7,11 +7,21 @@ import os
 import sqlite3
 import stat
 import time
+import zipfile
 from collections import defaultdict
 from collections.abc import Callable
 
 from . import db, pace
-from .archives import ARCHIVE_EXTS, JSON_LIMIT, Member, archive_kind, parse_sidecar, stream_archive, takeout_part
+from .archives import (
+    ARCHIVE_EXTS,
+    JSON_LIMIT,
+    Member,
+    archive_kind,
+    parse_sidecar,
+    stream_archive,
+    takeout_part,
+    zip_signature_of,
+)
 from .control import Stopped
 from .hashing import Expected, FileChanged, _open, full_hash, partial_hash
 from .limits import ArchiveTooLarge
@@ -90,6 +100,20 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
             paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"
         ):
             out.append(r)
+    # Zips read in full before they had a signature: it is taken (a few MB from
+    # the end of each), so a later move or copy is recognised without a read.
+    # Their size counts 0 in the phase's progress: they take seconds, not hours.
+    out += conn.execute(
+        f"""SELECT f.id, 0 AS size, f.size AS real_size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, r.disk,
+                   r.path AS root_path, r.user_path, r.id AS root_id, NULL AS before, NULL AS resume_at,
+                   1 AS sig_only
+            FROM archives a CROSS JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
+            WHERE f.state = 'present' AND f.container_id = 0 AND r.enabled = 1 AND a.kind = 'zip'
+              AND a.error IS NULL AND a.resume_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = 'zip_sig')
+              {"AND r.disk = ?" if disk is not None else ""}
+            ORDER BY r.path, f.dir, f.name""",  # SC5: placeholders only; CROSS JOIN: from the few archives
+        [disk] if disk is not None else []).fetchall()
     return out
 
 
@@ -117,140 +141,256 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
     return out
 
 
-def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> None:
+def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: dict) -> int:
     st, control = ctx.status, ctx.control
     conn = db.connect(ctx.db_path)
     base = 0  # bytes of the archives already read
+    work = 0  # archives with new contents in the index (signatures alone add no file)
     try:
         for row in rows:
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
-            st.disk(disk, state="opening archives", current=path)
             size = row["size"]
+            if _keys(row).get("sig_only"):
+                # read in full before zips had a signature: take it now (a few MB from
+                # its end), so it is recognised if it is moved or copied later
+                st.disk(disk, state="signing archives read before", current=path)
+                _sign(conn, row, path)
+                st.add(disk, "done_files", 1)
+                continue
+            st.disk(disk, state="opening archives", current=path)
 
             def at(pos: int, base: int = base, size: int = size) -> None:  # a 50 GB Takeout zip moves too
                 st.disk(disk, done_bytes=base + min(max(pos, 0), size))
 
-            resume = row["resume_at"] if "resume_at" in row.keys() else None
-            if resume is None:
-                twin = None
-                try:
-                    twin = find_twin(conn, row, settings, control.checkpoint, at, st, disk)
-                except FileChanged:
-                    pass  # it is being written to: read below, the read sees it too
-                if twin is not None:
-                    st.disk(disk, state="saving to the index", done_bytes=base + size)
-                    copied = copy_twin(conn, row, twin, ctx.job_id)
-                    st.log("info", f"{path}: the same file as {twin['path']} (same size and BLAKE3 hash): "
-                                   f"its {copied:,} files are taken from there instead of being read again")
+            with _Claim(ctx, conn, row, path):
+                if _same_or_read(ctx, conn, row, path, at, base, disk, settings):
+                    work += 1
                     base += size
                     st.disk(disk, done_bytes=base)
                     st.add(disk, "done_files", 1)
                     continue
-                st.disk(disk, state="opening archives")
-            if resume:
-                st.log("info", f"{path}: carrying on from file {resume + 1:,}, where the last scan stopped")
-            elif row["before"] is not None:  # opened before: say why it is read again
-                st.log("info", f"{path}: opening it again, " + (
-                    "the last try failed on the photo EXIF bug fixed in 0.26.1" if row["before"] else
-                    "it was indexed before photos inside archives were compared"))
-            saver = ArchiveSaver(conn, row, ctx.job_id, resume=bool(resume))
-            error = None
-            try:
-                for m in stream_archive(path, Expected(row["size"], row["mtime_ns"]), control.checkpoint, at,
-                                        skip=saver.position):
-                    saver.add(m)
-                    if saver.due():
-                        _patiently(saver.save_partway, st, path)
-            except FileChanged:
-                base += size
-                st.disk(disk, done_bytes=base)
-                continue  # the next scan will see the change (and forget what was saved of it)
-            except Stopped:
-                # Stopped or out of its time window: keep what was read, the next scan carries on
-                if saver.pending:
-                    st.disk(disk, state="saving to the index")
-                    _patiently(saver.save_partway, st, path)
-                raise
-            except ArchiveTooLarge as e:
-                error = str(e)
-            except (sqlite3.DataError, sqlite3.IntegrityError) as e:
-                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
-            except Exception as e:  # noqa: BLE001 - a damaged archive must not stop the scan
-                if isinstance(e, sqlite3.OperationalError):
-                    raise  # the index itself is in trouble: not this archive's fault
-                error = readable(f"{type(e).__name__}: {e}")[:300]
-            if error:
-                st.log("warn", f"{path}: {error}")
-            if saver.odd:
-                n = len(saver.odd)
-                st.log("warn", f"{path}: {n:,} name{'s' if n > 1 else ''} inside "
-                               f"{'are' if n > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
-                               f"(first: {saver.odd[0]})")
-            # Its last byte is read: the progress is at this archive's end while the
-            # contents go into the index, so the state says what the time goes on.
-            st.disk(disk, state="saving to the index", done_bytes=base + size)
-            try:
-                skipped = _patiently(saver.finish, st, path, error)
-                for entry in skipped[:20]:
-                    st.log("warn", f"{path}: skipped {entry}")
-            except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
-                # contents the index cannot hold: note the archive as unreadable, go on with the next
-                error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
-                st.log("warn", f"{path}: {error}")
-                store_archive(conn, row, [], ctx.job_id, error)
             base += size
             st.disk(disk, done_bytes=base)
-            st.add(disk, "done_files", 1)
         st.disk(disk, state="done", current="")
     finally:
         conn.close()
+    return work
 
 
-# -- the same archive twice ------------------------------------------------------
+def _keys(row) -> dict:
+    return {k: row[k] for k in row.keys()} if hasattr(row, "keys") else dict(row)
+
+
+class _Claim:
+    """Two disks reading two copies of one archive at the same time would read
+    it twice: the second waits for the first (same size and quick hash), then
+    takes its contents. Only between the disks of one scan (threads)."""
+
+    def __init__(self, ctx, conn, row, path):
+        self.cond = getattr(ctx, "archive_claims", None)
+        self.ctx, self.conn, self.row, self.path, self.key = ctx, conn, row, path, None
+
+    def __enter__(self):
+        if self.cond is None or _keys(self.row).get("resume_at"):
+            return self
+        mine = _stored_hashes(self.conn, self.row["id"])
+        if "partial" not in mine:
+            try:
+                mine["partial"] = partial_hash(self.path, Expected(self.row["size"], self.row["mtime_ns"]))[0]
+                _save_hashes(self.conn, self.row["id"], mine)
+            except (FileChanged, OSError):
+                return self
+        self.key = (self.row["size"], mine["partial"])
+        claims = self.ctx.archive_claimed
+        with self.cond:
+            if self.key in claims:
+                self.ctx.status.log("info", f"{self.path}: waiting for {claims[self.key]}, which may be the "
+                                            "same archive, to be read on another disk")
+            while self.key in claims:
+                self.cond.wait(1.0)
+                self.ctx.control.checkpoint()
+            claims[self.key] = self.path
+        return self
+
+    def __exit__(self, *exc):
+        if self.key is not None:
+            with self.cond:
+                self.ctx.archive_claimed.pop(self.key, None)
+                self.cond.notify_all()
+        return False
+
+
+def _same_or_read(ctx, conn, row, path, at, base, disk, settings) -> bool:
+    """Index one archive: from an archive with the same bytes when there is
+    one, else by reading it. False when it changed while it was read."""
+    st, control = ctx.status, ctx.control
+    size = row["size"]
+    resume = _keys(row).get("resume_at")
+    if resume is None:
+        same = None
+        try:
+            same = find_same(conn, row, settings, control.checkpoint, at, st, disk)
+        except FileChanged:
+            pass  # it is being written to: read below, the read sees it too
+        if same is not None:
+            st.disk(disk, state="saving to the index", done_bytes=base + size)
+            if same["moved"]:
+                n = _patiently(move_archive, st, path, conn, row, same)
+                st.log("info", f"{path}: moved here from {same['path']} (same bytes): its {n:,} files "
+                               "are kept, not read again")
+            else:
+                n = copy_twin(conn, row, same, ctx.job_id)
+                st.log("info", f"{path}: the same file as {same['path']} (same bytes): "
+                               f"its {n:,} files are taken from there instead of being read again")
+            return True
+        st.disk(disk, state="opening archives")
+    if resume:
+        st.log("info", f"{path}: carrying on from file {resume + 1:,}, where the last scan stopped")
+    elif row["before"] is not None:  # opened before: say why it is read again
+        st.log("info", f"{path}: opening it again, " + (
+            "the last try failed on the photo EXIF bug fixed in 0.26.1" if row["before"] else
+            "it was indexed before photos inside archives were compared"))
+    saver = ArchiveSaver(conn, row, ctx.job_id, resume=bool(resume))
+    error = None
+    found: dict[str, bytes] = {}
+    try:
+        for m in stream_archive(path, Expected(row["size"], row["mtime_ns"]), control.checkpoint, at,
+                                skip=saver.position, found=found):
+            saver.add(m)
+            if saver.due():
+                _patiently(saver.save_partway, st, path)
+    except FileChanged:
+        return False  # the next scan will see the change (and forget what was saved of it)
+    except Stopped:
+        # Stopped or out of its time window: keep what was read, the next scan carries on
+        if saver.pending:
+            st.disk(disk, state="saving to the index")
+            _patiently(saver.save_partway, st, path)
+        raise
+    except ArchiveTooLarge as e:
+        error = str(e)
+    except (sqlite3.DataError, sqlite3.IntegrityError) as e:
+        error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+    except Exception as e:  # noqa: BLE001 - a damaged archive must not stop the scan
+        if isinstance(e, sqlite3.OperationalError):
+            raise  # the index itself is in trouble: not this archive's fault
+        error = readable(f"{type(e).__name__}: {e}")[:300]
+    if error:
+        st.log("warn", f"{path}: {error}")
+    if saver.odd:
+        n = len(saver.odd)
+        st.log("warn", f"{path}: {n:,} name{'s' if n > 1 else ''} inside "
+                       f"{'are' if n > 1 else 'is'} not valid UTF-8, read as Windows-1252 "
+                       f"(first: {saver.odd[0]})")
+    # Its last byte is read: the progress is at this archive's end while the
+    # contents go into the index, so the state says what the time goes on.
+    st.disk(disk, state="saving to the index", done_bytes=base + size)
+    try:
+        skipped = _patiently(saver.finish, st, path, error, found)
+        for entry in skipped[:20]:
+            st.log("warn", f"{path}: skipped {entry}")
+    except (sqlite3.DataError, sqlite3.IntegrityError, ValueError) as e:
+        # contents the index cannot hold: note the archive as unreadable, go on with the next
+        error = f"could not save its contents ({type(e).__name__}: {e})"[:300]
+        st.log("warn", f"{path}: {error}")
+        store_archive(conn, row, [], ctx.job_id, error)
+    return True
+
+
+def _sign(conn: sqlite3.Connection, row, path: str) -> None:
+    exp = Expected(row["real_size"], row["mtime_ns"])
+    have = _stored_hashes(conn, row["id"])
+    try:
+        if "partial" not in have:
+            have["partial"] = partial_hash(path, exp)[0]
+        have["zip_sig"] = zip_signature_of(path, exp)
+    except zipfile.BadZipFile:
+        have["zip_sig"] = b""  # no central directory: never matches, never asked again
+    except (FileChanged, OSError):
+        return
+    _save_hashes(conn, row["id"], have)
+
+
+# -- the same archive twice, or moved --------------------------------------------
 #
 # Two archive files with the same bytes (a Takeout downloaded twice, a backup
 # of a backup) hold the same files: the second is not opened. Its members are
 # copied in the index from the first (archives A, B -> the same contents), so
 # every page, count and removal check works on it as on any archive read in full.
-# Same bytes means same size and same BLAKE3 hash of the whole file; the hashes
-# this takes are the ones the exact-copy phases would take anyway (two files of
-# one size), so they are saved and not read again there.
+#
+# An archive moved or renamed outside deedoop is a new path to the walk, and
+# its old path is gone. The walk keeps a gone archive's row (prune.drop_gone)
+# until the archive phase has run: if a new archive has the same bytes, the
+# old one's members move to it (no read, no copy), and what is left is dropped
+# when the phase is over (prune.drop_parked).
+#
+# Same bytes is decided from what is cheapest and certain:
+#   same disk, inode, size and date       one file under another name;
+#   both BLAKE3 hashes known and equal    (a tar's comes with its read);
+#   a zip: same quick hash (first and last 64 KB) and same signature (its
+#   central directory: every file's name, size and CRC-32; a few MB from the
+#   end of the file);
+#   otherwise, both on disk: BLAKE3 of both, which the exact-copy phases
+#   would take anyway for two files of one size, so they are saved.
+
+SIG_KINDS = ("partial", "blake3", "zip_sig")
 
 
-def find_twin(conn: sqlite3.Connection, row: sqlite3.Row, settings: dict, checkpoint, at, st, disk) -> dict | None:
-    """An archive already read in full with the same bytes as ``row``, or None."""
+def find_same(conn: sqlite3.Connection, row: sqlite3.Row, settings: dict, checkpoint, at, st, disk) -> dict | None:
+    """An archive read in full with the same bytes as ``row`` (``moved`` True
+    when it is no longer on disk), or None."""
     peers = conn.execute(
-        """SELECT a.file_id, a.unstored, f.dev, f.inode, f.size, f.mtime_ns, f.dir, f.name, r.path AS root_path,
-                  r.user_path
+        """SELECT a.file_id, a.unstored, f.state, f.dev, f.inode, f.size, f.mtime_ns, f.dir, f.name,
+                  r.disk, r.path AS root_path, r.user_path
            FROM archives a CROSS JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
-           WHERE f.size = ? AND f.id != ? AND f.state = 'present' AND f.container_id = 0 AND r.enabled = 1
-             AND a.kind = ? AND a.error IS NULL AND a.resume_at IS NULL AND a.unstored IS NOT NULL
-             AND a.version >= ?
-           ORDER BY a.file_id""",
+           WHERE f.size = ? AND f.id != ? AND f.state IN ('present', 'gone') AND f.container_id = 0
+             AND r.enabled = 1 AND a.kind = ? AND a.error IS NULL AND a.resume_at IS NULL
+             AND a.unstored IS NOT NULL AND a.version >= ?
+           ORDER BY f.state = 'present', a.file_id""",  # a moved one first: its members move, nothing is copied
         (row["size"], row["id"], archive_kind(row["name"]), needed_version(settings))).fetchall()
     if not peers:
         return None
+    kind = archive_kind(row["name"])
     path = os.path.join(row["root_path"], row["dir"], row["name"])
     exp = Expected(row["size"], row["mtime_ns"])
     mine = _stored_hashes(conn, row["id"])
     for p in peers:
         checkpoint()
-        twin = {**dict(p), "path": os.path.join(p["user_path"], p["dir"], p["name"])}
-        if (p["dev"], p["inode"]) == (row["dev"], row["inode"]):
-            return twin  # a hardlink: one file under two names
+        twin = {**dict(p), "path": os.path.join(p["user_path"], p["dir"], p["name"]), "moved": p["state"] == "gone"}
+        if (p["disk"], p["inode"], p["mtime_ns"]) == (row["disk"], row["inode"], row["mtime_ns"]):
+            return twin  # the same file under another name (or a hardlink)
         theirs = _stored_hashes(conn, p["file_id"])
+        here = p["state"] == "present"
         p_path = os.path.join(p["root_path"], p["dir"], p["name"])
         p_exp = Expected(p["size"], p["mtime_ns"])
         try:
+            if "blake3" in mine and "blake3" in theirs:
+                if mine["blake3"] == theirs["blake3"]:
+                    return twin
+                continue
+            if "partial" not in theirs:
+                if not here:
+                    continue  # gone, with nothing to compare: it cannot be told apart
+                theirs["partial"] = partial_hash(p_path, p_exp)[0]
+                _save_hashes(conn, p["file_id"], theirs)
             if "partial" not in mine:
                 mine["partial"] = partial_hash(path, exp)[0]
                 _save_hashes(conn, row["id"], mine)
-            if "partial" not in theirs:
-                theirs["partial"] = partial_hash(p_path, p_exp)[0]
-                _save_hashes(conn, p["file_id"], theirs)
             if mine["partial"] != theirs["partial"]:
                 continue
+            if kind == "zip" and (theirs.get("zip_sig") or here):
+                if "zip_sig" not in theirs:
+                    theirs["zip_sig"] = zip_signature_of(p_path, p_exp)
+                    _save_hashes(conn, p["file_id"], theirs)
+                if "zip_sig" not in mine:
+                    mine["zip_sig"] = zip_signature_of(path, exp)
+                    _save_hashes(conn, row["id"], mine)
+                if mine["zip_sig"] and mine["zip_sig"] == theirs["zip_sig"]:
+                    return twin
+                continue
+            if "blake3" not in theirs and not here:
+                continue  # gone, and its bytes were never hashed whole
             st.disk(disk, state="checking whether it is a copy of an archive already read")
             threads = max(1, int(settings.get("hash_threads") or 1))
             if "blake3" not in mine:
@@ -266,16 +406,57 @@ def find_twin(conn: sqlite3.Connection, row: sqlite3.Row, settings: dict, checkp
             if "blake3" not in theirs:
                 theirs["blake3"] = full_hash(p_path, p_exp, threads, None, checkpoint)
                 _save_hashes(conn, p["file_id"], theirs)
-        except (FileChanged, OSError):
+        except (FileChanged, OSError, zipfile.BadZipFile):
             continue  # one of them is being written to or cannot be read: the next scan sees it
         if mine["blake3"] == theirs["blake3"]:
             return twin
     return None
 
 
+def move_archive(conn: sqlite3.Connection, row: sqlite3.Row, old: dict) -> int:
+    """Give archive file ``row`` the members of ``old``, the same archive at a
+    path it is no longer at: the rows move (no read, no copy), the old file is
+    dropped. Returns how many files are inside."""
+    ids: list[int] = []
+    level = [old["file_id"]]
+    while level:  # the members, and the members of the archives inside
+        found: list[int] = []
+        for i in range(0, len(level), 500):
+            chunk = level[i:i + 500]
+            found += [r[0] for r in conn.execute(
+                f"SELECT id FROM files WHERE container_id != 0 AND container_id IN ({','.join('?' * len(chunk))})",  # noqa: S608
+                chunk)]  # SC5: placeholders only; one table, no join
+        ids += found
+        level = found
+    tp = takeout_part(row["name"])
+    a = conn.execute("SELECT takeout_set FROM archives WHERE file_id = ?", (old["file_id"],)).fetchone()
+    if tp:
+        takeout_set = f"{row['root_id']}:{row['dir']}/{tp[0]}"
+    elif a and a["takeout_set"]:
+        takeout_set = f"{row['root_id']}:{row['dir']}/{row['name']}"  # a single-part Takeout, at its new place
+    else:
+        takeout_set = None
+    with db.Tx(conn):
+        conn.execute("UPDATE files SET container_id = ? WHERE container_id = ? AND container_id != 0",
+                     (row["id"], old["file_id"]))
+        # No trigger fires on these columns: the members keep their hashes, photo details and the rest.
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            conn.execute(f"UPDATE files SET root_id = ?, state = 'present' WHERE id IN ({','.join('?' * len(chunk))})",  # noqa: S608
+                         [row["root_id"], *chunk])
+        conn.execute("DELETE FROM archives WHERE file_id = ?", (row["id"],))
+        conn.execute("UPDATE archives SET file_id = ?, takeout_set = ?, part = ?, indexed_at = ? WHERE file_id = ?",
+                     (row["id"], takeout_set, tp[1] if tp else None, time.time(), old["file_id"]))
+        conn.execute("INSERT OR IGNORE INTO hashes(file_id, kind, value) SELECT ?, kind, value FROM hashes "
+                     f"WHERE file_id = ? AND kind IN ({','.join('?' * len(SIG_KINDS))})",  # noqa: S608
+                     (row["id"], old["file_id"], *SIG_KINDS))
+        conn.execute("DELETE FROM files WHERE id = ?", (old["file_id"],))
+    return len(ids)
+
+
 def _stored_hashes(conn: sqlite3.Connection, file_id: int) -> dict[str, bytes]:
     return {r[0]: r[1] for r in conn.execute(
-        "SELECT kind, value FROM hashes WHERE file_id = ? AND kind IN ('partial', 'blake3')", (file_id,))}
+        "SELECT kind, value FROM hashes WHERE file_id = ? AND kind IN ('partial', 'blake3', 'zip_sig')", (file_id,))}
 
 
 def _save_hashes(conn: sqlite3.Connection, file_id: int, values: dict[str, bytes]) -> None:
@@ -429,15 +610,18 @@ class ArchiveSaver:
     def save_partway(self) -> None:
         self._write(PARTWAY, partway=True)
 
-    def finish(self, error: str | None) -> list[str]:
+    def finish(self, error: str | None, own: dict[str, bytes] | None = None) -> list[str]:
+        """``own``: the archive file's own hashes that came with the read (a
+        tar's BLAKE3, a zip's signature), saved with it so a later copy or
+        move of it is known without reading it."""
         if error:
             # a read that failed keeps nothing of what it read, as before
             self.pending, self.started = [], False
             self.members = self.unpacked = self.unstored = 0
-        self._write(error, partway=False)
+        self._write(error, partway=False, own=None if error else own)
         return self.skipped
 
-    def _write(self, error: str | None, partway: bool) -> None:
+    def _write(self, error: str | None, partway: bool, own: dict[str, bytes] | None = None) -> None:
         conn, row = self.conn, self.row
         if self.takeout_set is None and any(p.startswith("Takeout/") for p in self.first):
             self.takeout_set = f"{row['root_id']}:{row['dir']}/{row['name']}"  # a single-part Takeout
@@ -459,6 +643,9 @@ class ArchiveSaver:
                  time.time(), error, ARCHIVE_VERSION, unstored,
                  self.position + len(self.pending) if partway else None),
             )
+            if own:
+                conn.executemany("INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
+                                 [(row["id"], k, v) for k, v in own.items()])
         # written: only now, so a retry after a busy index writes the same again
         self.started = True
         self.position += len(self.pending)
