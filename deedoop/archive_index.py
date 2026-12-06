@@ -439,7 +439,12 @@ def not_counted(member: sqlite3.Row, takeout: bool) -> bool:
 def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
     """Top-level archives with a member whose content (byte for byte, or the
     same photo) one of ``file_ids`` has: their coverage may have changed when
-    those files changed (issue #76)."""
+    those files changed (issue #76).
+
+    CROSS JOIN keeps SQLite on the given files first. With a plain JOIN and a
+    long IN list, the planner (no ANALYZE) walked every hash of the index and
+    probed the list for each: about a billion lookups for 500 files, hours
+    after a change on a 2M-file index on an array disk."""
     out: set[int] = set()
     ids = list(file_ids)
     for i in range(0, len(ids), 500):
@@ -448,8 +453,8 @@ def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
         for r in conn.execute(
             f"""SELECT DISTINCT COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
                                           AND p.container_id != 0), m.container_id)
-                FROM hashes h JOIN hashes hm ON hm.kind = h.kind AND hm.value = h.value
-                JOIN files m ON m.id = hm.file_id
+                FROM hashes h CROSS JOIN hashes hm ON hm.kind = h.kind AND hm.value = h.value
+                CROSS JOIN files m ON m.id = hm.file_id
                 WHERE h.file_id IN ({marks}) AND h.kind IN ('blake3', 'img_exact') AND m.container_id != 0""",  # noqa: S608
                 chunk):
             out.add(r[0])
@@ -458,7 +463,7 @@ def archives_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
             for r in conn.execute(
                 f"""SELECT DISTINCT COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
                                               AND p.container_id != 0), m.container_id)
-                    FROM similar_pairs sp JOIN files m ON m.id = sp.{y}
+                    FROM similar_pairs sp CROSS JOIN files m ON m.id = sp.{y}
                     WHERE sp.{x} IN ({marks}) AND m.container_id != 0""",  # noqa: S608 - SC5: fixed names, placeholders
                     chunk):
                 out.add(r[0])

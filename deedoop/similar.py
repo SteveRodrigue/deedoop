@@ -314,8 +314,8 @@ def rebuild_similar_around(conn: sqlite3.Connection, threshold: int, a: int, b: 
         seeds |= {r[0] for r in conn.execute(
             "SELECT h.file_id FROM hashes h JOIN files f ON f.id = h.file_id "
             "WHERE h.kind IN ('img_exact', 'blake3') AND h.value IN (?, ?) AND f.container_id = 0", key)}
-    seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm JOIN groups g ON g.id = gm.group_id "
-                            "AND g.method = 'similar' JOIN group_members gm2 ON gm2.group_id = g.id "
+    seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
+                            "AND g.method = 'similar' CROSS JOIN group_members gm2 ON gm2.group_id = g.id "
                             "WHERE gm.file_id IN ({0})", seeds))
     by_a, by_b = PAIRS_WITH_DECISION + " AND sp.a = :x", PAIRS_WITH_DECISION + " AND sp.b = :x"
     nodes, todo, edges, seen = set(seeds), list(seeds), [], set()
@@ -332,8 +332,8 @@ def rebuild_similar_around(conn: sqlite3.Connection, threshold: int, a: int, b: 
                         nodes.add(y)
                         todo.append(y)
     with db.Tx(conn):
-        old = _ids(conn, "SELECT DISTINCT g.id FROM groups g JOIN group_members gm ON gm.group_id = g.id "
-                         "WHERE g.method = 'similar' AND gm.file_id IN ({0})", nodes)
+        old = _ids(conn, "SELECT DISTINCT g.id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
+                         "WHERE g.method = 'similar' AND gm.file_id IN ({0})", nodes)  # files first, not every group
         for i in range(0, len(old), 500):
             chunk = old[i:i + 500]
             conn.execute(f"DELETE FROM groups WHERE id IN ({','.join('?' * len(chunk))})", chunk)  # noqa: S608 - SC5: placeholders only
