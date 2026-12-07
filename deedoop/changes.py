@@ -570,27 +570,50 @@ ARCHIVE_METHODS = {"archive_exact": "exact", "archive_similar": "similar"}
 
 def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None,
                      file_ids: list[int] | None = None) -> list[dict]:
-    """Archive files (each part of a Takeout on its own) that reach ``level``
-    now, worked out from the index rather than the saved counts."""
-    from .archive_index import live_coverage, reaches, unreviewed_similar
+    """Archive files (each part of a Takeout on its own) that reach ``level``,
+    from the coverage counts saved after every scan, change and match-closeness
+    change: the same counts the Archives tab shows.
+
+    Working every member out again here read the whole index on a big array
+    (every member of every archive, a few random reads each) and kept the
+    removal page from loading. The full check, member by member and on disk,
+    runs anyway just before each archive is removed (uncovered_member). Only a
+    similar photo is checked here member by member, and only in the archives
+    that hold one: it counts once Review kept the loose copy (issue #66), which
+    the saved counts do not say."""
+    from .archive_index import level_of, live_coverage, reaches, unreviewed_similar
 
     rows = conn.execute(
-        """SELECT a.file_id, a.takeout_set, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
+        """SELECT a.file_id, a.takeout_set, a.kind, a.error, a.unstored, a.members AS entries, a.media_members,
+                  a.cov_exact, a.cov_image, a.cov_similar, f.size, f.mtime_ns, f.dir, f.name, r.disk,
+                  r.path AS root_path, r.user_path
            FROM archives a CROSS JOIN files f ON f.id = a.file_id JOIN roots r ON r.id = f.root_id
            WHERE f.state = 'present' AND f.container_id = 0 AND r.enabled = 1
            ORDER BY r.user_path, f.dir, f.name""").fetchall()
+    # CROSS JOIN: start from the few archives, not from every file (files_size trap).
     if file_ids is not None:
         wanted = set(file_ids)
         rows = [r for r in rows if r["file_id"] in wanted]
     sets: dict[str, list[dict]] = {}
     for r in rows:
-        cov = live_coverage(conn, r["file_id"], threshold if level == "similar" else None)
-        if level == "similar" and cov["level"] == "similar" and unreviewed_similar(conn, cov["rows"], threshold):
-            cov = {**cov, "level": None}  # a similar photo nobody chose in Review (issue #66)
+        counts = {"exact": r["cov_exact"] or 0, "image": r["cov_image"] or 0,
+                  "similar": (r["cov_similar"] or 0) if level == "similar" and threshold is not None else 0}
+        members = r["media_members"] or 0
+        # As in live_coverage: files inside the index could not hold were never
+        # compared (issue #65); a tar or 7z indexed before they were counted waits.
+        error = bool(r["error"] or (r["unstored"] or 0) > 0 or (r["unstored"] is None and r["kind"] != "zip"))
+        part_level = level_of(counts, members, 1 if error else 0)
+        if part_level == "similar" and counts["similar"]:
+            cov = live_coverage(conn, r["file_id"], threshold)
+            if cov["level"] != "similar" or unreviewed_similar(conn, cov["rows"], threshold):
+                part_level = None  # a similar photo nobody chose in Review (issue #66), or no longer on disk
         sets.setdefault(r["takeout_set"] or f"file:{r['file_id']}", []).append(
-            {**dict(r), "level": cov["level"], "members": cov["members"], "counts": cov["counts"],
-             "json_files": cov["json_files"], "error": cov["error"], "path": _join(r["root_path"], r["dir"], r["name"]),
-             "user": _join(r["user_path"], r["dir"], r["name"])})
+            {**{k: r[k] for k in ("file_id", "takeout_set", "size", "mtime_ns", "dir", "name", "disk", "root_path",
+                                  "user_path")},
+             "level": part_level, "members": members, "counts": counts, "error": error,
+             # Google's JSON files in a Takeout part are not counted (archive_index.not_counted)
+             "json_files": max(0, (r["entries"] or 0) - members) if r["takeout_set"] else 0,
+             "path": _join(r["root_path"], r["dir"], r["name"]), "user": _join(r["user_path"], r["dir"], r["name"])})
     out = []
     for parts in sets.values():
         # A Takeout is removed as a whole or not at all. A part that holds only

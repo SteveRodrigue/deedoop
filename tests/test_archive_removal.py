@@ -7,7 +7,7 @@ import time
 import pytest
 
 from deedoop import changes, db, queries
-from deedoop.archive_index import level_of
+from deedoop.archive_index import level_of, refresh_coverage
 from tests.conftest import scan, write
 from tests.test_archives import make_zip, sidecar
 from tests.test_changes import allow, run
@@ -176,6 +176,36 @@ def test_archive_removal_pages(unraid, conn, hoard):
         assert client.get("/archives/remove?level=similar").status_code == 200
 
 
+def test_removal_page_reads_the_saved_counts_not_every_member(unraid, conn, hoard, monkeypatch):
+    """Steve's "Remove them..." on 1.9M files: the page worked out every member
+    of every archive again (284 s cold on a 2M-file index) to list 3 archives
+    the Archives tab already knew. It now lists them from the saved counts;
+    each is checked member by member just before removal."""
+    import deedoop.archive_index as ai
+    from tests.test_web import make_client
+
+    real, read = ai.live_coverage, []
+    monkeypatch.setattr(ai, "live_coverage", lambda c, fid, t: read.append(fid) or real(c, fid, t))
+    sql: list[str] = []
+    conn.set_trace_callback(sql.append)
+    assert [p["name"] for p in changes.covered_archives(conn, "exact", None)] == [
+        "takeout-20240101T000000Z-001.zip", "takeout-20240101T000000Z-002.zip"]
+    assert len(changes.covered_archives(conn, "similar", 8)) == 3
+    conn.set_trace_callback(None)
+    assert read == []
+    assert not [q for q in sql if "container_id IN" in q]  # no archive's members were read
+    with make_client(unraid) as client:
+        r = client.get("/archives/remove")
+        assert "takeout-20240101T000000Z" in r.text and "1 more archive is" in " ".join(r.text.split())
+        assert "takeout-20240202T000000Z" in client.get("/archives/remove?level=similar").text
+    assert read == []
+    allow(conn)
+    aid = changes.create_archive_removal(conn, hoard, "quarantine", "exact", None)
+    assert read == []
+    assert run(unraid, aid)["done"] == 2
+    assert read  # the full check, just before removal
+
+
 def test_sc2_archives_outside_the_writable_folders_are_left_alone(unraid, conn, hoard, mounts):
     from tests.conftest import mountinfo
 
@@ -243,6 +273,7 @@ def test_a_zip_indexed_before_counts_its_repeated_names_before_removal(unraid, c
     scan(unraid)
     allow(conn)
     conn.execute("UPDATE archives SET unstored = NULL")  # as left by an older version
+    refresh_coverage(conn)  # ...which saved its counts without the repeated name
     rows = changes.covered_archives(conn, "exact", None)
     assert [r["name"] for r in rows] == ["dup.zip"]
     aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)

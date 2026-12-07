@@ -1292,8 +1292,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.get("/archives/remove", response_class=HTMLResponse)
     def archives_remove_page(request: Request, level: str = "", id: int = 0, error: str = ""):
-        """Confirm removing archives that are already fully on disk. Coverage is
-        worked out from the index now, not from the saved counts."""
+        """Confirm removing archives that are already fully on disk: the ones the
+        saved counts show (changes.covered_archives), checked in full just before
+        each is removed."""
         c = conn()
         try:
             s = db.get_settings(c)
@@ -1306,11 +1307,18 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             if level == "similar" and t is None:
                 level = "exact"
             rows = changes.covered_archives(c, level, t, ids)
-            others = [] if level == "similar" or t is None else \
-                [r for r in changes.covered_archives(c, "similar", t, ids) if r["level"] != "exact"]
+            if level == "similar" or t is None:
+                more_similar = 0
+            elif ids:
+                more_similar = len(_archive_sets(
+                    [r for r in changes.covered_archives(c, "similar", t, ids) if r["level"] != "exact"]))
+            else:
+                # The count the Archives tab shows: the similar photos of each are
+                # checked against Review on the other level's page, not here.
+                more_similar = sum(1 for e in queries.archive_list(c) if e["level"] == "similar")
             sets = _archive_sets(rows)
             return render(request, "archive_remove.html", sets=sets, level=level, levels=LEVELS, one=id,
-                          similar_on=t is not None, more_similar=len(_archive_sets(others)) if others else 0,
+                          similar_on=t is not None, more_similar=more_similar,
                           total=sum(e["size"] for e in sets), gate=changes.gate(c, cfg.mnt), modes=changes.MODES,
                           error=error, **job_view(c))
         finally:
