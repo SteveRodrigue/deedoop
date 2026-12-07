@@ -1250,7 +1250,7 @@ def _threshold(settings: dict) -> int | None:
 
 
 def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = None,
-                    track=None) -> None:
+                    track=None, cover=None) -> None:
     """Bring the groups and the archive coverage up to date with the files a
     change touched (removed, moved, linked or put back).
 
@@ -1263,7 +1263,9 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
 
     ``say(step=, done=, todo=, unit=)`` hears each step, for the job's status
     and log: this part once ran for hours with nothing to show for it.
-    ``track`` (totals.ChangeTotals) reads the groups about to be rebuilt."""
+    ``track`` (totals.ChangeTotals) reads the groups about to be rebuilt;
+    ``cover`` (archive_index.CoverageChange) moves the archives' coverage by
+    what changed instead of working out every member again."""
     from . import scanners
     from .archive_index import archives_sharing, refresh_coverage
     from .engine import rebuild_exact_groups, rebuild_image_groups
@@ -1310,7 +1312,13 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
     # A removed copy can be the one an archive counted on: its coverage is
     # worked out again, so the Archives tab never shows a stale 100%.
     say(step="archives sharing content")
-    archives = archives_sharing(conn, ids, progress=say) | (ids & {r[0] for r in conn.execute("SELECT file_id FROM archives")})
+    own = ids & {r[0] for r in conn.execute("SELECT file_id FROM archives")}
+    if cover is not None:
+        say(step="archive coverage")
+        cover.finish(conn, skip=own)
+        archives = own  # an archive removed or put back is worked out whole
+    else:
+        archives = archives_sharing(conn, ids, progress=say) | own
     if archives:
         say(step="archive coverage")
         refresh_coverage(conn, _threshold(s), only=archives, progress=say)
@@ -1327,6 +1335,23 @@ def _track(conn, ctx: RunContext, file_ids: set[int]):
     except sqlite3.Error:
         log.exception("change %s: could not read the files for the page totals", ctx.action_id)
         return None
+
+
+def _cover(conn, ctx: RunContext, file_ids: set[int]):
+    """Read the coverage of the archive members that share content with the
+    files this job will touch (archive_index.CoverageChange). None when that
+    fails: every archive sharing content is then worked out again."""
+    from . import totals
+    from .archive_index import CoverageChange
+
+    try:
+        ctx.status.set(step="reading archive coverage")
+        return CoverageChange(conn, totals._with_members(conn, set(file_ids)), _threshold(db.get_settings(conn)))
+    except sqlite3.Error:
+        log.exception("change %s: could not read the archives' coverage", ctx.action_id)
+        return None
+    finally:
+        ctx.status.set(step="")
 
 
 def _finish_totals(conn, ctx: RunContext, track, job_type: str) -> None:
@@ -1534,6 +1559,7 @@ def run_action(ctx: RunContext) -> dict:
         done = total - len(items)
         ctx.status.set(phase="changes", action=a["id"], todo=total, done=done, current="")
         track = _track(conn, ctx, {it["file_id"] for it in items})
+        cover = _cover(conn, ctx, {it["file_id"] for it in items})
         state = "done"
         w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
         paranoid = bool(db.get_settings(conn)["paranoid_checks"])
@@ -1578,7 +1604,7 @@ def run_action(ctx: RunContext) -> dict:
             raise
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "done"), say=ctx.status.set, track=track)
+            _refresh_groups(conn, _touched(conn, a["id"], "done"), say=ctx.status.set, track=track, cover=cover)
             _finish_totals(conn, ctx, track, "action")
             conn.execute("UPDATE actions SET finished_at = ? WHERE id = ?", (time.time(), a["id"]))
             counts = _finish(conn, a["id"], state)
@@ -1603,6 +1629,7 @@ def run_undo(ctx: RunContext) -> dict:
                              (a["id"],)).fetchall()
         ctx.status.set(phase="undo", action=a["id"], todo=len(items), done=0)
         track = _track(conn, ctx, {it["file_id"] for it in items})
+        cover = _cover(conn, ctx, {it["file_id"] for it in items})
         undone = failed = 0
         try:
             for n, it in enumerate(items, 1):
@@ -1631,7 +1658,7 @@ def run_undo(ctx: RunContext) -> dict:
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set, track=track)
+            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set, track=track, cover=cover)
             _finish_totals(conn, ctx, track, "undo")
             left = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done'",
                                 (a["id"],)).fetchone()[0]
