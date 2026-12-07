@@ -17,11 +17,17 @@ or when you empty the quarantine. Direct delete is opt-in and cannot be undone.
 Before touching a file deedoop checks, for every file:
 
 * the file is still the one in the index (size and modified time),
-* the copy you keep still exists, is a regular file, is not the same file
-  (a hardlink) and, for exact duplicates, still has the same content (both
-  are read again and hashed); for "same photo, other metadata" both images
-  are decoded and compared again,
+* the copy you keep still exists, is a regular file and is not the same file
+  (a hardlink),
 * a move's destination is still free.
+
+Before a step that cannot be undone (a direct delete, a hardlink, emptying
+the quarantine) the two copies are also read again: for exact duplicates both
+are hashed, for "same photo, other metadata" both images are decoded, for
+"same recording" both streams are hashed. A move to the quarantine skips that
+read, so it stays a rename (two 3 GB videos took a minute each to read again,
+found live 2026-12-06); the read happens when the quarantine is emptied, and a
+file whose kept copy no longer matches stays in the quarantine (``KEPT_BACK``).
 
 You can also mark every copy of a file for removal ("Mark all for removal" in
 Duplicates, "Remove both" in Review) when you want none of them. Those marks
@@ -49,7 +55,7 @@ from pathlib import Path
 import blake3
 
 from . import config, db, safepath, writable
-from .control import Control, Status, Stopped
+from .control import Control, Status, Stopped, fmt_bytes
 from .hashing import Expected, FileChanged, full_hash
 from .scanner import QUARANTINE_DIR
 
@@ -82,6 +88,10 @@ KEEPER_RULES = {
 # automatic purge leaves such a change alone until it is undone or emptied by
 # hand (issue #70).
 UNDO_FAILED = "undo failed: "
+# A quarantined file whose kept copy no longer matches when the quarantine is
+# emptied stays there with this note, out of the automatic purge, until you
+# undo the change (or the kept copy matches again and you empty it by hand).
+KEPT_BACK = "kept in quarantine: "
 
 
 class ChangeError(RuntimeError):
@@ -737,11 +747,11 @@ def enqueue_due_purges(conn: sqlite3.Connection, days: int) -> int:
            AND EXISTS (SELECT 1 FROM action_items i WHERE i.action_id = a.id AND i.status = 'done'
                        AND (i.quarantine != '' OR (a.kind = 'remove' AND i.dst_path != '')))
            AND NOT EXISTS (SELECT 1 FROM action_items i WHERE i.action_id = a.id AND i.status = 'done'
-                           AND substr(i.note, 1, ?) = ?)
+                           AND (substr(i.note, 1, ?) = ? OR substr(i.note, 1, ?) = ?))
            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.state IN ('queued', 'running')
                            AND j.type IN ('action', 'undo', 'purge')
                            AND json_extract(j.params, '$.action_id') = a.id)""",
-        (cutoff, len(UNDO_FAILED), UNDO_FAILED)).fetchall()
+        (cutoff, len(UNDO_FAILED), UNDO_FAILED, len(KEPT_BACK), KEPT_BACK)).fetchall()
     with db.Tx(conn):
         for r in due:
             _enqueue(conn, r["id"], "purge")
@@ -762,6 +772,8 @@ def _action_row(conn, r) -> dict:
     a["total"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ?", (a["id"],)).fetchone()[0]
     a["undo_failed"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done' "
                                     "AND substr(note, 1, ?) = ?", (a["id"], len(UNDO_FAILED), UNDO_FAILED)).fetchone()[0]
+    a["kept_back"] = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done' "
+                                  "AND substr(note, 1, ?) = ?", (a["id"], len(KEPT_BACK), KEPT_BACK)).fetchone()[0]
     a["done_bytes"] = conn.execute("SELECT COALESCE(SUM(size), 0) FROM action_items WHERE action_id = ? "
                                    "AND status IN ('done', 'purged')", (a["id"],)).fetchone()[0]
     has_done = conn.execute("SELECT 1 FROM action_items WHERE action_id = ? AND status IN ('done', 'running') LIMIT 1",
@@ -876,47 +888,89 @@ def _unlink(path: str, missing_ok: bool = False) -> None:
     _fs(safepath.unlink, path, missing_ok=missing_ok)
 
 
-def _hash_file(path: str, size: int, mtime_ns: int, checkpoint) -> bytes:
+def _hash_file(path: str, size: int, mtime_ns: int, checkpoint, on_bytes=None) -> bytes:
     try:
-        return full_hash(path, Expected(size, mtime_ns), checkpoint=checkpoint)
+        return full_hash(path, Expected(size, mtime_ns), checkpoint=checkpoint, on_bytes=on_bytes)
     except FileChanged:
         raise Skip("the file changed while it was being checked") from None
 
 
-def _verify_same(item: sqlite3.Row, ctl: Control) -> None:
+# Methods whose two copies are read again before a step that cannot be undone.
+# similar, media_similar: you looked at or listened to both copies in Review.
+CHECKED_METHODS = ("exact", "image", "media")
+PROGRESS_SECONDS = 1.0
+
+
+def _checking(status: Status | None, total: int) -> Callable[[int], None] | None:
+    """Bytes read while two copies are compared, shown as the job's step
+    (a pair of 3 GB videos takes minutes: never silent, see heartbeat.py)."""
+    if status is None:
+        return None
+    seen, last = [0], [0.0]
+
+    def on_bytes(n: int) -> None:
+        seen[0] += n
+        now = time.monotonic()
+        if now - last[0] >= PROGRESS_SECONDS or seen[0] >= total:
+            last[0] = now
+            status.set(step=f"reading both copies again: {fmt_bytes(seen[0])} of {fmt_bytes(total)}")
+
+    return on_bytes
+
+
+def _verify_same(item, ctl: Control, src: str | None = None, keep: str | None = None,
+                 keep_size: int | None = None, keep_mtime: int | None = None, status: Status | None = None) -> None:
+    """Read both copies again: they must still hold the same content.
+    ``src`` and ``keep`` default to the item's paths (the quarantine and the
+    kept copy's current place when the quarantine is emptied)."""
     method = item["method"]
-    if method == "exact":
-        a = _hash_file(item["src_path"], item["size"], item["mtime_ns"], ctl.checkpoint)
-        b = _hash_file(item["keep_path"], item["keep_size"], item["keep_mtime"], ctl.checkpoint)
-        if a != b:
-            raise Skip("the two copies are no longer identical")
-    elif method == "image":
-        from .imaging import NotAnImage, read_and_hash_image
-        from .scanner import ext_of
-
-        try:
-            ha = read_and_hash_image(item["src_path"], ext_of(item["src_path"]), Expected(item["size"], item["mtime_ns"]),
-                                     ctl.checkpoint)
-            hb = read_and_hash_image(item["keep_path"], ext_of(item["keep_path"]),
-                                     Expected(item["keep_size"], item["keep_mtime"]), ctl.checkpoint)
-        except (FileChanged, NotAnImage):
-            raise Skip("could not check the two photos again") from None
-        if not ha.get("img_exact") or ha.get("img_exact") != hb.get("img_exact"):
-            raise Skip("the two photos no longer have the same image data")
-    elif method == "media":
-        # Milestone 7: both files are read again and must still hold the same
-        # audio and video streams.
-        from .media_index import hash_one
-
-        ka, va = hash_one(item["src_path"], item["size"], item["mtime_ns"])
-        ctl.checkpoint()
-        kb, vb = hash_one(item["keep_path"], item["keep_size"], item["keep_mtime"])
-        if ka != "stream" or kb != "stream":
-            raise Skip("could not check the two recordings again")
-        if va != vb:
-            raise Skip("the two files no longer hold the same recording")
+    src = src or item["src_path"]
+    keep = keep or item["keep_path"]
+    keep_size = item["keep_size"] if keep_size is None else keep_size
+    keep_mtime = item["keep_mtime"] if keep_mtime is None else keep_mtime
+    try:
+        if method == "exact":
+            on_bytes = _checking(status, item["size"] + keep_size)
+            a = _hash_file(src, item["size"], item["mtime_ns"], ctl.checkpoint, on_bytes)
+            b = _hash_file(keep, keep_size, keep_mtime, ctl.checkpoint, on_bytes)
+            if a != b:
+                raise Skip("the two copies are no longer identical")
+        elif method == "image":
+            _verify_image(src, keep, item, keep_size, keep_mtime, ctl)
+        elif method == "media":
+            _verify_media(src, keep, item, keep_size, keep_mtime, ctl)
+    finally:
+        if status is not None and method == "exact":
+            status.set(step="")
     # similar, media_similar: you looked at or listened to both copies in Review;
-    # the checks above (unchanged, kept copy present) still apply.
+    # the checks before it (unchanged, kept copy present) still apply.
+
+
+def _verify_image(src: str, keep: str, item, keep_size: int, keep_mtime: int, ctl: Control) -> None:
+    from .imaging import NotAnImage, read_and_hash_image
+    from .scanner import ext_of
+
+    try:
+        ha = read_and_hash_image(src, ext_of(src), Expected(item["size"], item["mtime_ns"]), ctl.checkpoint)
+        hb = read_and_hash_image(keep, ext_of(keep), Expected(keep_size, keep_mtime), ctl.checkpoint)
+    except (FileChanged, NotAnImage):
+        raise Skip("could not check the two photos again") from None
+    if not ha.get("img_exact") or ha.get("img_exact") != hb.get("img_exact"):
+        raise Skip("the two photos no longer have the same image data")
+
+
+def _verify_media(src: str, keep: str, item, keep_size: int, keep_mtime: int, ctl: Control) -> None:
+    # Milestone 7: both files are read again and must still hold the same
+    # audio and video streams.
+    from .media_index import hash_one
+
+    ka, va = hash_one(src, item["size"], item["mtime_ns"])
+    ctl.checkpoint()
+    kb, vb = hash_one(keep, keep_size, keep_mtime)
+    if ka != "stream" or kb != "stream":
+        raise Skip("could not check the two recordings again")
+    if va != vb:
+        raise Skip("the two files no longer hold the same recording")
 
 
 def _writable(path: str, mnt: Path) -> None:
@@ -978,7 +1032,8 @@ def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control,
     return {"note": "", "made_dirs": made}
 
 
-def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | None = None) -> dict:
+def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | None = None,
+            status: Status | None = None) -> dict:
     src, keep = item["src_path"], item["keep_path"]
     if w is not None:  # issue #64: checked again, a change may have been queued since this one
         if item["file_id"] in w.kept:
@@ -1015,7 +1070,11 @@ def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | 
             raise Skip("on another disk: a hardlink needs both copies on the same disk")
         if not writable.current(mnt).same_folder(src, keep):
             raise Skip(SKIP_HARDLINK)
-    _verify_same(item, ctl)
+    if mode != "quarantine":
+        # A delete cannot be undone and a hardlink swaps the content: read both
+        # copies now. A quarantine move is a rename that Undo reverses; the read
+        # waits until the quarantine is emptied (see run_purge).
+        _verify_same(item, ctl, status=status)
     ctl.checkpoint()
     if mode == "delete":
         _unlink(src)
@@ -1433,7 +1492,7 @@ def run_action(ctx: RunContext) -> dict:
                     elif it["method"] in ARCHIVE_METHODS:
                         res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control, w)
                     else:
-                        res = _remove(it, a["mode"], ctx.mnt, ctx.control, w)
+                        res = _remove(it, a["mode"], ctx.mnt, ctx.control, w, ctx.status)
                     _record_done(conn, a, it, res.get("note", ""), res.get("made_dirs", []))
                 except Stopped:
                     # stopped before anything on disk changed (every checkpoint comes first)
@@ -1566,18 +1625,26 @@ def run_purge(ctx: RunContext) -> dict:
         a = conn.execute("SELECT * FROM actions WHERE id = ?", (ctx.action_id,)).fetchone()
         require_open(conn, ctx.mnt)
         reconcile(conn, a, ctx.mnt)  # an interrupted run's items first (issue #69)
-        items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done'",
+        items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done' ORDER BY seq",
                              (a["id"],)).fetchall()
-        purged = 0
+        purged = kept = 0
         roots = set()
-        for it in items:
+        ctx.status.set(phase="purge", action=a["id"], todo=len(items), done=0, current="")
+        for n, it in enumerate(items):
             ctx.control.checkpoint()
+            ctx.status.set(done=n)
             q = it["quarantine"] or (it["dst_path"] if a["kind"] == "remove" else "")
             if not q or f"/{QUARANTINE_DIR}/{a['id']}/" not in q:
                 continue
             _inside(q, ctx.mnt)
             if not writable.current(ctx.mnt).writable(q):
                 continue  # its folder is no longer writable: left for a later purge
+            ctx.status.set(current=it["src_user"] or it["src_path"])
+            if why := _still_kept_elsewhere(conn, a, it, q, ctx):
+                kept += 1
+                conn.execute("UPDATE action_items SET note = ? WHERE action_id = ? AND seq = ?",
+                             (KEPT_BACK + why, a["id"], it["seq"]))
+                continue
             try:
                 _unlink(q, missing_ok=True)
             except Skip:
@@ -1597,8 +1664,51 @@ def run_purge(ctx: RunContext) -> dict:
                 safepath.rmdir(r)
             except OSError:
                 pass
-        conn.execute("UPDATE actions SET purged_at = ? WHERE id = ?", (time.time(), a["id"]))
+        ctx.status.set(done=len(items), current="")
+        if not kept:  # a file kept back keeps the change's quarantine (and its Undo) open
+            conn.execute("UPDATE actions SET purged_at = ? WHERE id = ?", (time.time(), a["id"]))
         _finish(conn, a["id"])
-        return {"purged": purged}
+        return {"purged": purged, "kept": kept} if kept else {"purged": purged}
     finally:
         conn.close()
+
+
+def _still_kept_elsewhere(conn, a, it, q: str, ctx: RunContext) -> str:
+    """Before a quarantined copy is deleted for good: "" when the copy you
+    kept still holds the same content, else why it does not. The move to the
+    quarantine did not read the two files (it is a rename), so this is where
+    they are read again (rule SC2: never lose the last copy)."""
+    if a["kind"] != "remove" or a["mode"] != "quarantine" or it["keep_id"] is None:
+        return ""  # a plan's move, an archive, a hardlink (checked when linked) or no copy kept by your choice
+    if it["method"] not in CHECKED_METHODS:
+        return ""  # similar photos and recordings: you compared them yourself in Review
+    try:
+        _matches(q, it["size"], it["mtime_ns"])
+    except Skip as e:
+        return f"the file in the quarantine: {e}"
+    # The kept copy where it was, or where the index says it is now (Organize may have moved it).
+    places = [(it["keep_path"], it["keep_size"], it["keep_mtime"])]
+    r = conn.execute("SELECT r.path, f.dir, f.name, f.size, f.mtime_ns FROM files f JOIN roots r ON r.id = f.root_id "
+                     "WHERE f.id = ? AND f.state = 'present' AND f.container_id = 0", (it["keep_id"],)).fetchone()
+    if r is not None:
+        now = (_join(r["path"], r["dir"], r["name"]), r["size"], r["mtime_ns"])
+        if now != places[0]:
+            places.append(now)
+    why = ""
+    for path, size, mtime in places:
+        try:
+            ks = _matches(path, size, mtime)
+        except Skip as e:
+            why = f"the copy you kept: {e}"
+            continue
+        qs = os.lstat(q)
+        if (qs.st_dev, qs.st_ino) == (ks.st_dev, ks.st_ino):
+            return "it is the same file as the copy you kept"
+        try:
+            _verify_same(it, ctx.control, src=q, keep=path, keep_size=size, keep_mtime=mtime, status=ctx.status)
+            return ""
+        except Skip as e:
+            why = str(e)
+        except OSError as e:
+            why = f"could not read the two copies again: {e.strerror or e}"
+    return why

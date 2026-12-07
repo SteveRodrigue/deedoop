@@ -119,11 +119,91 @@ def test_every_file_is_checked_again(unraid, conn, dups):
     os.utime(forged, ns=(st.st_atime_ns, st.st_mtime_ns))  # same size and time, other content
     aid = changes.create_removal(conn, m, "quarantine")
     res = run(unraid, aid)
-    assert res.get("done", 0) == 0 and res["skipped"] == 3
-    notes = {i["note"] for i in changes.action_items(conn, aid)[0]}
-    assert notes == {"the file changed since the last scan", "the copy to keep: the file is no longer there",
-                     "the two copies are no longer identical"}
-    assert Path(forged).exists() and Path(changed).exists()
+    # The quarantine is a rename: the forged pair (same size and date) moves,
+    # and its content is checked when the quarantine is emptied (below).
+    assert res["done"] == 1 and res["skipped"] == 2
+    notes = {i["note"] for i in changes.action_items(conn, aid)[0] if i["status"] == "skipped"}
+    assert notes == {"the file changed since the last scan", "the copy to keep: the file is no longer there"}
+    assert Path(changed).exists() and not Path(forged).exists()
+    q = next(i["dst_path"] for i in changes.action_items(conn, aid)[0] if i["status"] == "done")
+
+    # Emptying the quarantine reads both copies: they differ, so the file is kept back.
+    assert run(unraid, aid, changes.run_purge) == {"purged": 0, "kept": 1}
+    assert Path(q).exists()
+    item = next(i for i in changes.action_items(conn, aid)[0] if i["status"] == "done")
+    assert item["note"] == changes.KEPT_BACK + "the two copies are no longer identical"
+    a = changes.get_action(conn, aid)
+    assert a["kept_back"] == 1 and a["purged_at"] is None and a["quarantined"] == 1
+    conn.execute("UPDATE actions SET finished_at = 0 WHERE id = ?", (aid,))
+    assert changes.enqueue_due_purges(conn, 30) == 0  # never emptied by itself
+    assert run(unraid, aid, changes.run_undo)["undone"] == 1
+    assert Path(forged).exists() and not Path(q).exists()
+
+
+def test_a_delete_reads_both_copies_first(unraid, conn, dups):
+    m = dups
+    allow(conn, allow_direct_delete=True)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    forged = m / "disk2/Photos/old/a copy.bin"
+    st = os.stat(forged)
+    write(forged, os.urandom(len(DATA)))
+    os.utime(forged, ns=(st.st_atime_ns, st.st_mtime_ns))  # same size and time, other content
+    aid = changes.create_removal(conn, m, "delete")
+    res = run(unraid, aid)
+    assert res.get("done", 0) == 0 and res["skipped"] == 1
+    assert changes.action_items(conn, aid)[0][0]["note"] == "the two copies are no longer identical"
+    assert forged.exists()
+
+
+def test_quarantine_moves_without_reading_the_files(unraid, conn, dups, monkeypatch):
+    """Steve's 3.1 GB videos took about a minute each: both copies were read
+    again before the rename. The move reads nothing; emptying the quarantine
+    reads both, shows how far it got, then deletes."""
+    m = dups
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "quarantine")
+
+    def no_reading(*a, **kw):
+        raise AssertionError("a quarantine move must not read the file")
+
+    monkeypatch.setattr(changes, "full_hash", no_reading)
+    assert run(unraid, aid)["done"] == 1
+    q = m / f"disk2/Photos/.deedoop-quarantine/{aid}/old/a copy.bin"
+    assert q.read_bytes() == DATA
+    monkeypatch.undo()
+
+    steps = []
+    status = Status()
+    real_set = status.set
+
+    def spy(**kw):
+        if kw.get("step"):
+            steps.append(kw["step"])
+        real_set(**kw)
+
+    status.set = spy
+    assert changes.run_purge(changes.RunContext(unraid.db_path, m, aid, Control(), status)) == {"purged": 1}
+    assert not q.exists() and (m / "disk1/Photos/keep/a.bin").read_bytes() == DATA
+    assert steps and steps[-1].startswith("reading both copies again: 600.0 KB of 600.0 KB")
+
+
+def test_emptying_finds_a_kept_copy_that_organize_moved(unraid, conn, dups):
+    m = dups
+    allow(conn)
+    keep = fid(conn, "a.bin")
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, keep)
+    aid = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid)
+    new = m / "disk1/Photos/sorted/a.bin"
+    new.parent.mkdir(parents=True)
+    os.rename(m / "disk1/Photos/keep/a.bin", new)
+    changes._index_moved(conn, keep, str(new))
+    assert run(unraid, aid, changes.run_purge) == {"purged": 1}
+    assert new.read_bytes() == DATA
 
 
 def test_hardlink_and_direct_delete(unraid, conn, dups):
