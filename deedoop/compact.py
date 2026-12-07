@@ -53,16 +53,51 @@ def stats(conn: sqlite3.Connection) -> dict:
             "auto_vacuum": conn.execute("PRAGMA auto_vacuum").fetchone()[0]}
 
 
+# Scattered pages: found on a 2M-file index on a slow disk (2026-12-07), reading
+# the whole media table took 114 s with its pages spread over the file by years
+# of scans, 6 s after a VACUUM put them back in order. A disk reads pages that
+# follow each other in one go and pays a seek for every jump. So when the
+# leaves of the big tables and indexes have mostly come apart, the quiet-time
+# compaction rewrites the whole index in order (a full VACUUM) once more.
+DEFRAG_BELOW = 0.5           # share of leaf pages that follow the one before
+SAMPLE_LEAVES = 2000         # leaves read per table or index (from its start)
+DEFRAG_TREES = ("files", "files_root_state", "hashes", "hashes_kind_value", "groups", "group_members",
+                "media", "av")
+
+
+def in_order(conn: sqlite3.Connection) -> float | None:
+    """The share of sampled leaf pages of the big tables and indexes that sit
+    right after the one before them in the file (1.0 straight after a VACUUM).
+    None where SQLite was built without the dbstat table."""
+    follow = total = 0
+    for name in DEFRAG_TREES:
+        try:
+            pages = [r[0] for r in conn.execute(
+                "SELECT pageno FROM dbstat WHERE name = ? AND pagetype = 'leaf' LIMIT ?", (name, SAMPLE_LEAVES))]
+        except sqlite3.OperationalError:
+            return None  # no dbstat
+        follow += sum(1 for a, b in zip(pages, pages[1:], strict=False) if b == a + 1)
+        total += max(0, len(pages) - 1)
+    return follow / total if total >= 100 else 1.0  # a small index: nothing worth a rewrite
+
+
 def plan(st: dict, disk_free: int) -> tuple[str | None, str]:
-    """What to do: ``convert`` (the one full VACUUM), ``reclaim`` (incremental
-    steps) or None, with the reason, for the log."""
+    """What to do: ``convert`` (the one full VACUUM), ``defragment`` (another
+    full VACUUM, when ``st["order"]`` says the pages have come apart),
+    ``reclaim`` (incremental steps) or None, with the reason, for the log."""
     used = st["size"] - st["free"]
+    need = 2 * used + SPACE_MARGIN
     if st["auto_vacuum"] != 2:
-        need = 2 * used + SPACE_MARGIN
         if disk_free < need:
             return None, (f"needs {need / 1e9:.1f} GB free next to the index for its one full compaction, "
                           f"{disk_free / 1e9:.1f} GB free")
         return "convert", "one full compaction, then a little at a time"
+    order = st.get("order")
+    if order is not None and order < DEFRAG_BELOW:
+        if disk_free < need:
+            return None, (f"needs {need / 1e9:.1f} GB free next to the index to put its pages back in order, "
+                          f"{disk_free / 1e9:.1f} GB free")
+        return "defragment", f"only {order:.0%} of its pages are in order: rewriting it in order"
     if st["free"] >= MIN_FREE_BYTES and st["free"] >= MIN_FREE_SHARE * st["size"]:
         return "reclaim", f"{st['free'] / 1e9:.2f} GB free inside the index"
     return None, "nothing worth giving back"
@@ -139,17 +174,19 @@ class Compactor:
             self._conn = conn
         try:
             st = stats(conn)
+            if st["auto_vacuum"] == 2:
+                st["order"] = in_order(conn)
             what, why = plan(st, shutil.disk_usage(self.db_path.parent).free)
             if what is None:
                 return {"done": None, "why": why, **st}
             started = time.monotonic()
-            if what == "convert":
+            if what in ("convert", "defragment"):
                 log.warning("Compacting the index (%.1f GB, %.1f GB of it free space): %s. Pages keep working; "
                             "a scan or a saved form stops it, and it is tried again later.",
                             st["size"] / 1e9, st["free"] / 1e9, why)
             # One VACUUM can run for an hour on an array disk: say it is still at work.
             with heartbeat.ticking(log, "Compacting the index", detail=self._written):
-                ok = self._convert(conn) if what == "convert" else self._reclaim(conn)
+                ok = self._convert(conn) if what in ("convert", "defragment") else self._reclaim(conn)
                 self._fold_wal(conn)
             after = stats(conn)
             took = time.monotonic() - started
