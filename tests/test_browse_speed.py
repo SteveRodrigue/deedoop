@@ -3,7 +3,7 @@ at a time (found live: switching to Browse took seconds on ~2M files)."""
 
 import re
 
-from deedoop import db, queries
+from deedoop import db, queries, totals
 from tests.test_web import make_client
 
 
@@ -85,14 +85,29 @@ def test_music_lists_each_artist_once(conn):
     assert [(a["name"], a["tracks"]) for a in m["artists"]] == [("Lanterns", 4), ("Tidewater", 2)]
 
 
-def test_filter_lists_are_kept_until_a_scan_starts_or_ends(conn):
+def test_filter_lists_are_saved_by_jobs_and_only_read_by_the_page(unraid, conn, monkeypatch):
+    """Found live (0.40.2, ~1.9M files on an array disk): Browse worked out its
+    filter lists again after every restart, every scan and every five minutes
+    of one, reading the whole media and av tables (139 s from a cold simulated
+    array disk) while the page's own reads waited for the disk."""
     r = _root(conn, "disk1")
     conn.execute("INSERT INTO media(file_id, camera, extracted_at) VALUES (?, 'Pixel 7', 0)", (_file(conn, r, "", "a"),))
-    assert queries.facets(conn)["cameras"] == ["Pixel 7"]
-    conn.execute("INSERT INTO media(file_id, camera, extracted_at) VALUES (?, 'EOS R6', 0)", (_file(conn, r, "", "b"),))
-    assert queries.facets(conn)["cameras"] == ["Pixel 7"]          # kept
-    db.enqueue_job(conn, "scan")
-    assert sorted(queries.facets(conn)["cameras"]) == ["EOS R6", "Pixel 7"]
+
+    def counted(*_a, **_k):
+        raise AssertionError("Browse read the whole media table on a page load")
+
+    real = queries.facets
+    monkeypatch.setattr(queries, "facets", counted)
+    with make_client(unraid) as client:
+        page = client.get("/browse?loc=share:Photos").text
+        assert ">Pixel 7</option>" not in page and "fill in at the end of the next scan" in page
+        assert client.get("/browse/facets?loc=share:Photos").status_code == 404   # no page counts them
+        monkeypatch.setattr(queries, "facets", real)
+        totals.refresh(conn, "scan", None, ["facets"])                           # what a job does at its end
+        monkeypatch.setattr(queries, "facets", counted)
+        page = client.get("/browse?loc=share:Photos").text
+        assert ">Pixel 7</option>" in page and "fill in at the end" not in page
+    assert "facets" in totals.COMPUTES
 
 
 def test_browse_shows_the_page_first_and_fetches_the_rest(unraid):
@@ -106,7 +121,6 @@ def test_browse_shows_the_page_first_and_fetches_the_rest(unraid):
         page = client.get("/browse?loc=share:Photos&dir=2019").text
         assert "IMG_0000.jpg" in page and "IMG_0099.jpg" in page and "IMG_0100.jpg" not in page
         assert "130 files in this folder" in page
-        assert 'hx-get="/browse/facets?' in page and ">Pixel 7</option>" not in page   # filter lists come after
         more = re.search(r'hx-get="(/browse/more\?[^"]+)"', page).group(1).replace("&amp;", "&")
         rest = client.get(more).text
         assert "IMG_0100.jpg" in rest and "IMG_0129.jpg" in rest and "IMG_0099.jpg" not in rest
@@ -114,8 +128,121 @@ def test_browse_shows_the_page_first_and_fetches_the_rest(unraid):
         # without JavaScript the same link opens the next page on its own
         alone = client.get(more.replace("/browse/more", "/browse")).text
         assert "IMG_0100.jpg" in alone and "Back to the first files" in alone
-        assert ">Pixel 7</option>" in client.get("/browse/facets?loc=share:Photos").text
         search = client.get("/browse?loc=share:Photos&dir=2019&q=IMG").text
         assert 'hx-get="/browse/count?' in search
         assert "130 files match" in client.get("/browse/count?loc=share:Photos&dir=2019&q=IMG").text
         assert client.get("/browse/more?after_dir=" + "x" * 5000).status_code == 422   # SC7: bounded
+
+
+def _plans(conn, run) -> list[str]:
+    sqls = []
+    conn.set_trace_callback(sqls.append)
+    try:
+        run()
+    finally:
+        conn.set_trace_callback(None)
+    return [" | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + s))
+            for s in sqls if "FROM files f" in s]
+
+
+def test_a_name_search_at_the_top_tests_names_in_the_index(conn):
+    """A name search from the top of a share read every file's row through
+    files_root_state to count the matches (316 s from a cold simulated array
+    disk on 2M files). On the (root_id, dir, name) index SQLite tests the name
+    first and reads a row only when it matches: a fifth of the reads."""
+    r = _root(conn, "disk1")
+    for i in range(30):
+        _file(conn, r, f"d{i % 3}", f"n{i}")
+    flt = queries.BrowseFilter(loc="share:Photos", q="n1")
+    assert queries.browse_count(conn, flt) == (11, False)
+    for plan in _plans(conn, lambda: (queries.browse(conn, flt), queries.browse_count(conn, flt))):
+        assert "sqlite_autoindex_files_1 (root_id=? AND dir>?)" in plan and "files_root_state" not in plan, plan
+    # Without a name, files_root_state answers a count from the index alone.
+    (plan,) = _plans(conn, lambda: queries.browse_count(conn, queries.BrowseFilter(loc="share:Photos", dups=True)))
+    assert "COVERING INDEX files_root_state" in plan, plan
+
+
+def test_duplicates_only_skips_rows_from_the_index(conn):
+    """EXISTS was tested after reading each file's row: a disk with few
+    duplicates had every row read for one page (13 times the disk reads)."""
+    r = _root(conn, "disk1")
+    ids = [_file(conn, r, "d", f"n{i:02}") for i in range(20)]
+    conn.execute("INSERT INTO groups(id, method, key, size, file_count, copies, wasted, category, built_at) "
+                 "VALUES (1, 'exact', 'k', 1, 2, 2, 1, 'image', 0)")
+    for fid in ids[3:5]:
+        conn.execute("INSERT INTO group_members(group_id, file_id) VALUES (1, ?)", (fid,))
+    flt = queries.BrowseFilter(loc="share:Photos", dups=True)
+    assert [f["name"] for f in queries.browse(conn, flt)["files"]] == ["n03", "n04"]
+    (plan,) = _plans(conn, lambda: queries.browse(conn, flt))
+    assert "group_members_file FOR IN-OPERATOR" in plan, plan
+
+
+def test_a_year_page_finds_its_files_from_the_indexes_first(conn):
+    """A year or camera page sorted every file's full row by date: it read the
+    whole share from the disk (467 s cold on a simulated array disk). Now the
+    page's ids come from the indexes, then only those rows are read."""
+    r = _root(conn, "disk1")
+    for i in range(7):
+        fid = _file(conn, r, f"d{i % 2}", f"n{i}")
+        conn.execute("INSERT INTO media(file_id, taken_at, camera, extracted_at) VALUES (?, ?, 'Pixel 7', 0)",
+                     (fid, f"2019-01-0{7 - i} 10:00:00" if i != 3 else "2018-05-05 10:00:00"))
+    flt = queries.BrowseFilter(loc="share:Photos", year="2019", per_page=4)
+    first = queries.browse(conn, flt)
+    assert [f["name"] for f in first["files"]] == ["n6", "n5", "n4", "n2"] and first["next"] == {"skip": 4}
+    rest = queries.browse(conn, flt, None, 4)
+    assert [f["name"] for f in rest["files"]] == ["n1", "n0"] and rest["next"] is None
+    by_camera = queries.browse(conn, queries.BrowseFilter(loc="share:Photos", camera="Pixel 7"))
+    assert [f["name"] for f in by_camera["files"]][:2] == ["n3", "n6"]       # oldest first
+    ids_plan = _plans(conn, lambda: queries.browse(conn, flt))[0]
+    assert "COVERING INDEX files_root_state" in ids_plan, ids_plan
+
+
+def test_thumbnails_are_made_two_at_a_time_without_holding_page_threads(unraid, conn, monkeypatch):
+    """A list of 100 photos asked for 100 thumbnails at once: 40 threads read
+    the array disk together and the next folder opened waited 12 s behind
+    them on a simulated array disk. Thumbnails now wait for one of two slots
+    without a thread, so pages are answered meanwhile."""
+    import threading
+    import time
+
+    from deedoop.web import app as app_mod
+    from tests.conftest import scan
+    from tests.test_images import jpeg, photo
+    from tests.test_scan_feedback import write
+
+    for i in range(6):
+        write(unraid.mnt / f"disk1/Photos/p{i}.jpg", jpeg(photo(i + 1)))
+    db.set_settings(conn, {"shares": ["Photos"]})
+    scan(unraid)
+    ids = [r[0] for r in conn.execute("SELECT id FROM files WHERE ext = 'jpg' ORDER BY name")]
+    real, lock, now, most = app_mod.make_thumbnail, threading.Lock(), [0], [0]
+    release = threading.Event()
+
+    def slow(*a, **k):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        release.wait(5)
+        try:
+            return real(*a, **k)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(app_mod, "make_thumbnail", slow)
+    with make_client(unraid) as client:
+        got: dict[int, int] = {}
+        threads = [threading.Thread(target=lambda f=f: got.__setitem__(f, client.get(f"/thumb/{f}").status_code))
+                   for f in ids]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + 5
+        while now[0] < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)
+        assert now[0] == 2                                                   # two made, four waiting
+        assert client.get("/browse?loc=share:Photos").status_code == 200     # pages still answer
+        release.set()
+        for t in threads:
+            t.join(10)
+    assert most[0] == 2 and set(got.values()) == {200}

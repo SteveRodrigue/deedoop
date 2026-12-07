@@ -513,13 +513,20 @@ def loc_roots(conn: sqlite3.Connection, loc: str) -> tuple[list[int], str]:
     return [r["id"] for r in rows], (rows[0]["user_path"] if rows else "")
 
 
-def _subtree(d: str) -> tuple[str, list]:
+def _subtree(d: str, by_name: bool = False) -> tuple[str, list]:
     """SQL matching ``f.dir`` equal to ``d`` or below it, as one range of the
     files index: ``d`` up to ``d0`` ('0' sorts right after '/'), so SQLite reads
     only that part. Sibling folders such as ``d 2`` sort inside the range too
-    and the last test drops them."""
+    and the last test drops them.
+
+    ``by_name``: a name search. At the top of a share the range is then every
+    folder: it still names ``dir``, so SQLite walks the (root_id, dir, name)
+    index and tests the name there, reading a file's row only when its name
+    matches (a fifth of the disk reads of files_root_state, which reads every
+    row). Without a name to test, files_root_state is the cheaper walk: it
+    holds the state, so it answers the other filters' counts on its own."""
     if not d:
-        return "1", []
+        return ("f.dir >= ?", [""]) if by_name else ("1", [])
     return "(f.dir >= ? AND f.dir < ? AND (f.dir = ? OR f.dir >= ?))", [d, d + "0", d, d + "/"]
 
 
@@ -542,7 +549,7 @@ FILE_COLUMNS = """
 def _flat_where(flt: BrowseFilter, roots: list[int]) -> tuple[list[str], list]:
     """Filters over a folder and everything below it (the search view)."""
     rmarks = ",".join("?" * len(roots))
-    sub, sargs = _subtree(flt.dir)
+    sub, sargs = _subtree(flt.dir, by_name=bool(flt.q))
     where, args = [f"f.root_id IN ({rmarks})", LOOSE, sub], roots + sargs
     w, a = _filters(flt)
     return where + w, args + a
@@ -578,7 +585,10 @@ def _filters(flt: BrowseFilter) -> tuple[list[str], list]:
     if flt.no_date:
         where.append("md.file_id IS NOT NULL AND md.taken_at IS NULL")
     if flt.dups:
-        where.append("EXISTS (SELECT 1 FROM group_members gm WHERE gm.file_id = f.id)")
+        # IN, not EXISTS: SQLite tests IN on group_members_file before it reads
+        # the file's row, so a disk with few duplicates costs an index walk
+        # instead of reading every row (13 times fewer disk reads on 2M files).
+        where.append("f.id IN (SELECT file_id FROM group_members)")
     if flt.artist:
         where.append("(av.artist = ? OR av.album_artist = ?)")
         args += [flt.artist, flt.artist]
@@ -687,7 +697,7 @@ def _place(flt: BrowseFilter) -> tuple[list[str], list]:
     folder and everything below it."""
     if not flt.flat:
         return ["f.dir = ?"], [flt.dir]
-    sub, sargs = _subtree(flt.dir)
+    sub, sargs = _subtree(flt.dir, by_name=bool(flt.q))
     w, a = _filters(flt)
     return [sub] + w, sargs + a
 
@@ -705,7 +715,8 @@ def browse(conn: sqlite3.Connection, flt: BrowseFilter, after: Cursor | None = N
     index and the pages merge here, so the first page of a million-file share
     costs as much as the first page of a small one. ``next`` holds the query
     values of the following page, or None on the last one. Sorting by date
-    (a year or camera filter) has no such index, so it skips ``skip`` rows."""
+    (a year or camera filter; photos taken the same second in index order)
+    has no such index, so it skips ``skip`` rows."""
     roots, base = loc_roots(conn, flt.loc)
     if not roots:
         return {"subdirs": [], "files": [], "base": "", "next": None}
@@ -721,12 +732,20 @@ def browse(conn: sqlite3.Connection, flt: BrowseFilter, after: Cursor | None = N
     if _by_date(flt):
         rmarks = ",".join("?" * len(roots))
         w = " AND ".join([f"f.root_id IN ({rmarks})", LOOSE] + place)
-        rows = conn.execute(  # SC5: constants and ? marks only
-            f"SELECT {FILE_COLUMNS}, f.root_id {BROWSE_JOINS} WHERE {w} "
-            "ORDER BY md.taken_at IS NULL, md.taken_at, f.dir, f.name LIMIT ? OFFSET ?",
-            roots + pargs + [per + 1, max(skip, 0)]).fetchall()
-        nxt = {"skip": skip + per} if len(rows) > per else None
-        rows = rows[:per]
+        # First the page's file ids, from the indexes alone where they can
+        # (files_root_state holds a file's disk, state and id), then the rows
+        # of just those files. Sorting the full rows read every file of the
+        # share from the disk: minutes from a cold array disk for one page.
+        ids = [r[0] for r in conn.execute(  # SC5: constants and ? marks only
+            "SELECT f.id FROM files f LEFT JOIN media md ON md.file_id = f.id LEFT JOIN av ON av.file_id = f.id "
+            f"WHERE {w} ORDER BY md.taken_at IS NULL, md.taken_at, f.id LIMIT ? OFFSET ?",
+            roots + pargs + [per + 1, max(skip, 0)])]
+        nxt = {"skip": skip + per} if len(ids) > per else None
+        ids = ids[:per]
+        found = {r["id"]: r for r in conn.execute(  # SC5: constants and ? marks only
+            f"SELECT {FILE_COLUMNS}, f.root_id {BROWSE_JOINS} WHERE f.id IN ({','.join('?' * len(ids))})",
+            ids)} if ids else {}
+        rows = [found[i] for i in ids if i in found]
     else:
         rows = []
         for rid in roots:
@@ -780,22 +799,15 @@ def _file_view(r: sqlite3.Row) -> dict:
     }
 
 
-_FACETS: dict[str, tuple[tuple, float, dict]] = {}
-FACETS_SECONDS = 300.0
-
-
 def facets(conn: sqlite3.Connection) -> dict:
     """The choices of Browse's filter lists (years, cameras, artists, codecs).
 
-    Each list reads a whole table (a second or more on a big index), so the
-    result is kept until a scan starts or ends, and for five minutes at most
-    while one runs. Browse loads the lists after the page is shown."""
-    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
-    job = conn.execute("SELECT id, state FROM jobs WHERE type = 'scan' ORDER BY id DESC LIMIT 1").fetchone()
-    key = tuple(job) if job else ()
-    hit = _FACETS.get(db_file)
-    if hit and hit[0] == key and time.monotonic() - hit[1] < FACETS_SECONDS:
-        return hit[2]
+    Each list reads a whole table: about two seconds on a 2M-file index in
+    memory, two minutes and more from a cold array disk. So a job works them
+    out at its end with the other page totals (totals.py) and Browse only
+    reads the saved lists. (Found live: Browse worked them out again after
+    every restart, every scan, and every five minutes while a scan ran, and
+    the page's other reads waited behind them for the disk.)"""
     years = [r[0] for r in conn.execute(
         "SELECT DISTINCT substr(taken_at, 1, 4) FROM media WHERE taken_at IS NOT NULL ORDER BY 1 DESC")]
     cameras = [r[0] for r in conn.execute(
@@ -806,9 +818,7 @@ def facets(conn: sqlite3.Connection) -> dict:
     codecs = [r[0] for r in conn.execute(
         "SELECT c FROM (SELECT vcodec AS c FROM av UNION ALL SELECT acodec FROM av) WHERE c IS NOT NULL "
         "GROUP BY c ORDER BY COUNT(*) DESC LIMIT 50")]
-    out = {"years": years, "cameras": cameras, "artists": artists, "codecs": codecs, "lengths": LENGTHS}
-    _FACETS[db_file] = (key, time.monotonic(), out)
-    return out
+    return {"years": years, "cameras": cameras, "artists": artists, "codecs": codecs}
 
 
 def file_detail(conn: sqlite3.Connection, file_id: int) -> dict | None:

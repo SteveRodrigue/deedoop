@@ -1,6 +1,6 @@
-{# Browse's filter lists. The page first shows each list with only the chosen
-   value, then htmx swaps in the full lists from /browse/facets. #}
-<span class="facets" id="facets"{% if not facets %} hx-get="/browse/facets?{{ listing }}" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
+{# Browse's filter lists, as the last job saved them (totals.py). Before any
+   job has saved them, each list holds only the chosen value. #}
+<span class="facets" id="facets">
     <select name="year">
       <option value="">Any year taken</option>
       {% for y in (facets.years if facets else ([flt.year] if flt.year else [])) %}<option {{ "selected" if flt.year == y }}>{{ y }}</option>{% endfor %}

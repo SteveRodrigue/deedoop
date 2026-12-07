@@ -75,9 +75,9 @@ def review(c: sqlite3.Connection) -> dict:
 
 # In the order they are worked out (the Dashboard's first).
 COMPUTES = {"dashboard": dashboard, "disks": disks, "method_counts": method_counts, "checks": checks,
-            "review": review}
+            "review": review, "facets": queries.facets}
 STEP_NAMES = {"dashboard": "dashboard numbers", "disks": "files per disk", "method_counts": "duplicate tabs",
-              "checks": "checks", "review": "Review counts"}
+              "checks": "checks", "review": "Review counts", "facets": "Browse filter lists"}
 
 
 @dataclass(frozen=True)
