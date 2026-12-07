@@ -72,7 +72,8 @@
   {% endif %}
   <div class="tile"><div class="label">Index size</div><div class="value">{{ stats.index_bytes | bytes }}</div>
     <div class="muted small">{% if numbers.ready %}{{ "{:,}".format(stats.full_hashed) }} files fully hashed{% else %}{{ counting(numbers) }}{% endif %}</div>
-    <div class="muted small" title="The index database plus the thumbnail cache and TLS files in /config">All appdata: {{ stats.appdata_bytes | bytes }}</div></div>
+    <div class="muted small" title="The index database plus the thumbnail cache and TLS files in /config">All appdata: {{ stats.appdata_bytes | bytes }}</div>
+    {% if ram %}<div class="muted small" title="DEEDOOP_INDEX_RAM: pages read the index from memory; a copy is saved to appdata after every job, while jobs run and when deedoop stops">Kept in RAM{% if ram.last_error %}; last save failed: {{ ram.last_error }}{% elif ram.last_saved %}, saved to appdata {{ ram.last_saved | time }}{% else %}, not saved to appdata yet{% endif %}</div>{% endif %}</div>
 </section>
 
 <div class="cols" id="dash-cols">

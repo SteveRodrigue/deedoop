@@ -1240,9 +1240,20 @@ class WebConn(sqlite3.Connection):
     """A connection to the web database (:func:`web`)."""
 
 
+WEB_HOME: Path | None = None
+"""Where the web database lives when the index does not live in /config
+(the index kept in RAM, ramindex.py): it stays on the disk, in appdata."""
+
+
+def set_web_home(folder: Path | None) -> None:
+    global WEB_HOME
+    WEB_HOME = Path(folder) if folder is not None else None
+
+
 def web_path(index_path: Path | str) -> Path:
     p = Path(index_path)
-    return p.with_name(f"{p.stem}-web{p.suffix}")
+    name = f"{p.stem}-web{p.suffix}"
+    return WEB_HOME / name if WEB_HOME is not None else p.with_name(name)
 
 
 def _index_path(conn: sqlite3.Connection) -> str:

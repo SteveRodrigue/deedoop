@@ -44,8 +44,23 @@ class AppConfig:
     thumb_cache_mb: int = 1024
     """The cache's size limit (``DEEDOOP_THUMB_CACHE_MB``); the oldest go first beyond it."""
 
+    index_ram: Path | None = None
+    """A folder in RAM for the index (``DEEDOOP_INDEX_RAM``, for example ``/ram``
+    mapped to the host's ``/tmp/deedoop``): see ramindex.py. The copy in
+    ``config_dir`` is then the saved one."""
+    index_save_minutes: int = 60
+    """While a job runs, the index kept in RAM is saved to appdata this often
+    (``DEEDOOP_INDEX_SAVE_MINUTES``); also after every job and at a stop."""
+
     @property
     def db_path(self) -> Path:
+        """The index the app works on: in RAM when ``index_ram`` is set."""
+        if self.index_ram is not None:
+            return self.index_ram / "deedoop.db"
+        return self.saved_db_path
+
+    @property
+    def saved_db_path(self) -> Path:
         return self.config_dir / "deedoop.db"
 
     @property
@@ -115,4 +130,17 @@ def load() -> AppConfig:
         thumbs=Path(env("THUMBS")) if env("THUMBS") else None,
         thumb_cache_mb=_int(env("THUMB_CACHE_MB"), 1024),
         tls_names=tuple(n.strip() for n in (env("TLS_NAMES") or "").split(",") if n.strip()),
+        index_ram=_ram_folder(env("INDEX_RAM"), config_dir, Path(env("MNT", "/mnt"))),
+        index_save_minutes=max(5, _int(env("INDEX_SAVE_MINUTES"), 60)),
     )
+
+
+def _ram_folder(raw: str | None, config_dir: Path, mnt: Path) -> Path | None:
+    """``DEEDOOP_INDEX_RAM``: an absolute folder that is neither appdata nor
+    under /mnt (SC2: deedoop writes nothing there outside safepath)."""
+    if not raw or not raw.strip():
+        return None
+    p = Path(raw.strip())
+    if not p.is_absolute() or p == config_dir or p == mnt or mnt in p.parents:
+        return None
+    return p
