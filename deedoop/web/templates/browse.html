@@ -15,7 +15,7 @@
       <option value="">All types</option>
       {% for c in categories %}<option value="{{ c }}" {{ "selected" if flt.kind == c }}>{{ c }}</option>{% endfor %}
     </select>
-    {# The filter lists read whole tables, so they arrive just after the page (/browse/facets). #}
+    {# The filter lists read whole tables, so jobs save them and the page reads them (totals.py). #}
     {% include "_browse_facets.html" %}
     {% if media_on and view != "music" and flt.album %}<input type="hidden" name="album" value="{{ flt.album }}">{% endif %}
     <label class="radio small"><input type="checkbox" name="no_gps" value="1" {{ "checked" if flt.no_gps }}> No GPS</label>
@@ -29,6 +29,7 @@
     <button>Apply</button>
     {% if flt.flat %}<a href="/browse?loc={{ loc | urlencode }}&dir={{ flt.dir | urlencode }}">Clear filters</a>{% endif %}
   </form>
+  {% if not facets %}<p class="small muted">The year, camera, artist and codec lists fill in at the end of the next scan, or with <a href="/setup#totals">Recount totals</a> in Setup.</p>{% endif %}
   <nav class="crumbs">
     <a href="/browse?loc={{ loc | urlencode }}{{ '&' ~ filters if filters }}">{{ res.base }}</a>
     {% for name, path in crumbs %}<span class="sep">/</span>

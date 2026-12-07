@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+import anyio
+import anyio.to_thread
 from fastapi import Depends, FastAPI, Form, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -907,8 +909,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     # Browse answers at once and fetches the rest as it is needed: the first
     # page of files comes with the page, the next ones a page at a time ("Show
-    # more"), and the file count and the filter lists right after the page is
-    # shown (each can read much of a big index).
+    # more"), and a search's file count right after the page is shown (it can
+    # read much of a big index). The filter lists are saved by jobs (totals.py).
 
     def browse_filter(c, bq: BrowseQuery) -> tuple[list[dict], str, queries.BrowseFilter]:
         locs = queries.locations(c)
@@ -949,9 +951,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # A folder's own count is one short range of the index; a search's comes later.
             count = queries.browse_count(c, flt) if not flt.flat and not music_view else None
             s = db.get_settings(c)
+            # The filter lists read whole tables: jobs save them (totals.py), the page only reads them.
+            facets = totals.read(c, "facets")
             return render(request, "browse.html", locs=locs, flt=flt, res=res, crumbs=crumbs,
                           categories=CATEGORIES, view=bq.view, filters=filters, listing=listing, loc=loc,
                           music=music, artist=bq.artist, count=count, continued=bool(after or skip),
+                          facets=facets.value if facets.ready else None,
                           media_on=bool(scanners.media_kinds(s)), audio_on=scanners.active(s, "audio"))
         finally:
             c.close()
@@ -982,17 +987,6 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         finally:
             c.close()
 
-    @app.get("/browse/facets", response_class=HTMLResponse)
-    def browse_facets(request: Request, bq: Annotated[BrowseQuery, Depends(browse_query)]):
-        c = conn()
-        try:
-            _locs, _loc, flt = browse_filter(c, bq)
-            s = db.get_settings(c)
-            return templates.TemplateResponse(request, "_browse_facets.html", {
-                "facets": queries.facets(c), "flt": flt, "view": bq.view, "media_on": bool(scanners.media_kinds(s))})
-        finally:
-            c.close()
-
     @app.get("/file/{file_id}", response_class=HTMLResponse)
     def file_page(request: Request, file_id: int):
         c = conn()
@@ -1006,47 +1000,75 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         finally:
             c.close()
 
-    @app.get("/thumb/{file_id}")
-    def thumb(file_id: int, s: int = 320):
-        size = 160 if s <= 160 else 320 if s <= 320 else 640
+    # Thumbnails are made at most two at a time, and a request waits for its
+    # turn without holding one of the threads that answer pages. A list of 100
+    # photos asked for 100 thumbnails at once: 40 threads read the array disk
+    # together, and the next folder you opened waited behind them (12 s on a
+    # simulated array disk, which made all 100 in 11 s anyway). A thumbnail
+    # whose page was left while it waited is not made at all.
+    thumb_slots = anyio.CapacityLimiter(2)
+
+    def thumb_row(file_id: int):
         c = conn()
         try:
             sql = (f"SELECT f.dir, f.name, f.ext, f.size, f.mtime_ns, r.path, {queries.CONTAINER_COLS} "  # noqa: S608
                    f"FROM files f JOIN roots r ON r.id = f.root_id {queries.CONTAINER_JOINS} WHERE f.id = ?")  # SC5: constants
-            r = c.execute(sql, (file_id,)).fetchone()
+            return c.execute(sql, (file_id,)).fetchone()
         finally:
             c.close()
+
+    def cached_thumb(dest: Path) -> bool:
+        if dest.exists():
+            _used(dest)
+            return True
+        return False
+
+    def make_thumb(file_id: int, r, dest: Path, size: int) -> Response | None:
+        """Make the thumbnail at ``dest``; a response when there is none to make."""
+        if dest.exists():  # another request made it while this one waited
+            return None
+        folder = dest.parent
+        for old in folder.glob(f"{file_id}-*.jpg"):  # the file changed since
+            old.unlink(missing_ok=True)
+        try:
+            if r["ext"] in av.VIDEO_EXTS:
+                still = video_still(file_id)
+                if still is None:
+                    return Response(status_code=404)
+                make_thumbnail(str(still), dest, size)
+            elif r["container_id"]:
+                archive = str(Path(r["path"]) / r["c1_dir"] / r["c1_name"])
+                with _open_regular(archive):  # checked, as /media does (issue #89)
+                    pass
+                member = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
+                make_thumbnail(io.BytesIO(read_member_bytes(archive, member)), dest, size)
+            else:
+                # As /media: never through a symlink swapped in after the
+                # scan, and only the file the scan saw (issue #89).
+                with _open_regular(str(Path(r["path"]) / r["dir"] / r["name"]), r["size"], r["mtime_ns"]) as f:
+                    make_thumbnail(f, dest, size)
+        except (NotAnImage, OSError, KeyError, zipfile.BadZipFile, StillFailed):
+            return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
+        return None
+
+    @app.get("/thumb/{file_id}")
+    async def thumb(request: Request, file_id: int, s: int = 320):
+        # Async only to wait for a slot without a thread: every file and
+        # database read runs in a thread (deedoop-event-loop: never SQLite here).
+        size = 160 if s <= 160 else 320 if s <= 320 else 640
+        r = await run_in_threadpool(thumb_row, file_id)
         if r is None or (r["ext"] not in THUMB_EXTS and r["ext"] not in av.VIDEO_EXTS):
             return Response(status_code=404)
         if not queries.can_thumb(r):
             return Response(PLACEHOLDER_SVG, media_type="image/svg+xml", headers={"Cache-Control": "max-age=300"})
-        folder = cfg.thumbs_dir / str(size) / f"{file_id % 256:02x}"
-        dest = folder / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
-        if not dest.exists():
-            for old in folder.glob(f"{file_id}-*.jpg"):  # the file changed since
-                old.unlink(missing_ok=True)
-            try:
-                if r["ext"] in av.VIDEO_EXTS:
-                    still = video_still(file_id)
-                    if still is None:
-                        return Response(status_code=404)
-                    make_thumbnail(str(still), dest, size)
-                elif r["container_id"]:
-                    archive = str(Path(r["path"]) / r["c1_dir"] / r["c1_name"])
-                    with _open_regular(archive):  # checked, as /media does (issue #89)
-                        pass
-                    member = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
-                    make_thumbnail(io.BytesIO(read_member_bytes(archive, member)), dest, size)
-                else:
-                    # As /media: never through a symlink swapped in after the
-                    # scan, and only the file the scan saw (issue #89).
-                    with _open_regular(str(Path(r["path"]) / r["dir"] / r["name"]), r["size"], r["mtime_ns"]) as f:
-                        make_thumbnail(f, dest, size)
-            except (NotAnImage, OSError, KeyError, zipfile.BadZipFile, StillFailed):
-                return Response(PLACEHOLDER_SVG, media_type="image/svg+xml",
-                                headers={"Cache-Control": "max-age=300"})
-        else:
-            _used(dest)
+        dest = cfg.thumbs_dir / str(size) / f"{file_id % 256:02x}" / f"{file_id}-{r['mtime_ns']}-{r['size']}.jpg"
+        if not await run_in_threadpool(cached_thumb, dest):
+            async with thumb_slots:
+                if await request.is_disconnected():
+                    return Response(status_code=204)  # the page was left: nobody waits for it
+                answer = await anyio.to_thread.run_sync(make_thumb, file_id, r, dest, size)
+            if answer is not None:
+                return answer
         return FileResponse(dest, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
     still_slots = threading.BoundedSemaphore(2)  # a folder of videos starts at most two ffmpeg runs at a time

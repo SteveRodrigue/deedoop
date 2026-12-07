@@ -220,6 +220,7 @@ def test_other_saves_confirm_too(unraid):
         assert "Match closeness set to 6" in r.text and 'data-toast="ok"' in r.text
         r = client.post("/marks/clear", data={"everything": "1"}, follow_redirects=True)
         assert "All marks cleared" in r.text
+        wait_idle(client)  # the recount the new closeness queued: a benchmark waits for no job to run
         r = client.post("/setup/benchmark", follow_redirects=True)
         assert "Benchmark started" in r.text
         wait_idle(client)
