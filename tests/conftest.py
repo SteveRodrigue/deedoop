@@ -78,7 +78,7 @@ def sign_in(client, cfg: AppConfig, password: str = TEST_PASSWORD) -> None:
     assert r.status_code == 303 and "error" not in r.headers["location"], r.headers.get("location")
     c = db.connect(cfg.db_path)
     try:
-        csrf = c.execute("SELECT csrf FROM sessions ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+        csrf = db.web(c).execute("SELECT csrf FROM sessions ORDER BY created_at DESC LIMIT 1").fetchone()[0]
     finally:
         c.close()
     client.headers["X-CSRF-Token"] = csrf

@@ -43,11 +43,13 @@ def _db_fingerprint(cfg) -> str:
     c = db.connect(cfg.db_path)
     try:
         h = hashlib.sha256()
-        for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
-            if name in VOLATILE:
-                continue
-            for row in c.execute(f"SELECT * FROM {name}"):  # noqa: S608 - table names from sqlite_master
-                h.update(repr(tuple(row)).encode())
+        # the index and the web database (accounts, settings): a GET writes neither
+        for conn in (c, db.web(c)):
+            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
+                if name in VOLATILE:
+                    continue
+                for row in conn.execute(f"SELECT * FROM {name}"):  # noqa: S608 - table names from sqlite_master
+                    h.update(repr(tuple(row)).encode())
         return h.hexdigest()
     finally:
         c.close()
@@ -171,7 +173,7 @@ def test_a1_foreign_forms_from_a_signed_out_address_cannot_flood_the_security_lo
                                ).status_code == 403
     c = db.connect(unraid.db_path)
     try:
-        n = c.execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0]
+        n = db.web(c).execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0]
     finally:
         c.close()
     assert n == security.LOG_SIGNED_OUT  # still refused every time, but logged only so often
@@ -179,7 +181,7 @@ def test_a1_foreign_forms_from_a_signed_out_address_cannot_flood_the_security_lo
         client.post("/setup/access", data={"public_view": "1"}, headers={"origin": "http://evil.example"})
     c = db.connect(unraid.db_path)
     try:
-        assert c.execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0] == n + 1
+        assert db.web(c).execute("SELECT COUNT(*) FROM security_log WHERE event = 'csrf'").fetchone()[0] == n + 1
     finally:
         c.close()
 
@@ -274,7 +276,7 @@ def test_session_cookie_flags_and_sign_out(unraid):
         assert "httponly" in cookie and "samesite=strict" in cookie and "path=/" in cookie
         token = client.cookies.get(auth.COOKIE)
         c = db.connect(unraid.db_path)
-        stored = c.execute("SELECT token_hash FROM sessions").fetchone()[0]
+        stored = db.web(c).execute("SELECT token_hash FROM sessions").fetchone()[0]
         c.close()
         assert token.encode() not in stored and stored == hashlib.sha256(token.encode()).digest()
         sign_in(client, unraid)
@@ -297,7 +299,7 @@ def test_wrong_password_is_throttled_per_address(conn):
         auth.authenticate(conn, "nobody", TEST_PASSWORD, "10.0.0.7")
     assert any(r["event"] == "locked" for r in auth.recent_events(conn))
     # The lockout doubles the second time.
-    conn.execute("UPDATE lockouts SET until = 0")
+    db.web(conn).execute("UPDATE lockouts SET until = 0")
     for _ in range(auth.IP_MAX_FAILURES):
         with pytest.raises(auth.AuthError):
             auth.authenticate(conn, "admin", "wrong password!", "10.0.0.5")
@@ -312,7 +314,7 @@ def test_account_slows_down_after_many_failures_from_many_addresses(conn):
             auth.authenticate(conn, "admin", "wrong password!", f"10.1.{i}.1")
     with pytest.raises(auth.AuthError, match="for this account"):
         auth.authenticate(conn, "admin", TEST_PASSWORD, "10.2.0.1")
-    conn.execute("UPDATE login_attempts SET at = at - ?", (auth.ACCOUNT_SLOW + 1,))
+    db.web(conn).execute("UPDATE login_attempts SET at = at - ?", (auth.ACCOUNT_SLOW + 1,))
     assert auth.authenticate(conn, "admin", TEST_PASSWORD, "10.2.0.1")  # one try a minute still works
 
 
@@ -322,7 +324,7 @@ def test_password_rules(conn):
             auth.check_new_password(bad, "admin")
     auth.check_new_password("correct horse battery staple", "admin")
     uid = auth.create_admin(conn, "admin", "correct horse battery staple")
-    row = conn.execute("SELECT pw_hash FROM users").fetchone()
+    row = db.web(conn).execute("SELECT pw_hash FROM users").fetchone()
     assert row["pw_hash"].startswith("$argon2id$") and "staple" not in row["pw_hash"]
     with pytest.raises(auth.AuthError, match="already exists"):
         auth.create_admin(conn, "second", "a different long passphrase")
@@ -335,10 +337,10 @@ def test_sessions_expire(conn):
     uid = auth.create_admin(conn, "admin", TEST_PASSWORD)
     token = auth.new_session(conn, uid, "1.2.3.4", "test")
     assert auth.load_session(conn, token).username == "admin"
-    conn.execute("UPDATE sessions SET last_seen = ?", (time.time() - auth.SESSION_IDLE - 1,))
+    db.web(conn).execute("UPDATE sessions SET last_seen = ?", (time.time() - auth.SESSION_IDLE - 1,))
     assert auth.load_session(conn, token) is None
     token = auth.new_session(conn, uid, "1.2.3.4", "test")
-    conn.execute("UPDATE sessions SET created_at = ?", (time.time() - auth.SESSION_MAX - 1,))
+    db.web(conn).execute("UPDATE sessions SET created_at = ?", (time.time() - auth.SESSION_MAX - 1,))
     assert auth.load_session(conn, token) is None
     assert auth.load_session(conn, "not a token") is None
 
@@ -364,7 +366,7 @@ def test_first_run_needs_the_setup_code_from_the_log(unraid, caplog):
                                             "password": TEST_PASSWORD, "password2": TEST_PASSWORD})
         assert r.status_code == 200 and "steve" in r.text  # signed in, on Setup
         c = db.connect(unraid.db_path)
-        assert c.execute("SELECT username FROM users").fetchall()[0][0] == "steve"
+        assert db.web(c).execute("SELECT username FROM users").fetchall()[0][0] == "steve"
         c.close()
         # A second admin cannot be created, even with a valid code or the old ticket.
         for data in ({"code": code}, {"ticket": ticket}):
@@ -387,7 +389,7 @@ def test_first_run_account_form_needs_a_ticket_from_a_right_code(unraid):
         r = client.post("/first-run", data={"ticket": old, **account}, follow_redirects=False)
         assert r.status_code == 303 and r.headers["location"].startswith("/login?error=")
         c = db.connect(unraid.db_path)
-        assert c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert db.web(c).execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
         c.close()
         r = client.post("/first-run", data={"ticket": new, **{**account, "password2": "different-" + TEST_PASSWORD}})
         assert "two passwords are different" in r.text and 'name="ticket"' in r.text  # stays on step 2
@@ -398,7 +400,7 @@ def test_first_run_account_form_needs_a_ticket_from_a_right_code(unraid):
 def test_dangerous_settings_ask_for_the_password_again(unraid):
     with make_client(unraid) as client:
         c = db.connect(unraid.db_path)
-        c.execute("UPDATE sessions SET auth_at = auth_at - ?", (auth.CONFIRM_WINDOW + 5,))
+        db.web(c).execute("UPDATE sessions SET auth_at = auth_at - ?", (auth.CONFIRM_WINDOW + 5,))
         c.close()
         r = client.post("/setup/changes", data={"allow_changes": "1"})
         assert "Enter your password to confirm" in r.text
@@ -972,3 +974,11 @@ def test_sc8_the_deedoop_itself_log_never_holds_a_setup_code(unraid):
     with make_client(unraid) as client:
         page = client.get("/log?job=-1").text
         assert "Compacting the index: still working" in page and "ABCD-EFGH" not in page and code not in page
+
+
+def test_sc1_the_get_check_also_watches_the_web_database(unraid):
+    """Settings and accounts moved to their own file (db.web): the GET check
+    must still see a write there."""
+    before = _db_fingerprint(unraid)
+    _set(unraid, min_size=4321)
+    assert _db_fingerprint(unraid) != before

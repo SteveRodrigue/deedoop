@@ -99,7 +99,7 @@ def reset_password(stdin: bool = False) -> int:
         except auth.AuthError as e:
             print(e, file=sys.stderr)
             return 1
-        conn.execute("DELETE FROM lockouts")
+        db.web(conn).execute("DELETE FROM lockouts")
         auth.event(conn, "password_reset", name, "console", "from the command line; all sessions ended")
         print(f"Password set for {name}. Every browser was signed out.")
         return 0

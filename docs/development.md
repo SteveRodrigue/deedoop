@@ -123,3 +123,13 @@ server and a stand-in scan in a cgroup that limits reads
 ## Screenshots
 
 `python scripts/screenshots.py` rebuilds the README screenshots in `docs/images` from a demo array (a fake `/mnt` scanned with the real engine, pages rendered by Chromium through Playwright). Playwright is only needed for this script. Any pull request that changes how the UI looks refreshes them.
+
+## Two database files
+
+`deedoop.db` is the index; `deedoop-web.db` (next to it) holds what the web
+pages write on every form or sign-in: `users`, `sessions`, `login_attempts`,
+`lockouts`, `security_log` and `settings` (`db.WEB_TABLES`). `db.web(conn)`
+gives the web connection that goes with an index connection (kept with it,
+also in the pool); `auth.py` and `db.get_settings`/`set_settings` use it.
+Never `ATTACH` the web file to a job's connection: `BEGIN IMMEDIATE` takes the
+write lock of every attached file, which is what this split avoids.

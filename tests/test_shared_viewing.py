@@ -38,11 +38,11 @@ def test_pool_never_hands_a_transaction_to_the_next_request(unraid):
     pool = db.Pool(unraid.db_path)
     c = pool.get()
     c.execute("BEGIN")
-    c.execute("INSERT INTO settings(key, value) VALUES ('x', '1')")
+    c.execute("INSERT INTO benchmarks(created_at, result) VALUES (0, 'x')")
     c.close()  # a page that failed half-way
     other = pool.get()
     assert other is not c and not other.in_transaction
-    assert other.execute("SELECT COUNT(*) FROM settings WHERE key = 'x'").fetchone()[0] == 0
+    assert other.execute("SELECT COUNT(*) FROM benchmarks WHERE result = 'x'").fetchone()[0] == 0
     other.close()
     pool.close()
 

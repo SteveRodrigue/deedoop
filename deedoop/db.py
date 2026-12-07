@@ -870,7 +870,20 @@ def set_patience(ms: int) -> None:
     BUSY_MS = int(ms)
 
 
-def connect(path: Path | str, factory: type[sqlite3.Connection] = sqlite3.Connection) -> sqlite3.Connection:
+class Conn(sqlite3.Connection):
+    """A connection to the index that can hand out its sibling connection to
+    the small web database (:func:`web`) and closes it with itself."""
+
+    side: sqlite3.Connection | None = None
+
+    def close(self) -> None:
+        if self.side is not None:
+            self.side.close()
+            self.side = None
+        super().close()
+
+
+def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=BUSY_MS / 1000, isolation_level=None, check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -885,6 +898,9 @@ def connect(path: Path | str, factory: type[sqlite3.Connection] = sqlite3.Connec
     conn.execute(f"PRAGMA wal_autocheckpoint={int(AUTOCHECKPOINT_PAGES)}")
     watch(conn)
     return conn
+
+
+_connect = connect  # web() opens its side connection with this even where a test replaces connect
 
 
 # -- what this process's connections are doing ------------------------------------------
@@ -927,12 +943,12 @@ def activity() -> dict[str, dict[str, float]]:
             "waits": {str(t): since for t, since in list(_waits.items())}}
 
 
-class _Pooled(sqlite3.Connection):
+class _Pooled(Conn):
     """A connection from a :class:`Pool`: ``close()`` hands it back instead."""
 
     pool: Pool | None = None
 
-    def close(self) -> None:
+    def close(self) -> None:  # the sibling web connection stays with it in the pool
         if self.pool is None or not self.pool._give_back(self):
             super().close()
 
@@ -1087,6 +1103,7 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
                 log.warning("Database version %d done in %.0f s", i, time.monotonic() - started)
         if version and version < len(MIGRATIONS):
             shrink_wal(conn, wait_ms=1000)
+        _move_to_web(conn, path, log)
         # The same planner statistics on every index, big or small (planner.py).
         from . import planner
 
@@ -1159,17 +1176,147 @@ class Tx:
         self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
 
 
+# -- the web database --------------------------------------------------------------
+#
+# Accounts, sessions, sign-in throttling, the security log and the settings live
+# in a small file of their own next to the index (deedoop-web.db). Found on a
+# cold array disk (2026-12-07): every form first writes the security log, and
+# while a scan's batch held the index's write lock for over a minute the form
+# failed with "database is locked". A write to this file never waits for the
+# index, and the index's jobs never lock it (they only read the settings).
+
+WEB_TABLES = ("users", "sessions", "login_attempts", "lockouts", "security_log", "settings")
+WEB_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS users (
+        id          INTEGER PRIMARY KEY,
+        username    TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        pw_hash     TEXT NOT NULL,            -- Argon2id, never the password
+        created_at  REAL NOT NULL,
+        pw_changed_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+        token_hash  BLOB PRIMARY KEY,         -- SHA-256 of the cookie value, never the value
+        user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        csrf        TEXT NOT NULL,
+        created_at  REAL NOT NULL,
+        last_seen   REAL NOT NULL,
+        auth_at     REAL NOT NULL,            -- last time the password was typed
+        ip          TEXT NOT NULL DEFAULT '',
+        user_agent  TEXT NOT NULL DEFAULT ''
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS login_attempts (
+        id          INTEGER PRIMARY KEY,
+        at          REAL NOT NULL,
+        ip          TEXT NOT NULL,
+        username    TEXT NOT NULL,
+        ok          INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS login_attempts_ip ON login_attempts(ip, at);
+    CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
+    CREATE TABLE IF NOT EXISTS lockouts (
+        ip          TEXT PRIMARY KEY,
+        until       REAL NOT NULL,
+        strikes     INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS security_log (
+        id          INTEGER PRIMARY KEY,
+        at          REAL NOT NULL,
+        event       TEXT NOT NULL,            -- signin, signin_failed, locked, signout, change, csrf, ...
+        username    TEXT NOT NULL DEFAULT '',
+        ip          TEXT NOT NULL DEFAULT '',
+        detail      TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS security_log_at ON security_log(at);
+    CREATE TABLE IF NOT EXISTS settings (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+    );
+"""
+_web_ready: set[str] = set()
+_web_lock = threading.Lock()
+
+
+class WebConn(sqlite3.Connection):
+    """A connection to the web database (:func:`web`)."""
+
+
+def web_path(index_path: Path | str) -> Path:
+    p = Path(index_path)
+    return p.with_name(f"{p.stem}-web{p.suffix}")
+
+
+def _index_path(conn: sqlite3.Connection) -> str:
+    return next(r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main")
+
+
+def web(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """The web database's connection that goes with this index connection
+    (opened once, then kept with it, in the pool too). Never in a transaction
+    of the index: its writes wait for nobody but other web writes."""
+    if isinstance(conn, WebConn):
+        return conn
+    side = getattr(conn, "side", None)
+    if side is not None:
+        return side
+    path = web_path(_index_path(conn))
+    side = _connect(path, factory=WebConn)
+    side.execute(f"PRAGMA busy_timeout={WEB_BUSY_MS}")
+    key = str(path)
+    if key not in _web_ready:
+        with _web_lock:
+            if key not in _web_ready:
+                side.executescript(WEB_SCHEMA)
+                _web_ready.add(key)
+    try:
+        conn.side = side  # type: ignore[attr-defined]
+    except AttributeError:  # a plain sqlite3 connection (tests): opened again next time
+        pass
+    return side
+
+
+WEB_BUSY_MS = 30_000  # only other web writes, a few milliseconds each
+
+
+def _move_to_web(conn: sqlite3.Connection, path: Path | str, log: logging.Logger) -> None:
+    """Move the accounts, sessions, throttling, security log and settings out
+    of an index made before 0.42 into the web database, once."""
+    there = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+    moving = [t for t in WEB_TABLES if t in there]
+    side = web(conn)
+    if not moving:
+        return
+    log.warning("Moving accounts, sessions and settings to %s", web_path(path).name)
+    conn.execute("ATTACH DATABASE ? AS w", (str(web_path(path)),))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for t in moving:
+                cols = ", ".join(f'"{r[1]}"' for r in conn.execute(f"PRAGMA main.table_info({t})"))
+                conn.execute(f"INSERT OR IGNORE INTO w.{t}({cols}) SELECT {cols} FROM main.{t}")  # noqa: S608 - fixed names
+            for t in ("sessions", *[t for t in moving if t != "sessions"]):  # sessions refer to users
+                if t in moving:
+                    conn.execute(f"DROP TABLE main.{t}")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute("DETACH DATABASE w")
+    side.execute("PRAGMA optimize")
+
+
 # -- settings -----------------------------------------------------------------
 
 
 def get_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     out = dict(DEFAULT_SETTINGS)
-    for row in conn.execute("SELECT key, value FROM settings"):
+    for row in web(conn).execute("SELECT key, value FROM settings"):
         out[row["key"]] = json.loads(row["value"])
     return out
 
 
 def set_settings(conn: sqlite3.Connection, values: dict[str, Any]) -> None:
+    conn = web(conn)
     with Tx(conn):
         for k, v in values.items():
             if k not in DEFAULT_SETTINGS:
