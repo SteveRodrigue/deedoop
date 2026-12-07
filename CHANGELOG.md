@@ -11,6 +11,30 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.41.0] - 2026-12-07
+
+"Remove them…" on the Archives tab opens at once, even on a big array. ([#120](https://github.com/SteveRodrigue/deedoop/pull/120))
+
+Moving duplicates to the quarantine is instant again: big files are no longer read twice before the move. ([#119](https://github.com/SteveRodrigue/deedoop/pull/119))
+
+### Added
+
+- **Paranoid mode** in Setup, Changes (off by default): reads both copies again before a delete, a hardlink or emptying the quarantine, and shows how much has been read.
+
+### Changed
+
+- A file the scan hashed and that has not changed since (size and date) is trusted: moving it to the quarantine is a rename on the same disk and reads nothing (it used to read both copies, about 6 GB per pair of 3 GB videos). Deletes and hardlinks no longer read both copies either, unless paranoid mode is on.
+- Before the quarantine is emptied, the kept copy is checked again (still there and unchanged, or moved by Organize). A quarantined file whose kept copy fails that check is kept back with the reason, marked **kept back** on the Changes screen; the change is no longer emptied automatically and **Undo** puts the file back.
+- Emptying the quarantine shows its progress on the status bar.
+
+### Fixed
+
+- The archive removal page worked out every file inside every archive again
+  before listing the few already on your disks, which on two million files
+  could take minutes and kept the page from loading. It now lists the archives
+  the Archives tab already shows from the counts saved after each scan; every
+  file inside is still checked on disk just before each archive is removed.
+
 ## [0.40.2] - 2026-12-06
 
 The Setup page opens at once again on a big index. ([#118](https://github.com/SteveRodrigue/deedoop/pull/118))
