@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.41.6] - 2026-12-07
+
+When nothing runs, deedoop puts the index's pages back in order once they have come apart, so pages read the disk in one go instead of seeking for every page. ([#126](https://github.com/SteveRodrigue/deedoop/pull/126))
+
+### Changed
+
+- The quiet-time compaction now also checks how scattered the index is (the share of pages of the big tables that follow each other in the file, from a small sample). Below half, it rewrites the index in order with a full VACUUM, under the same rules as before: only after 10 quiet minutes, at idle disk priority, with enough free space next to the index, and any job or saved form stops it. On a 2M-file index on a slow disk, reading the files per disk went from 86 s to 2.8 s and the photo details from 55 s to 1.8 s.
+
 ## [0.41.5] - 2026-12-07
 
 Forms no longer fail with "database is locked" while a scan writes: the account, sessions, security log and settings have a small database of their own. ([#125](https://github.com/SteveRodrigue/deedoop/pull/125))
