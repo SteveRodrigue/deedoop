@@ -94,9 +94,23 @@ in memory, and pages read it with `totals.read(conn, key)` and show
 small live query that reads only what the click touches (the marked total reads
 the `marks` table alone, with each mark's size kept there), or a saved total
 that the click adjusts by what it changed (`totals.review_change` around a
-Review decision reads only the copies of the two files and their pairs). Check the plan of every new query with `EXPLAIN QUERY
-PLAN`: without `ANALYZE`, SQLite often starts from `files_size` and reads
-every file (`CROSS JOIN` or `INDEXED BY` fix the order).
+Review decision reads only the copies of the two files and their pairs).
+
+`tests/test_query_plans.py` enforces this: it loads every page and runs the
+main buttons on a 15k-file and a 60k-file synthetic index
+(`tests/bigindex.py`), counts SQLite's own steps for each request, and fails
+when a request does clearly more work on the bigger index, or walks a whole big
+table. Add new pages and buttons to its list. Requests still known to grow are
+in `KNOWN_SLOW` with the reason; that list only shrinks.
+
+SQLite plans with fixed statistics for the small tables (`planner.py`, written
+at every start): it knows `marks`, `archives` or `jobs` are small and starts
+its joins there. The big tables keep SQLite's default assumption of about a
+million rows, which the queries on them were tuned for. Nothing runs
+`ANALYZE`. A new table goes in `planner.STATS` (small) or
+`planner.DEFAULT_SIZED` (as big as the index). Still check the plan of every
+new query with `EXPLAIN QUERY PLAN`: `CROSS JOIN` or `INDEXED BY` fix an order
+the planner gets wrong.
 
 Pages get their connection from the app's `db.Pool` (`conn()` in `web/app.py`),
 never from `db.connect`: with the index on a busy array disk, opening a

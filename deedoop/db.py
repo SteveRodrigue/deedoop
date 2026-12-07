@@ -1080,6 +1080,10 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
                 log.warning("Database version %d done in %.0f s", i, time.monotonic() - started)
         if version and version < len(MIGRATIONS):
             shrink_wal(conn, wait_ms=1000)
+        # The same planner statistics on every index, big or small (planner.py).
+        from . import planner
+
+        planner.install(conn)
     finally:
         conn.close()
         PROGRESS.reset()
