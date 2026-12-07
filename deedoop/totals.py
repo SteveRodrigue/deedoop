@@ -21,6 +21,7 @@ import contextlib
 import json
 import sqlite3
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,8 +57,18 @@ def checks(c: sqlite3.Connection) -> dict:
 
 
 def method_counts(c: sqlite3.Connection) -> dict:
-    return {m: list(c.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? "
-                              "AND wasted > 0", (m,)).fetchone()) for m in queries.METHODS}
+    """Groups and wasted space of each method, and of each category of each
+    method (the Duplicates category filter)."""
+    out: dict = {m: list(c.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? "
+                                   "AND wasted > 0", (m,)).fetchone()) for m in queries.METHODS}
+    out["by_category"] = {m: _by_category(c, m) for m in queries.METHODS}
+    return out
+
+
+def _by_category(c: sqlite3.Connection, method: str) -> dict[str, list[int]]:
+    return {r[0]: [r[1], r[2]] for r in c.execute(
+        "SELECT category, COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? AND wasted > 0 "
+        "GROUP BY category", (method,))}
 
 
 def review(c: sqlite3.Connection) -> dict:
@@ -123,7 +134,7 @@ def refresh(conn: sqlite3.Connection, job_type: str, job_id: int | None, keys: l
     """Work out the totals (all, or ``keys``) and save them, each in its own
     short write. Runs inside the job, after its work. Returns seconds per total."""
     took: dict[str, float] = {}
-    for key in keys or list(COMPUTES):
+    for key in list(COMPUTES) if keys is None else keys:
         if on_step is not None:
             on_step(key)
         t0 = time.monotonic()
@@ -136,16 +147,22 @@ def refresh(conn: sqlite3.Connection, job_type: str, job_id: int | None, keys: l
     return took
 
 
-def _patch(conn: sqlite3.Connection, key: str, change) -> None:
+def _patch(conn: sqlite3.Connection, key: str, change, sig: str | None = None) -> None:
     """Change a saved total in place, in one short write. Nothing to change
-    before the first job has saved it."""
+    before the first job has saved it. With ``sig`` the total is dated as
+    saved by that job ("As of Change #20")."""
     with db.Tx(conn):
         row = conn.execute("SELECT value FROM summaries WHERE key = ? AND sig LIKE 'total:%'", (key,)).fetchone()
         if row is None:
             return
         value = json.loads(row[0])
         change(value)
-        conn.execute("UPDATE summaries SET value = ? WHERE key = ?", (json.dumps(value, separators=(",", ":")), key))
+        if sig is None:
+            conn.execute("UPDATE summaries SET value = ? WHERE key = ?",
+                         (json.dumps(value, separators=(",", ":")), key))
+        else:
+            conn.execute("UPDATE summaries SET value = ?, sig = ?, at = ? WHERE key = ?",
+                         (json.dumps(value, separators=(",", ":")), sig, time.time(), key))
 
 
 def _open(decision: str | None) -> int:
@@ -217,8 +234,300 @@ def after_review(conn: sqlite3.Connection, method: str) -> None:
         st = v.setdefault("stats", {})
         st[f"{method}_groups"], st[f"{method}_wasted"], st[f"{method}_pending"] = r[0], r[1], r[2]
 
+    by_cat = _by_category(conn, method)
+
     def counts(v: dict) -> None:
         v[method] = [w[0], w[1]]
+        v.setdefault("by_category", {})[method] = by_cat
 
     _patch(conn, "dashboard", stats)
     _patch(conn, "method_counts", counts)
+
+
+# -- after a change ---------------------------------------------------------------
+#
+# A change (removal, move, hardlink) or its undo touches a known set of files.
+# Found live (2026-12-07, ~1.9M files on an array disk): after Change #20 the
+# job spent 7 minutes on the Dashboard numbers and over 8 on the files per
+# disk, counting the whole index again for a few hundred moved files. Now the
+# job reads the touched files and groups before and after, and moves the saved
+# totals by the difference. Browse's filter lists are left as they are: the
+# copy that stays has the same dates, cameras and artists.
+
+# Totals a change moves by the difference ("review" too); "facets" does not change.
+AFTER_CHANGE = ("dashboard", "disks", "method_counts", "checks")
+AFTER_CHANGE_RECOUNT: list[str] = []  # nothing: Browse's lists do not change either
+DIFF_METHODS = ("exact", "image", "media")  # rebuilt around the touched files; similar ones are recounted
+
+
+def _chunks(ids, n: int = 400):
+    lst = list(ids)
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
+
+
+def _snapshot(conn: sqlite3.Connection, ids: set[int]) -> dict[int, tuple]:
+    """What the totals need to know of each file: its folder and whether that
+    folder counts, state, archive, size, error and path."""
+    out: dict[int, tuple] = {}
+    for chunk in _chunks(ids):
+        for r in conn.execute(
+            f"""SELECT f.id, f.root_id, r.enabled, r.disk, f.state, f.container_id, f.size, f.error IS NOT NULL,
+                       r.share, f.dir, f.name, r.path, f.error
+                FROM files f CROSS JOIN roots r ON r.id = f.root_id
+                WHERE f.id IN ({','.join('?' * len(chunk))})""", chunk):  # noqa: S608 - SC5: placeholders only
+            out[r[0]] = tuple(r[1:])
+    return out
+
+
+def _with_members(conn: sqlite3.Connection, ids: set[int]) -> set[int]:
+    """An archive's members (two levels) change state with it."""
+    out = set(ids)
+    for _ in range(2):
+        new: set[int] = set()
+        for chunk in _chunks(out):
+            new.update(r[0] for r in conn.execute(
+                f"SELECT id FROM files WHERE container_id != 0 AND container_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - SC5: placeholders only
+                chunk))
+        if new <= out:
+            break
+        out |= new
+    return out
+
+
+def changed_keys(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes]) -> set[bytes]:
+    """The exact groups' keys whose groups a change can rebuild, or whose
+    files a rebuilt same-photo group holds: those stop or start counting on
+    the Dashboard (queries.EFFECTIVE_GROUPS). Worked out once, before, so
+    the same groups are read before and after."""
+    out = set(exact_keys)
+    for chunk in _chunks(image_keys):
+        out.update(r[0] for r in conn.execute(
+            f"""SELECT hb.value FROM hashes hi CROSS JOIN hashes hb ON hb.file_id = hi.file_id AND hb.kind = 'blake3'
+                WHERE hi.kind = 'img_exact' AND hi.value IN ({','.join('?' * len(chunk))})""",  # noqa: S608 - SC5
+            chunk))
+    return out
+
+
+def changed_groups(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes]) -> set[int]:
+    """Ids of the exact and same-photo groups with these keys now."""
+    ids: set[int] = set()
+    for method, keys in (("exact", exact_keys), ("image", image_keys)):
+        for chunk in _chunks([k.hex() for k in keys]):
+            ids.update(r[0] for r in conn.execute(
+                f"SELECT id FROM groups WHERE method = ? AND key IN ({','.join('?' * len(chunk))})",  # noqa: S608 - SC5
+                [method, *chunk]))
+    return ids
+
+
+def _group_rows(conn: sqlite3.Connection, gids: set[int]) -> list[tuple]:
+    """(id, method, category, wasted, file_count, built_at, counts on the Dashboard) of each group."""
+    rows: list[tuple] = []
+    for chunk in _chunks(gids):
+        rows.extend(tuple(r) for r in conn.execute(
+            f"""SELECT g.id, g.method, g.category, g.wasted, g.file_count, g.built_at,
+                       g.method IN ('image', 'media') OR (g.method = 'exact' AND NOT EXISTS (
+                           SELECT 1 FROM group_members m CROSS JOIN group_members m2 ON m2.file_id = m.file_id
+                           CROSS JOIN groups gi ON gi.id = m2.group_id AND gi.method IN ('image', 'media')
+                           WHERE m.group_id = g.id))
+                FROM groups g WHERE g.id IN ({','.join('?' * len(chunk))})""", chunk))  # noqa: S608
+    return rows
+
+
+def _group_sums(rows: list[tuple]) -> dict:
+    """The groups' share of every total that counts groups."""
+    raw: dict = {m: [0, 0, 0] for m in DIFF_METHODS}                   # wasted > 0: groups, wasted, files
+    cat: dict = {m: defaultdict(lambda: [0, 0]) for m in DIFF_METHODS}  # wasted > 0, per category
+    eff: dict = defaultdict(lambda: [0, 0])                            # Dashboard: effective groups
+    built = 0.0
+    for _gid, method, category, wasted, file_count, built_at, effective in rows:
+        if method not in raw:
+            continue
+        if method == "exact":
+            built = max(built, built_at or 0)
+        if wasted > 0:
+            raw[method][0] += 1
+            raw[method][1] += wasted
+            raw[method][2] += file_count
+            cat[method][category][0] += 1
+            cat[method][category][1] += wasted
+        if effective:
+            eff[category][0] += 1
+            eff[category][1] += wasted
+    return {"raw": raw, "cat": cat, "eff": eff, "built": built}
+
+
+def _file_sums(snap: dict[int, tuple]) -> dict:
+    """The files' share of the totals that count files."""
+    per_root: dict = defaultdict(lambda: [0, 0])       # loose present files: count, bytes
+    per_disk: dict = defaultdict(lambda: [0, 0])       # the same, enabled folders only
+    errors = 0
+    for root_id, enabled, disk, state, container_id, size, has_error, *_ in snap.values():
+        if state != "present":
+            continue
+        errors += bool(has_error)
+        if container_id == 0:
+            per_root[root_id][0] += 1
+            per_root[root_id][1] += size
+            if enabled:
+                per_disk[disk][0] += 1
+                per_disk[disk][1] += size
+    return {"root": per_root, "disk": per_disk, "errors": errors}
+
+
+def _same_path(conn: sqlite3.Connection, keys: set[tuple]) -> dict[tuple, dict]:
+    """Checks' same-path rows for these (share, folder, name), each looked up
+    through the files' path index on every folder of the share."""
+    out: dict[tuple, dict] = {}
+    for share, d, name in keys:
+        r = conn.execute(
+            """SELECT r.share, f.dir, f.name, GROUP_CONCAT(r.disk, ', ') AS disks, COUNT(*) AS n,
+                      MIN(f.size) AS min_size, MAX(f.size) AS max_size, COUNT(DISTINCT r.disk) AS nd
+               FROM roots r CROSS JOIN files f ON f.root_id = r.id AND f.dir = ? AND f.name = ?
+               WHERE r.share = ? AND r.enabled = 1 AND f.state = 'present' AND f.container_id = 0""",
+            (d, name, share)).fetchone()
+        if r is not None and (r["nd"] or 0) > 1:
+            out[(share, d, name)] = {k: r[k] for k in ("share", "dir", "name", "disks", "n", "min_size", "max_size")}
+    return out
+
+
+def _media_pairs_of(conn: sqlite3.Connection, ids: set[int]) -> dict[tuple[int, int], int]:
+    """The re-encoded pairs Review counts (both files present) that hold one
+    of ``ids``, each with 1 when it is still open: through the pair indexes,
+    never the whole pair table (millions of rows, minutes cold)."""
+    from .media_similar import PAIRS_WITH_DECISION
+
+    out: dict[tuple[int, int], int] = {}
+    for col in ("a", "b"):
+        for chunk in _chunks(ids):
+            for r in conn.execute(f"SELECT a, b, decision FROM ({PAIRS_WITH_DECISION}) "  # noqa: S608 - SC5
+                                  f"WHERE {col} IN ({','.join('?' * len(chunk))})", chunk):
+                out[(r[0], r[1])] = _open(r[2])
+    return out
+
+
+class ChangeTotals:
+    """Follows one change job: ``ChangeTotals(conn, ids)`` before its files are
+    touched, :meth:`groups_before` before its groups are rebuilt, and
+    :meth:`finish` at the end, which moves the saved totals by the difference."""
+
+    def __init__(self, conn: sqlite3.Connection, file_ids: set[int]):
+        self.ids = _with_members(conn, set(file_ids))
+        self.files0 = _snapshot(conn, self.ids)
+        self.media0 = _media_pairs_of(conn, self.ids)
+        self.group_args: tuple | None = None
+        self.groups0: list[tuple] = []
+        self.media = False
+
+    def groups_before(self, conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes],
+                      media: bool) -> None:
+        """``media``: the songs and videos groups are rebuilt whole; the totals
+        that count groups are then worked out again (rare: a change of a
+        song or video that has another version)."""
+        self.media = media
+        if media:
+            return
+        self.group_args = (changed_keys(conn, exact_keys, image_keys), set(image_keys))
+        self.groups0 = _group_rows(conn, changed_groups(conn, *self.group_args))
+
+    def finish(self, conn: sqlite3.Connection, job_type: str, job_id: int | None) -> bool:
+        """Move the saved totals; False when one of them was never saved (the
+        caller then works them all out)."""
+        if self.media or not all(read(conn, k).ready for k in (*AFTER_CHANGE, "review")):
+            return False
+        from . import changes, media_similar
+        from .engine import similar_threshold
+
+        t = similar_threshold(db.get_settings(conn))
+        if read(conn, "review").value.get("t") != t:
+            return False  # saved at another closeness: count again
+        files1 = _snapshot(conn, self.ids)
+        groups1 = _group_rows(conn, changed_groups(conn, *self.group_args)) if self.group_args else []
+        f0, f1 = _file_sums(self.files0), _file_sums(files1)
+        g0, g1 = _group_sums(self.groups0), _group_sums(groups1)
+        sig = _sig(job_type, job_id)
+
+        def dashboard_(v: dict) -> None:
+            st = v.setdefault("stats", {})
+            for disk in set(f0["disk"]) | set(f1["disk"]):
+                st["files"] = st.get("files", 0) + f1["disk"][disk][0] - f0["disk"][disk][0]
+                st["bytes"] = st.get("bytes", 0) + f1["disk"][disk][1] - f0["disk"][disk][1]
+            st["errors"] = max(0, st.get("errors", 0) + f1["errors"] - f0["errors"])
+            names = {"exact": ("groups", "wasted"), "image": ("image_groups", "image_wasted"),
+                     "media": ("media_groups", "media_wasted")}
+            for m, (n_key, w_key) in names.items():
+                st[n_key] = st.get(n_key, 0) + g1["raw"][m][0] - g0["raw"][m][0]
+                st[w_key] = st.get(w_key, 0) + g1["raw"][m][1] - g0["raw"][m][1]
+            st["dup_files"] = st.get("dup_files", 0) + g1["raw"]["exact"][2] - g0["raw"]["exact"][2]
+            if g1["built"]:
+                st["built_at"] = max(st.get("built_at") or 0, g1["built"])
+            by_cat = {r["category"]: [r["groups"], r["wasted"] or 0] for r in v.get("by_cat", [])}
+            for c in set(g0["eff"]) | set(g1["eff"]):
+                cur = by_cat.setdefault(c, [0, 0])
+                cur[0] += g1["eff"][c][0] - g0["eff"][c][0]
+                cur[1] += g1["eff"][c][1] - g0["eff"][c][1]
+            v["by_cat"] = sorted(({"category": c, "groups": n, "wasted": w} for c, (n, w) in by_cat.items() if n > 0),
+                                 key=lambda r: -r["wasted"])
+            st["total_wasted"] = sum(r["wasted"] for r in v["by_cat"])
+
+        def disks_(v: dict) -> None:
+            rows = {r["disk"]: r for r in v.get("disks", [])}
+            for disk in set(f0["disk"]) | set(f1["disk"]):
+                if disk in rows:  # a disk with no enabled folder is not listed
+                    rows[disk]["files"] += f1["disk"][disk][0] - f0["disk"][disk][0]
+                    rows[disk]["bytes"] += f1["disk"][disk][1] - f0["disk"][disk][1]
+            roots = {int(k): n for k, n in v.get("roots", [])}
+            for rid in set(f0["root"]) | set(f1["root"]):
+                roots[rid] = roots.get(rid, 0) + f1["root"][rid][0] - f0["root"][rid][0]
+            v["roots"] = [[k, n] for k, n in roots.items() if n > 0]
+
+        def method_counts_(v: dict) -> None:
+            by = v.setdefault("by_category", {})
+            for m in DIFF_METHODS:
+                n, w = v.get(m) or [0, 0]
+                v[m] = [n + g1["raw"][m][0] - g0["raw"][m][0], w + g1["raw"][m][1] - g0["raw"][m][1]]
+                cats = by.setdefault(m, {})
+                for c in set(g0["cat"][m]) | set(g1["cat"][m]):
+                    cur = cats.setdefault(c, [0, 0])
+                    cur[0] += g1["cat"][m][c][0] - g0["cat"][m][c][0]
+                    cur[1] += g1["cat"][m][c][1] - g0["cat"][m][c][1]
+                by[m] = {c: x for c, x in cats.items() if x[0] > 0}
+
+        def place(s: tuple) -> tuple:
+            return s[7], s[8], s[9]  # share, folder, name
+
+        keys = {place(s) for s in (*self.files0.values(), *files1.values()) if s[7] is not None and s[4] == 0}
+        fresh = _same_path(conn, keys)
+        touched_err = {(s[10], s[8], s[9]) for s in self.files0.values()}
+        now_err = [{"root_path": s[10], "dir": s[8], "name": s[9], "error": s[11]} for s in files1.values()
+                   if s[3] == "present" and s[6]]
+
+        def checks_(v: dict) -> None:
+            rows = [r for r in v.get("rows", []) if (r["share"], r["dir"], r["name"]) not in keys]
+            rows = sorted([*rows, *fresh.values()], key=lambda r: (r["share"], r["dir"], r["name"]))
+            v["rows"] = rows[:500]
+            errs = [r for r in v.get("errors", []) if (r["root_path"], r["dir"], r["name"]) not in touched_err]
+            v["errors"] = [*errs, *now_err][:200]
+
+        # Review: the photo tab counts loose pairs whatever their files' state, so
+        # a change leaves it as it is; the songs and videos tab counts present
+        # files only. The copies Review chose to remove are found from the
+        # decisions (a few rows), as review() does.
+        media1 = _media_pairs_of(conn, self.ids)
+        removals = {"similar": len(changes.review_removals(conn, t)),
+                    "media_similar": len(media_similar.removals(conn))}
+
+        def review_(v: dict) -> None:
+            c = v.get("media") or {}
+            if c:
+                c["pairs"] = max(0, int(c.get("pairs") or 0) + len(media1) - len(self.media0))
+                c["open"] = max(0, int(c.get("open") or 0) + sum(media1.values()) - sum(self.media0.values()))
+                c["decided"] = max(0, c["pairs"] - c["open"])
+            v["removals"] = removals
+
+        for key, change in (("dashboard", dashboard_), ("disks", disks_), ("method_counts", method_counts_),
+                            ("checks", checks_), ("review", review_)):
+            _patch(conn, key, change, sig=sig)
+        for m in ("similar", "media_similar"):  # rebuilt whole when touched; only their groups are read
+            after_review(conn, m)
+        return True

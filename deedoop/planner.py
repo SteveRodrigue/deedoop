@@ -29,6 +29,7 @@ import sqlite3
 STATS: list[tuple[str, str | None, str]] = [
     ("archives", "archives_set", "2000 4"),
     ("marks", "marks_keep", "50000 3"),
+    ("marks", "marks_size", "50000 5 1"),
     ("settings", "sqlite_autoindex_settings_1", "40 1"),
     ("summaries", "sqlite_autoindex_summaries_1", "20 1"),
     ("jobs", None, "5000"),

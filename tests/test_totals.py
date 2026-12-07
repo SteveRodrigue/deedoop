@@ -233,5 +233,6 @@ def test_the_marked_total_reads_only_the_marks(unraid, conn):
     assert "files" not in plan
     # Upgrading fills in the size of marks made before it was kept.
     conn.execute("UPDATE marks SET size = 0")
-    conn.execute(db.MIGRATIONS[-1].strip().splitlines()[-1])
+    fill = next(m for m in db.MIGRATIONS if isinstance(m, str) and "SET size = COALESCE" in m)
+    conn.execute(fill.strip().splitlines()[-1])
     assert changes.marks_summary(conn)["bytes"] == 200_000

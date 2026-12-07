@@ -761,6 +761,13 @@ MIGRATIONS: list[str | Batched] = [
     ALTER TABLE marks ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
     UPDATE marks SET size = COALESCE((SELECT f.size FROM files f WHERE f.id = marks.file_id), 0);
     """,
+    # Pages read what they show from an index in that order: a category's
+    # biggest groups (Duplicates), the biggest marked copies (Changes). Both
+    # used to sort every group of the method, or every mark, first.
+    """
+    CREATE INDEX IF NOT EXISTS groups_category ON groups(method, category, wasted DESC);
+    CREATE INDEX IF NOT EXISTS marks_size ON marks(size DESC, file_id);
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

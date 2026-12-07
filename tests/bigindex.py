@@ -66,9 +66,9 @@ def build(path: Path, n: int = 40_000, archives: int = 20, members: int = 50) ->
             FROM files WHERE state = 'present' AND (id % 100 < 60 OR container_id != 0))""")
     c.execute("INSERT INTO hashes(file_id, kind, value) "
               "SELECT file_id, 'partial', substr(value, 1, 16) FROM hashes WHERE kind = 'blake3'")
-    c.execute(f"""
+    c.execute("""
         INSERT INTO hashes(file_id, kind, value)
-        SELECT h.file_id, 'img_exact', CAST(printf('i%d', h.file_id % {n // 8}) AS BLOB)
+        SELECT h.file_id, 'img_exact', CAST(printf('i%d', h.file_id / 100) AS BLOB)
         FROM hashes h JOIN files f ON f.id = h.file_id WHERE h.kind = 'blake3' AND f.ext IN ('jpg', 'heic', 'png')""")
     c.execute("""
         INSERT INTO media(file_id, mime, taken_at, camera, width, height, extracted_at)
@@ -82,6 +82,9 @@ def build(path: Path, n: int = 40_000, archives: int = 20, members: int = 50) ->
                'a:' || (id % 50), 'Artist ' || (id % 300), 'Album ' || (id % 900), 'Song ' || id, id % 14, 3, 0,
                CASE WHEN ext IN ('mp4', 'mkv') THEN 'h264' END, 1920, 1080
         FROM files WHERE ext IN ('mp3', 'flac', 'mp4', 'mkv') AND state = 'present'""")
+    # the key a song or video decision is stored against
+    c.execute("INSERT INTO hashes(file_id, kind, value) SELECT file_id, 'mkey', CAST(printf('m%d', file_id) AS BLOB) "
+              "FROM av")
     c.execute("""INSERT INTO jobs(id, type, state, created_at, started_at, finished_at, progress)
                  VALUES (1, 'scan', 'done', 0, 0, 1, '{"phase_times": {"walk": 60}}')""")
     c.execute("UPDATE roots SET last_scan_job = 1, last_scan_at = 1")

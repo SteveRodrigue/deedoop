@@ -883,12 +883,24 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # the marks table, so it is counted now.
             msnap = totals.read(c, "method_counts")
             all_counts = msnap.value or {}
-            # Unfiltered, the totals are the method's counts: no need to read every group again.
-            known = all_counts.get(method) if flt.unfiltered() else None
-            groups, total, wasted = queries.list_groups(c, flt, known=tuple(known) if known else None)
+            # Unfiltered or by category, the totals are saved (totals.py): no need to
+            # read every group again. Other filters count the biggest groups only
+            # (queries.GROUP_COUNT_CAP): "1,000+ groups".
+            known, capped = None, False
+            if flt.unfiltered():
+                known = all_counts.get(method)
+            elif flt.category_only() and "by_category" in all_counts:
+                known = (all_counts["by_category"].get(method) or {}).get(category) or [0, 0]
+            if known is None:
+                flt.match_once(c)
+                n, w, capped = queries.count_groups(c, flt)
+                known = [n, w]
+            groups, total, wasted = queries.list_groups(c, flt, known=tuple(known))
             members = queries.group_members(c, [g["id"] for g in groups])
             disks = [r[0] for r in c.execute("SELECT DISTINCT disk FROM roots WHERE enabled = 1 ORDER BY disk")]
             pages = max(1, -(-total // flt.per_page))
+            if capped:  # the next page is there as long as this one is full
+                pages = max(pages, flt.page + (len(groups) == flt.per_page))
             qs = _q_params(method=method if method != "exact" else "", category=category, q=q,
                            min_mb=min_mb or "", disk=disk, group=group or "", archives=archives)
             settings = db.get_settings(c)
@@ -897,7 +909,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 shown.append(method)  # turned off: still reachable from a link, with a note
             counts = {m: all_counts.get(m) for m in shown}
             return render(request, "duplicates.html", groups=groups,
-                          totals_at=msnap, members=members, total=total,
+                          totals_at=msnap, members=members, total=total, capped=capped,
+                          total_text=f"{total:,}+" if capped else f"{total:,}",
                           wasted=wasted, flt=flt, pages=pages, categories=CATEGORIES, disks=disks, qs=qs,
                           min_mb=min_mb or "", methods={m: queries.METHODS[m] for m in shown}, counts=counts,
                           method_on=method in scanners.methods(settings), media_fields=queries.MEDIA_FIELDS,
@@ -1205,7 +1218,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
                 ok = media_similar.decide(c, a, b, decision)
                 if ok and decision != "later":
-                    media_similar.rebuild_groups(c)
+                    media_similar.rebuild_around(c, a, b)
                     regroup()
         finally:
             c.close()
@@ -1219,7 +1232,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         try:
             with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
                 media_similar.undo(c, a, b)
-                media_similar.rebuild_groups(c)
+                media_similar.rebuild_around(c, a, b)
                 regroup()
         finally:
             c.close()

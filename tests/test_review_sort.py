@@ -117,6 +117,7 @@ def test_migration_fills_keys_of_existing_pairs(unraid):
             c.execute(f"ALTER TABLE {t} DROP COLUMN {col}")
     c.execute("ALTER TABLE archives DROP COLUMN unstored")  # later upgrades
     c.execute("ALTER TABLE archives DROP COLUMN resume_at")
+    c.execute("DROP INDEX marks_size")  # later upgrade
     c.execute("ALTER TABLE marks DROP COLUMN size")
     version = next(i for i, m in enumerate(db.MIGRATIONS) if getattr(m, "name", "") == "review_sort")  # just before
     c.execute(f"PRAGMA user_version={version}")
