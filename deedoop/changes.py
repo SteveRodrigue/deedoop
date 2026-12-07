@@ -349,7 +349,8 @@ def marked(conn: sqlite3.Connection, limit: int = 0, offset: int = 0,
            wm: writable.WritableMap | None = None) -> list[dict]:
     """The marked copies; with ``wm``, each says why it would be skipped ("" if not)."""
     cache: dict = {}
-    q = MARKED_SQL + " ORDER BY f.size DESC, mk.file_id" + (f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else "")
+    # biggest first, from marks_size: sorting by the files' own size read every marked file
+    q = MARKED_SQL + " ORDER BY mk.size DESC, mk.file_id" + (f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else "")
     out = []
     for r in conn.execute(q):
         out.append({
@@ -843,6 +844,10 @@ class RunContext:
     action_id: int
     control: Control
     status: Status
+    job_id: int | None = None
+    # Set when the job moved the saved page totals by what it changed
+    # (totals.ChangeTotals); the worker then does not count them all again.
+    totals_patched: bool = False
 
 
 class Skip(Exception):
@@ -1244,7 +1249,8 @@ def _threshold(settings: dict) -> int | None:
         return DEFAULT_THRESHOLD
 
 
-def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = None) -> None:
+def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = None,
+                    track=None) -> None:
     """Bring the groups and the archive coverage up to date with the files a
     change touched (removed, moved, linked or put back).
 
@@ -1256,7 +1262,8 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
     and after every Undo (issue #76).
 
     ``say(step=, done=, todo=, unit=)`` hears each step, for the job's status
-    and log: this part once ran for hours with nothing to show for it."""
+    and log: this part once ran for hours with nothing to show for it.
+    ``track`` (totals.ChangeTotals) reads the groups about to be rebuilt."""
     from . import scanners
     from .archive_index import archives_sharing, refresh_coverage
     from .engine import rebuild_exact_groups, rebuild_image_groups
@@ -1273,24 +1280,27 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
     blake = set(_values(conn, ids, "blake3"))
     members = scanners.active(s, "archive")
     min_size = max(1, int(s["min_size"]))
+    photo = scanners.active(s, "photo")
+    imgs = set(_values(conn, ids, "img_exact")) if photo and s["image_matching"] else set()
+    media = bool(scanners.media_kinds(s) and _ids(
+        conn, "SELECT gm.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
+              "WHERE g.method IN ('media', 'media_similar') AND gm.file_id IN ({0})", ids))
+    if track is not None:
+        say(step="reading the groups before")
+        track.groups_before(conn, blake, imgs, media)
     if blake:
         say(step="exact copies")
         rebuild_exact_groups(conn, min_size, members=members, only=blake)
-    photo = scanners.active(s, "photo")
-    if photo and s["image_matching"]:
-        imgs = set(_values(conn, ids, "img_exact"))
-        if imgs:
-            say(step="same photo, other metadata")
-            rebuild_image_groups(conn, min_size, members=members, only=imgs)
+    if imgs:
+        say(step="same photo, other metadata")
+        rebuild_image_groups(conn, min_size, members=members, only=imgs)
     if photo and s["similar_matching"] and _ids(
             conn, "SELECT a FROM similar_pairs WHERE a IN ({0}) UNION SELECT b FROM similar_pairs WHERE b IN ({0})", ids):
         from .similar import rebuild_similar_groups
 
         say(step="similar photos")
         rebuild_similar_groups(conn, _threshold(s) or 0)
-    if scanners.media_kinds(s) and _ids(
-            conn, "SELECT gm.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
-                  "WHERE g.method IN ('media', 'media_similar') AND gm.file_id IN ({0})", ids):
+    if media:
         from . import media_similar
         from .media_index import rebuild_media_groups
 
@@ -1305,6 +1315,31 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
         say(step="archive coverage")
         refresh_coverage(conn, _threshold(s), only=archives, progress=say)
     say(step="")
+
+
+def _track(conn, ctx: RunContext, file_ids: set[int]):
+    """Read what the page totals count of the files this job will touch
+    (totals.ChangeTotals). None when that fails: the worker then counts all."""
+    from . import totals
+
+    try:
+        return totals.ChangeTotals(conn, file_ids)
+    except sqlite3.Error:
+        log.exception("change %s: could not read the files for the page totals", ctx.action_id)
+        return None
+
+
+def _finish_totals(conn, ctx: RunContext, track, job_type: str) -> None:
+    """Move the saved page totals by what the job changed, in place of a
+    recount of the whole index (minutes on an array disk)."""
+    if track is None:
+        return
+    ctx.status.set(phase="totals", step="by what changed")
+    try:
+        ctx.totals_patched = track.finish(conn, job_type, ctx.job_id)
+    except sqlite3.Error:
+        log.exception("change %s: could not update the page totals in place", ctx.action_id)
+    ctx.status.set(step="")
 
 
 def _ids(conn, sql: str, ids: set[int], extra: tuple = ()) -> set[int]:
@@ -1498,6 +1533,7 @@ def run_action(ctx: RunContext) -> dict:
         total = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ?", (a["id"],)).fetchone()[0]
         done = total - len(items)
         ctx.status.set(phase="changes", action=a["id"], todo=total, done=done, current="")
+        track = _track(conn, ctx, {it["file_id"] for it in items})
         state = "done"
         w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
         paranoid = bool(db.get_settings(conn)["paranoid_checks"])
@@ -1542,7 +1578,8 @@ def run_action(ctx: RunContext) -> dict:
             raise
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "done"), say=ctx.status.set)
+            _refresh_groups(conn, _touched(conn, a["id"], "done"), say=ctx.status.set, track=track)
+            _finish_totals(conn, ctx, track, "action")
             conn.execute("UPDATE actions SET finished_at = ? WHERE id = ?", (time.time(), a["id"]))
             counts = _finish(conn, a["id"], state)
             if a["plan_id"]:
@@ -1565,6 +1602,7 @@ def run_undo(ctx: RunContext) -> dict:
         items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done' ORDER BY seq DESC",
                              (a["id"],)).fetchall()
         ctx.status.set(phase="undo", action=a["id"], todo=len(items), done=0)
+        track = _track(conn, ctx, {it["file_id"] for it in items})
         undone = failed = 0
         try:
             for n, it in enumerate(items, 1):
@@ -1593,7 +1631,8 @@ def run_undo(ctx: RunContext) -> dict:
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set)
+            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set, track=track)
+            _finish_totals(conn, ctx, track, "undo")
             left = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done'",
                                 (a["id"],)).fetchone()[0]
             if left == 0:

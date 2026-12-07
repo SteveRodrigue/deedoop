@@ -45,26 +45,26 @@
   </form>
   <div id="dup-summary">
   {% if flt.method == "exact" %}
-  <p><strong>{{ "{:,}".format(total) }}</strong> groups of byte-identical files, <strong>{{ wasted | bytes }}</strong> reclaimable.
+  <p><strong>{{ total_text }}</strong> groups of byte-identical files, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> reclaimable.
     <span class="muted small">Sorted by reclaimable space. Hardlinked paths share one copy on disk, and copies inside archives can't be removed on their own, so neither counts as waste.</span></p>
   {% elif flt.method == "similar" %}
-  <p><strong>{{ "{:,}".format(total) }}</strong> groups of similar photos, <strong>{{ wasted | bytes }}</strong> possibly reclaimable.
+  <p><strong>{{ total_text }}</strong> groups of similar photos, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> possibly reclaimable.
     <span class="muted small">Recompressed or resized copies. These are suggestions: check them in the <a href="/review">review queue</a>;
     they are not counted in the dashboard total. The suggested keeper has the highest resolution, then the largest file.</span></p>
   {% if not method_on %}<p class="flash err">Similar photos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% elif flt.method == "media_similar" %}
-  <p><strong>{{ "{:,}".format(total) }}</strong> groups of re-encoded songs and videos, <strong>{{ wasted | bytes }}</strong> possibly reclaimable.
+  <p><strong>{{ total_text }}</strong> groups of re-encoded songs and videos, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> possibly reclaimable.
     <span class="muted small">The same song or video at another quality or size: a FLAC and its MP3, a phone video and the copy a
     messaging app made. These are suggestions: listen to or watch them in the <a href="/review?kind=media">review queue</a>; they are
     not counted in the dashboard total. The suggested keeper is lossless, then the highest resolution or bitrate, then the longest.</span></p>
   {% if not method_on %}<p class="flash err">Re-encoded songs and videos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% elif flt.method == "media" %}
-  <p><strong>{{ "{:,}".format(total) }}</strong> songs and videos stored more than once with other tags, <strong>{{ wasted | bytes }}</strong> reclaimable.
+  <p><strong>{{ total_text }}</strong> songs and videos stored more than once with other tags, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> reclaimable.
     <span class="muted small">The audio and video streams are bit-for-bit identical; only tags, cover art, dates or the container
     (for example MKV and MP4) differ. Highlighted fields differ between copies. The suggested keeper has the most complete tags.</span></p>
   {% if not method_on %}<p class="flash err">The video and audio scanners are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% else %}
-  <p><strong>{{ "{:,}".format(total) }}</strong> photos stored more than once with different metadata, <strong>{{ wasted | bytes }}</strong> reclaimable.
+  <p><strong>{{ total_text }}</strong> photos stored more than once with different metadata, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> reclaimable.
     <span class="muted small">The image data is identical; only EXIF, XMP, GPS, dates or embedded thumbnails differ.
     Highlighted fields differ between copies. Reclaimable space keeps the largest copy, which usually has the most metadata.</span></p>
   {% if not method_on %}<p class="flash err">Photo matching is turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
@@ -75,7 +75,7 @@
     <input type="hidden" name="method" value="{{ flt.method }}"><input type="hidden" name="category" value="{{ flt.category }}">
     <input type="hidden" name="q" value="{{ flt.q }}"><input type="hidden" name="min_mb" value="{{ min_mb }}">
     <input type="hidden" name="disk" value="{{ flt.disk }}"><input type="hidden" name="back" value="{{ back }}">
-    <span class="small">In all {{ "{:,}".format(total) }} groups shown, keep</span>
+    <span class="small">In all {{ total_text }} groups shown, keep</span>
     <select name="rule" data-change="toggle-path-text">
       {% for k, v in keeper_rules.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}
     </select>
@@ -196,7 +196,7 @@
 {% if pages > 1 %}
 <nav class="pager">
   {% if flt.page > 1 %}<a href="?{{ qs ~ '&' if qs }}page={{ flt.page - 1 }}">← Previous</a>{% endif %}
-  <span>Page {{ flt.page }} of {{ pages }}</span>
+  <span>Page {{ flt.page }}{% if not capped %} of {{ pages }}{% endif %}</span>
   {% if flt.page < pages %}<a href="?{{ qs ~ '&' if qs }}page={{ flt.page + 1 }}">Next →</a>{% endif %}
 </nav>
 {% endif %}

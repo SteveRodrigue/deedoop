@@ -498,6 +498,52 @@ def keeper_rank(r) -> tuple:
 def rebuild_groups(conn: sqlite3.Connection) -> dict:
     """Join files linked by undecided or "keep one" pairs into groups."""
     edges = [r for r in conn.execute(PAIRS_WITH_DECISION) if r["decision"] not in _UNLINKED]
+    with db.Tx(conn):
+        conn.execute("DELETE FROM groups WHERE method = 'media_similar'")
+        return _write_groups(conn, edges)
+
+
+def rebuild_around(conn: sqlite3.Connection, a: int, b: int) -> dict:
+    """After a decision on the pair (a, b), or its undo: rebuild only the groups
+    it can change. A decision is stored against the two files' keys, so it
+    applies to every copy of either; the groups those copies were in, and what
+    they link to now, are rebuilt. Rebuilding every group read every pair and
+    its files: 460 s from a busy array disk on a 2M-file index (2026-12-07)."""
+    from .similar import _ids
+
+    key = pair_key(conn, a, b)
+    seeds = {a, b}
+    if key:
+        seeds |= {r[0] for r in conn.execute(
+            "SELECT file_id FROM hashes WHERE kind = 'mkey' AND value IN (?, ?)", key)}
+    seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
+                            "AND g.method = 'media_similar' CROSS JOIN group_members gm2 ON gm2.group_id = g.id "
+                            "WHERE gm.file_id IN ({0})", seeds))
+    by_a, by_b = PAIRS_WITH_DECISION + " AND mp.a = :x", PAIRS_WITH_DECISION + " AND mp.b = :x"
+    nodes, todo, edges, seen = set(seeds), list(seeds), [], set()
+    while todo:
+        x = todo.pop()
+        for q in (by_a, by_b):
+            for r in conn.execute(q, {"x": x}):
+                if r["decision"] in _UNLINKED or (r["a"], r["b"]) in seen:
+                    continue
+                seen.add((r["a"], r["b"]))
+                edges.append(r)
+                for y in (r["a"], r["b"]):
+                    if y not in nodes:
+                        nodes.add(y)
+                        todo.append(y)
+    with db.Tx(conn):
+        old = _ids(conn, "SELECT DISTINCT g.id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
+                         "WHERE g.method = 'media_similar' AND gm.file_id IN ({0})", nodes)
+        for i in range(0, len(old), 500):
+            chunk = old[i:i + 500]
+            conn.execute(f"DELETE FROM groups WHERE id IN ({','.join('?' * len(chunk))})", chunk)  # noqa: S608 - SC5: placeholders only
+        return _write_groups(conn, edges)
+
+
+def _write_groups(conn: sqlite3.Connection, edges: list) -> dict:
+    """One group per connected set of ``edges`` (inside a Tx)."""
     parent: dict[int, int] = {}
 
     def find(x: int) -> int:
@@ -522,32 +568,30 @@ def rebuild_groups(conn: sqlite3.Connection) -> dict:
         best[c] = max(best.get(c, 0.0), e["score"])
     now = time.time()
     groups = wasted = 0
-    with db.Tx(conn):
-        conn.execute("DELETE FROM groups WHERE method = 'media_similar'")
-        for root, members in comps.items():
-            if len(members) < 2:
-                continue
-            marks = ",".join("?" * len(members))
-            info = conn.execute(
-                f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, av.kind, av.vcodec, av.acodec, av.width, av.height,
-                           av.bitrate, av.duration AS seconds, av.tags AS tag_count
-                    FROM files f JOIN av ON av.file_id = f.id WHERE f.id IN ({marks})""",
-                members,
-            ).fetchall()
-            if len(info) < 2:
-                continue
-            phys = {(r["dev"], r["inode"]): r for r in info}
-            keeper = max(info, key=keeper_rank)
-            w = max(sum(r["size"] for r in phys.values()) - keeper["size"], 0)
-            cur = conn.execute(
-                "INSERT INTO groups(method, key, size, file_count, copies, wasted, category, built_at, score, pending) "
-                "VALUES ('media_similar', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (f"m{root}", keeper["size"], len(info), len(phys), w, group_category([r["ext"] for r in info]), now,
-                 int(round(100 * best.get(root, 0.0))), pending.get(root, 0)))
-            conn.executemany("INSERT INTO group_members(group_id, file_id) VALUES (?, ?)",
-                             [(cur.lastrowid, r["id"]) for r in info])
-            groups += 1
-            wasted += w
+    for root, members in comps.items():
+        if len(members) < 2:
+            continue
+        marks = ",".join("?" * len(members))
+        info = conn.execute(
+            f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, av.kind, av.vcodec, av.acodec, av.width, av.height,
+                       av.bitrate, av.duration AS seconds, av.tags AS tag_count
+                FROM files f JOIN av ON av.file_id = f.id WHERE f.id IN ({marks})""",
+            members,
+        ).fetchall()
+        if len(info) < 2:
+            continue
+        phys = {(r["dev"], r["inode"]): r for r in info}
+        keeper = max(info, key=keeper_rank)
+        w = max(sum(r["size"] for r in phys.values()) - keeper["size"], 0)
+        cur = conn.execute(
+            "INSERT INTO groups(method, key, size, file_count, copies, wasted, category, built_at, score, pending) "
+            "VALUES ('media_similar', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (f"m{root}", keeper["size"], len(info), len(phys), w, group_category([r["ext"] for r in info]), now,
+             int(round(100 * best.get(root, 0.0))), pending.get(root, 0)))
+        conn.executemany("INSERT INTO group_members(group_id, file_id) VALUES (?, ?)",
+                         [(cur.lastrowid, r["id"]) for r in info])
+        groups += 1
+        wasted += w
     return {"groups": groups, "wasted": wasted}
 
 

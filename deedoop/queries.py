@@ -203,6 +203,18 @@ class GroupFilter:
     archives: bool = False  # include groups whose extra copies are all inside archives
     page: int = 1
     per_page: int = 50
+    matched: bool = False  # set by match_once: the groups of q/disk are in temp.dup_match
+
+    def match_once(self, conn: sqlite3.Connection) -> None:
+        """Work out the groups matching ``q`` or ``disk`` once, into a temporary
+        table of this connection, for the count and the page that follow."""
+        if not (self.q or self.disk):
+            return
+        sub, args = self.member_match()
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS dup_match (group_id INTEGER PRIMARY KEY)")
+        conn.execute("DELETE FROM temp.dup_match")
+        conn.execute(f"INSERT OR IGNORE INTO temp.dup_match(group_id) {sub}", args)  # noqa: S608 - SC5: placeholders only
+        self.matched = True
 
     def unfiltered(self) -> bool:
         """Every group of the method: its totals are the method's counts."""
@@ -222,20 +234,61 @@ class GroupFilter:
             clauses.append("g.size >= ?")
             args.append(self.min_size)
         if self.q or self.disk:
-            sub, sargs = [], []
-            if self.q:
-                sub.append("(r.user_path || '/' || COALESCE(c1.dir || '/' || c1.name || '/', '') || f.dir || '/' "
-                           "|| f.name) LIKE ? ESCAPE '\\'")
-                sargs.append("%" + _like_escape(self.q) + "%")
-            if self.disk:
-                sub.append("r.disk = ?")
-                sargs.append(self.disk)
-            clauses.append(
-                "EXISTS (SELECT 1 FROM group_members m JOIN files f ON f.id = m.file_id "
-                "JOIN roots r ON r.id = f.root_id LEFT JOIN files c1 ON c1.id = f.container_id WHERE m.group_id = g.id AND " + " AND ".join(sub) + ")"
-            )
-            args += sargs
+            if self.matched:
+                clauses.append("g.id IN (SELECT group_id FROM temp.dup_match)")
+            else:
+                sub, sargs = self.member_match()
+                clauses.append(f"g.id IN ({sub})")
+                args += sargs
         return " AND ".join(clauses), args
+
+    def category_only(self) -> bool:
+        """Only a category: its totals are saved with the method's counts."""
+        return bool(self.category) and not (self.group or self.archives or self.min_size or self.q or self.disk)
+
+    def member_match(self) -> tuple[str, list]:
+        """The groups with a copy whose path contains ``q`` or that sits on
+        ``disk``, as a subquery of group ids.
+
+        It reads the files once, in the order they are stored, and looks up
+        the groups of the matching ones only. Asking each group in turn
+        whether one of its copies matched (EXISTS) looked every copy of every
+        group up one by one: 260 s from a busy array disk on a 2M-file index,
+        against about 30 s for one pass over the files (2026-12-07)."""
+        cond, args = [], []
+        if self.q:
+            cond.append("(r.user_path || '/' || COALESCE(c1.dir || '/' || c1.name || '/', '') || f.dir || '/' "
+                        "|| f.name) LIKE ? ESCAPE '\\'")
+            args.append("%" + _like_escape(self.q) + "%")
+        if self.disk:
+            cond.append("r.disk = ?")
+            args.append(self.disk)
+        if self.q:
+            src = ("files f NOT INDEXED JOIN roots r ON r.id = f.root_id "
+                   "LEFT JOIN files c1 ON c1.id = f.container_id")
+        else:  # a disk alone: its files from the index, never the other disks' rows
+            src = "roots r CROSS JOIN files f INDEXED BY files_root_state ON f.root_id = r.id AND f.state = 'present'"
+        sql = (f"SELECT gm.group_id FROM {src} CROSS JOIN group_members gm ON gm.file_id = f.id "
+               f"WHERE {' AND '.join(cond)}")
+        return sql, args
+
+
+GROUP_COUNT_CAP = 1000
+"""A filtered Duplicates list counts its groups up to this many ("1,000+"):
+counting every match of a filter read every group of the method."""
+
+
+def count_groups(conn: sqlite3.Connection, flt: GroupFilter, cap: int | None = None) -> tuple[int, int, bool]:
+    """Groups the filter matches and the space they waste, counted up to
+    ``cap`` (GROUP_COUNT_CAP) groups, biggest first; True when there are more."""
+    cap = GROUP_COUNT_CAP if cap is None else cap
+    where, args = flt.where()
+    n, wasted = conn.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM (SELECT g.wasted FROM groups g WHERE {where} "
+        "ORDER BY g.wasted DESC LIMIT ?)", args + [cap + 1]).fetchone()
+    if n > cap:
+        return cap, wasted, True
+    return n, wasted, False
 
 
 def _like_escape(s: str) -> str:

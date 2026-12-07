@@ -144,6 +144,7 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
     conn = db.connect(cfg.db_path)
     try:
         state, error, result = "done", None, {}
+        change_ctx = None
         try:
             if job["type"] == "scan":
                 result = run_scan(ScanContext(cfg.db_path, cfg.mnt, job["id"], control, status))
@@ -163,7 +164,9 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
             elif job["type"] in ("action", "undo", "purge"):
                 run = {"action": changes.run_action, "undo": changes.run_undo,
                        "purge": changes.run_purge}[job["type"]]
-                result = run(changes.RunContext(cfg.db_path, cfg.mnt, params["action_id"], control, status))
+                change_ctx = changes.RunContext(cfg.db_path, cfg.mnt, params["action_id"], control, status,
+                                                job_id=job["id"])
+                result = run(change_ctx)
             else:
                 raise ValueError(f"unknown job type {job['type']}")
         except Stopped as e:
@@ -179,7 +182,10 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
             # (totals.py). A stopped job keeps the last ones; Recount fixes them.
             status.set(phase="totals", current="")
             try:
-                took = totals.refresh(conn, job["type"], job["id"],
+                # A change already moved them by what it touched (totals.ChangeTotals):
+                # only the Review counts are worked out again, from the review pairs.
+                keys = totals.AFTER_CHANGE_RECOUNT if change_ctx is not None and change_ctx.totals_patched else None
+                took = totals.refresh(conn, job["type"], job["id"], keys=keys,
                                       on_step=lambda key: status.set(step=totals.STEP_NAMES.get(key, key)))
                 spent = sum(took.values())
                 if spent >= 30:

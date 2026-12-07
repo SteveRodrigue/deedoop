@@ -68,15 +68,13 @@ class _Measure:
 
 # What a request does when it is known to read more than it shows: fixed by
 # the next PRs of the speed plan (part B), then removed from this list.
-_COUNT = "counts every group the filter matches, to show the total"
 KNOWN_SLOW: dict[str, str] = {
-    "GET /duplicates?method=image": _COUNT,
-    "GET /duplicates?category=photo": _COUNT,
-    "GET /duplicates?min_mb=40": _COUNT,
-    "GET /duplicates?q=album%2012": "searches the path of every member of every group",
-    "GET /duplicates?disk=disk3": "looks up the disk of every member of every group",
+    # A path search has to look at every path: one pass over the files, in the
+    # order they are stored (about 30 s from a cold array disk on 2M files,
+    # was 260 s looking up every copy of every group).
+    "GET /duplicates?q=album%2012": "reads every file once, in order, for its path",
+    "GET /duplicates?disk=disk3": "reads the disk's files once",
     "GET /browse/count?loc=share:Photos&q=file_00": "counts every match of a search",
-    "POST /review/media/undo": "rebuilds every song and video group",
 }
 
 
@@ -90,7 +88,8 @@ def _requests(ids: dict) -> list[tuple[str, str, dict | None]]:
         "/browse", "/browse?loc=share:Photos", "/browse?loc=share:Photos&dir=2012/05",
         "/browse?loc=share:Photos&q=file_00", "/browse?loc=share:Photos&dups=1", "/browse/count?loc=share:Photos&q=file_00",
         f"/file/{ids['file']}", "/review", "/review?kind=media",
-        "/review?view=done", "/archives", f"/archives/{ids['archive']}", "/archives/remove?level=exact",
+        "/review?view=done", "/archives", f"/archives/{ids['archive']}", "/archives/remove", "/archives/remove?level=exact",
+        "/archives/remove?level=similar",
         "/reorganize", "/plans", "/changes", "/same-path", "/log", "/guide/array",
         "/partials/jobbar", "/partials/status", "/partials/resources", "/api/status", "/healthz",
     ]
