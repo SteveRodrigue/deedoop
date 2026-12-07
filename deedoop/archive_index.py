@@ -1049,3 +1049,114 @@ def uncovered_member(conn: sqlite3.Connection, file_id: int, level: str, thresho
         if not any(_unchanged(r) for r in copies if r["id"] not in exclude):
             return f"{where}: its copy on disk changed or is gone"
     return None
+
+
+# -- coverage after a change -------------------------------------------------------
+#
+# Found live (2026-12-07, Change #20 on ~1.9M files on an array disk): after a
+# change the job worked out the coverage of every member of every archive that
+# shares content with a changed file again: 3 minutes for 25 archives. A
+# member's status only depends on the loose files and other archives' members
+# with the same content (or a similar photo), so only the members that share
+# content with a changed file can change. Their statuses are read before and
+# after the change and each archive's counts move by the difference.
+
+_COV_COLUMN = {"exact": "cov_exact", "image": "cov_image", "similar": "cov_similar", "archive": "cov_archive",
+               "new": "cov_new", "unreadable": "cov_new"}
+
+
+def members_sharing(conn: sqlite3.Connection, file_ids: set[int]) -> set[int]:
+    """Archive members with the content (byte for byte, or the same photo) of
+    one of ``file_ids``, or a similar photo of one: the members whose status a
+    change of those files can change. CROSS JOIN keeps SQLite on the given
+    files first (see archives_sharing)."""
+    out: set[int] = set()
+    ids = list(file_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        out.update(r[0] for r in conn.execute(
+            f"""SELECT DISTINCT m.id FROM hashes h CROSS JOIN hashes hm ON hm.kind = h.kind AND hm.value = h.value
+                CROSS JOIN files m ON m.id = hm.file_id
+                WHERE h.file_id IN ({marks}) AND h.kind IN ('blake3', 'img_exact') AND m.container_id != 0""",  # noqa: S608 - SC5
+            chunk))
+        for x, y in (("a", "b"), ("b", "a")):
+            out.update(r[0] for r in conn.execute(
+                f"""SELECT DISTINCT m.id FROM similar_pairs sp CROSS JOIN files m ON m.id = sp.{y}
+                    WHERE sp.{x} IN ({marks}) AND m.container_id != 0""",  # noqa: S608 - SC5: fixed names, placeholders
+                chunk))
+    return out
+
+
+def member_statuses(conn: sqlite3.Connection, member_ids: set[int], threshold: int | None) -> dict[int, tuple]:
+    """(top-level archive, status, new bytes) of each leaf member that the
+    coverage counts, as refresh_coverage counts it."""
+    tops: dict[int, list[int]] = defaultdict(list)
+    ids = list(member_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for r in conn.execute(
+            f"""SELECT m.id, COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
+                                       AND p.container_id != 0), m.container_id) AS top
+                FROM files m WHERE m.id IN ({','.join('?' * len(chunk))}) AND m.container_id != 0
+                  AND NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id AND c.container_id != 0)""",  # noqa: S608 - SC5
+                chunk):
+            tops[r["top"]].append(r["id"])
+    takeout = {}
+    out: dict[int, tuple] = {}
+    status_sql = member_status_sql(":top", threshold)
+    for top, members in tops.items():
+        if top not in takeout:
+            row = conn.execute("SELECT takeout_set FROM archives WHERE file_id = ?", (top,)).fetchone()
+            if row is None:
+                continue  # not an archive the coverage counts
+            takeout[top] = row[0] is not None
+        for i in range(0, len(members), 500):
+            chunk = members[i:i + 500]
+            names = {f"i{n}": v for n, v in enumerate(chunk)}
+            for r in conn.execute(
+                f"""SELECT m.id, m.size, m.ext, sj.file_id IS NOT NULL AS is_sidecar, {status_sql} AS status
+                    FROM files m
+                    LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
+                    LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
+                    LEFT JOIN sidecar_json sj ON sj.file_id = m.id
+                    WHERE m.id IN ({','.join(':' + k for k in names)})""",  # noqa: S608 - SC5: generated names
+                {"top": top, **names}):
+                if not_counted(r, takeout[top]):
+                    continue
+                out[r["id"]] = (top, r["status"], r["size"] if r["status"] == "new" else 0)
+    return out
+
+
+class CoverageChange:
+    """Around a change: ``CoverageChange(conn, ids, threshold)`` before its
+    files are touched, :meth:`finish` after, which moves the saved coverage of
+    the archives whose members share content with them."""
+
+    def __init__(self, conn: sqlite3.Connection, file_ids: set[int], threshold: int | None):
+        self.threshold = threshold
+        self.members = members_sharing(conn, file_ids)
+        self.before = member_statuses(conn, self.members, threshold)
+
+    def finish(self, conn: sqlite3.Connection, skip: set[int] = frozenset()) -> set[int]:
+        """Apply the difference, except to the archives in ``skip`` (worked out
+        whole by the caller). Returns the archives whose counts moved."""
+        after = member_statuses(conn, self.members, self.threshold)
+        delta: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for side, sign in ((self.before, -1), (after, 1)):
+            for top, status, new_bytes in side.values():
+                delta[top][_COV_COLUMN[status]] += sign
+                delta[top]["new_bytes"] += sign * new_bytes
+        rows = []
+        for top, d in delta.items():
+            if top in skip or not any(d.values()):
+                continue
+            rows.append((d["cov_exact"], d["cov_image"], d["cov_similar"], d["cov_archive"], d["cov_new"],
+                         d["new_bytes"], top))
+        if rows:
+            with db.Tx(conn):
+                conn.executemany(
+                    "UPDATE archives SET cov_exact = cov_exact + ?, cov_image = cov_image + ?, "
+                    "cov_similar = COALESCE(cov_similar, 0) + ?, cov_archive = cov_archive + ?, "
+                    "cov_new = cov_new + ?, new_bytes = new_bytes + ? WHERE file_id = ?", rows)
+        return {r[-1] for r in rows}
