@@ -99,7 +99,7 @@ def test_init_folds_a_large_write_ahead_log_in_and_logs_each_step(tmp_path, capl
 def _stale_session(cfg):
     c = db.connect(cfg.db_path)
     try:
-        c.execute("UPDATE sessions SET last_seen = last_seen - 600")  # last visit before the restart
+        db.web(c).execute("UPDATE sessions SET last_seen = last_seen - 600")  # last visit before the restart
     finally:
         c.close()
 
@@ -146,7 +146,7 @@ def test_noting_a_visit_never_waits_for_the_write_lock(unraid):
         scan.execute("ROLLBACK")
         scan.close()
     assert auth.load_session(c, token) is not None
-    assert c.execute("SELECT last_seen FROM sessions").fetchone()[0] > time.time() - 5  # noted once free
+    assert db.web(c).execute("SELECT last_seen FROM sessions").fetchone()[0] > time.time() - 5  # noted once free
     c.close()
 
 

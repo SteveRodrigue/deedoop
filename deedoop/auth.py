@@ -121,10 +121,12 @@ _DUMMY_HASH = HASHER.hash(secrets.token_urlsafe(16))
 
 
 def has_admin(conn: sqlite3.Connection) -> bool:
+    conn = db.web(conn)  # the web database: never waits for the index
     return conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
 
 
 def create_admin(conn: sqlite3.Connection, username: str, password: str) -> int:
+    conn = db.web(conn)  # the web database: never waits for the index
     username = username.strip()
     if not username or len(username) > 64 or not username.isprintable():
         raise AuthError("Pick a user name of 1 to 64 characters.")
@@ -140,6 +142,7 @@ def create_admin(conn: sqlite3.Connection, username: str, password: str) -> int:
 
 def set_password(conn: sqlite3.Connection, user_id: int, password: str) -> None:
     """Change the password and end every session of that user."""
+    conn = db.web(conn)  # the web database: never waits for the index
     row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
     if row is None:
         raise AuthError("No such user.")
@@ -151,10 +154,12 @@ def set_password(conn: sqlite3.Connection, user_id: int, password: str) -> None:
 
 
 def the_admin(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    conn = db.web(conn)  # the web database: never waits for the index
     return conn.execute("SELECT * FROM users ORDER BY id LIMIT 1").fetchone()
 
 
 def rename_admin(conn: sqlite3.Connection, user_id: int, username: str) -> None:
+    conn = db.web(conn)  # the web database: never waits for the index
     username = username.strip()
     if not username or len(username) > 64 or not username.isprintable():
         raise AuthError("Pick a user name of 1 to 64 characters.")
@@ -165,12 +170,14 @@ def rename_admin(conn: sqlite3.Connection, user_id: int, username: str) -> None:
 
 
 def lockout_remaining(conn: sqlite3.Connection, ip: str, now: float | None = None) -> float:
+    conn = db.web(conn)  # the web database: never waits for the index
     now = now or time.time()
     row = conn.execute("SELECT until FROM lockouts WHERE ip = ?", (ip,)).fetchone()
     return max(0.0, row["until"] - now) if row else 0.0
 
 
 def _account_wait(conn: sqlite3.Connection, username: str, now: float) -> float:
+    conn = db.web(conn)  # the web database: never waits for the index
     fails = conn.execute("SELECT COUNT(*) FROM login_attempts WHERE username = ? COLLATE NOCASE AND ok != 1 AND at > ?",
                          (username, now - IP_WINDOW)).fetchone()[0]
     if fails < ACCOUNT_MAX_FAILURES:
@@ -183,6 +190,7 @@ def _account_wait(conn: sqlite3.Connection, username: str, now: float) -> float:
 def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str) -> int:
     """Return the user id, or raise :class:`AuthError` with a message that does
     not reveal whether the user name exists."""
+    conn = db.web(conn)  # the web database: never waits for the index
     now = time.time()
     username = username.strip()[:64]
     wait = lockout_remaining(conn, ip, now)
@@ -224,6 +232,7 @@ def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str
 
 def confirm_password(conn: sqlite3.Connection, sess: Session, password: str, ip: str) -> None:
     """Re-check the password for a dangerous action; throttled like a sign-in."""
+    conn = db.web(conn)  # the web database: never waits for the index
     authenticate(conn, sess.username, password, ip)
     conn.execute("UPDATE sessions SET auth_at = ? WHERE token_hash = ?", (time.time(), sess.token_hash))
 
@@ -242,6 +251,7 @@ def _digest(token: str) -> bytes:
 
 def new_session(conn: sqlite3.Connection, user_id: int, ip: str, user_agent: str) -> str:
     """Create a session; return the cookie value (shown once, never stored)."""
+    conn = db.web(conn)  # the web database: never waits for the index
     token = secrets.token_urlsafe(32)
     now = time.time()
     with Tx(conn):
@@ -254,6 +264,7 @@ def new_session(conn: sqlite3.Connection, user_id: int, ip: str, user_agent: str
 
 
 def load_session(conn: sqlite3.Connection, token: str | None) -> Session | None:
+    conn = db.web(conn)  # the web database: never waits for the index
     if not token or len(token) > 100:
         return None
     now = time.time()
@@ -274,11 +285,13 @@ def load_session(conn: sqlite3.Connection, token: str | None) -> Session | None:
 
 
 def end_session(conn: sqlite3.Connection, token: str | None) -> None:
+    conn = db.web(conn)  # the web database: never waits for the index
     if token:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_digest(token),))
 
 
 def end_all_sessions(conn: sqlite3.Connection, user_id: int | None = None) -> int:
+    conn = db.web(conn)  # the web database: never waits for the index
     if user_id is None:
         return conn.execute("DELETE FROM sessions").rowcount
     return conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
@@ -290,6 +303,7 @@ def end_all_sessions(conn: sqlite3.Connection, user_id: int | None = None) -> in
 def event(conn: sqlite3.Connection, kind: str, username: str = "", ip: str = "", detail: str = "",
           in_tx: bool = False) -> None:
     """Add a line to the security log (shown in Setup). Never pass secrets."""
+    conn = db.web(conn)  # the web database: never waits for the index
     conn.execute("INSERT INTO security_log(at, event, username, ip, detail) VALUES (?, ?, ?, ?, ?)",
                  (time.time(), kind, username[:64], ip[:64], detail[:500]))
     if not in_tx:
@@ -297,6 +311,7 @@ def event(conn: sqlite3.Connection, kind: str, username: str = "", ip: str = "",
 
 
 def recent_events(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]:
+    conn = db.web(conn)  # the web database: never waits for the index
     return conn.execute("SELECT * FROM security_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
 
@@ -356,6 +371,7 @@ class SetupCode:
 
 def bootstrap(conn: sqlite3.Connection, admin_password: str | None, setup: SetupCode) -> None:
     """At start: create the admin from the environment, or announce the setup code."""
+    conn = db.web(conn)  # the web database: never waits for the index
     if has_admin(conn):
         return
     if admin_password:

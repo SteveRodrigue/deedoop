@@ -13,7 +13,7 @@ The template maps:
 |---|---|---|
 | `/mnt` | `/mnt` | **read-only**, always |
 | `/mnt/diskN/<folder>` (optional, one per folder) | the same path | read-write: the folders deedoop may change (see below) |
-| `/config` | `/mnt/user/appdata/deedoop` | read-write (index database) |
+| `/config` | `/mnt/user/appdata/deedoop` | read-write (index database `deedoop.db`, and `deedoop-web.db` with the account, sessions, security log and settings) |
 | `/var/local/emhttp` | `/var/local/emhttp` | **read-only**: Unraid's array status, so jobs wait during a parity check ([Parity checks](install-unraid.md#parity-checks)) |
 | `8080` | `8080` | web UI |
 

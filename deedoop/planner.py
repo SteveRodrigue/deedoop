@@ -30,7 +30,6 @@ STATS: list[tuple[str, str | None, str]] = [
     ("archives", "archives_set", "2000 4"),
     ("marks", "marks_keep", "50000 3"),
     ("marks", "marks_size", "50000 5 1"),
-    ("settings", "sqlite_autoindex_settings_1", "40 1"),
     ("summaries", "sqlite_autoindex_summaries_1", "20 1"),
     ("jobs", None, "5000"),
     ("benchmarks", None, "20"),
@@ -39,18 +38,14 @@ STATS: list[tuple[str, str | None, str]] = [
     ("actions", None, "500"),
     ("reviews", "reviews", "10000 1 1"),
     ("media_reviews", "media_reviews", "5000 1 1"),
-    ("users", "sqlite_autoindex_users_1", "1 1"),
-    ("sessions", "sessions", "20 1"),
-    ("login_attempts", "login_attempts_ip", "1000 50 1"),
-    ("login_attempts", "login_attempts_at", "1000 1"),
-    ("lockouts", "lockouts", "5 1"),
+    # accounts, sessions, throttling, security log and settings: the web database (db.web)
 ]
 
 DEFAULT_SIZED = frozenset({
     # as big as the index: SQLite's own assumption (about a million rows) fits
     "files", "hashes", "groups", "group_members", "media", "av", "fingerprints", "same_content",
     "sidecar_json", "sidecars", "similar_pairs", "media_pairs", "plan_items", "action_items",
-    "scan_log", "security_log",
+    "scan_log",
     # few rows, but every file query joins it: SQLite must keep starting from the files
     "roots",
 })
