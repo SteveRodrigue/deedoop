@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.41.4] - 2026-12-07
+
+After a change, the archives' coverage is updated from the archive files that share content with what changed, instead of rechecking every file of every such archive. ([#124](https://github.com/SteveRodrigue/deedoop/pull/124))
+
+### Changed
+
+- A change or its Undo reads the status of the archive members that share content with the changed files (the same bytes, the same photo or a similar photo) before and after, and moves each archive's coverage counts by the difference. It used to work out every member of every archive that shares anything with them again: 3 minutes for 25 archives after a change on a 1.9M-file index. An archive that is itself removed or put back is still worked out whole.
+
 ## [0.41.3] - 2026-12-07
 
 After a change or an Undo the page totals move by what changed instead of being counted again, and searching or filtering Duplicates, the Changes list and song or video decisions no longer read the whole index. ([#123](https://github.com/SteveRodrigue/deedoop/pull/123))
