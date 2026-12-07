@@ -104,8 +104,9 @@ def plan(st: dict, disk_free: int) -> tuple[str | None, str]:
 
 
 class Compactor:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, in_ram: bool = False):
         self.db_path = Path(db_path)
+        self.in_ram = in_ram  # the index kept in RAM (ramindex.py): no seeks, nothing to put in order
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._conn: sqlite3.Connection | None = None
@@ -174,7 +175,7 @@ class Compactor:
             self._conn = conn
         try:
             st = stats(conn)
-            if st["auto_vacuum"] == 2:
+            if st["auto_vacuum"] == 2 and not self.in_ram:
                 st["order"] = in_order(conn)
             what, why = plan(st, shutil.disk_usage(self.db_path.parent).free)
             if what is None:

@@ -78,6 +78,7 @@ def reset_password(stdin: bool = False) -> int:
     from . import auth, db
 
     cfg = load()
+    db.set_web_home(cfg.config_dir if cfg.index_ram is not None else None)  # the account lives in appdata
     db.init(cfg.db_path)
     conn = db.connect(cfg.db_path)
     try:

@@ -10,6 +10,7 @@ import datetime as dt
 import errno
 import io
 import json
+import logging
 import os
 import stat as stat_mod
 import threading
@@ -42,6 +43,7 @@ from .. import (
     pace,
     plans,
     queries,
+    ramindex,
     resources,
     restarts,
     review_sort,
@@ -177,6 +179,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                tls_info: TlsInfo | None = None) -> FastAPI:
     cfg = cfg or load_config()
     applog.install()  # the "deedoop itself" log, from the database upgrade on
+    where = ramindex.prepare(cfg)  # the index kept in RAM: the newest copy first (ramindex.py)
+    if where != "off":
+        logging.getLogger("deedoop.ramindex").warning("Index in RAM at %s: %s", cfg.db_path, where)
     db.init(cfg.db_path)
     # Thumbnails of photos with damaged EXIF made Pillow print warnings with no file
     # name into the container log; scans record them, with the path, in the scan log.
@@ -588,7 +593,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                           disks=(dsnap.value or {}).get("disks", []),
                           settings=(s := db.get_settings(c)), methods_on=scanners.methods(s),
                           raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice),
-                          index_on_array=pace.index_on_array(cfg.config_dir, cfg.mnt), **job_view(c))
+                          index_on_array=pace.index_on_array(cfg.db_path.parent, cfg.mnt),
+                          ram=worker.saver if worker.saver.enabled else None, **job_view(c))
         finally:
             c.close()
 

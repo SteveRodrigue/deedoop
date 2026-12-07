@@ -215,3 +215,14 @@ def test_a_small_index_is_never_rewritten_for_its_order(unraid):
     assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.9}, 10 << 30)[0] is None
     assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.1}, 1 << 30)[0] is None  # no room
     assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.1}, 10 << 30)[0] == "defragment"
+
+
+def test_an_index_kept_in_ram_is_never_rewritten_for_its_order(unraid, monkeypatch):
+    """In RAM there are no seeks to save (ramindex.py); its saved copy comes out in order anyway."""
+    monkeypatch.setattr(compact, "DEFRAG_TREES", ("files", "hashes"))
+    c = db.connect(unraid.db_path)
+    c.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    c.execute("VACUUM")
+    c.close()
+    _scatter(unraid.db_path)
+    assert Compactor(unraid.db_path, in_ram=True).run_once()["done"] != "defragment"
