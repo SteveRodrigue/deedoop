@@ -401,12 +401,16 @@
       <strong>Tools, New Permissions</strong> fixes that.</p>
   </details>
   <form method="post" action="/setup/changes">{% include "_csrf.html" %}
-    <label class="radio"><input type="checkbox" name="allow_changes" value="1" {{ "checked" if settings.allow_changes }}>
-      <strong>Allow changes:</strong> moving duplicates to quarantine, replacing them with hardlinks, and applying saved plans</label>
-    <label class="radio"><input type="checkbox" name="allow_direct_delete" value="1" {{ "checked" if settings.allow_direct_delete }}>
-      Also offer <strong>delete permanently</strong>, which skips the quarantine and cannot be undone</label>
+    <label class="radio long"><input type="checkbox" name="allow_changes" value="1" {{ "checked" if settings.allow_changes }}>
+      <span><strong>Allow changes:</strong> moving duplicates to quarantine, replacing them with hardlinks, and applying saved plans</span></label>
+    <label class="radio long"><input type="checkbox" name="allow_direct_delete" value="1" {{ "checked" if settings.allow_direct_delete }}>
+      <span>Also offer <strong>delete permanently</strong>, which skips the quarantine and cannot be undone</span></label>
     <label>Delete quarantined files after <input type="number" name="quarantine_days" min="0" max="3650" value="{{ settings.quarantine_days }}" style="width:5em"> days
       <span class="muted small">(0 keeps them until you empty the quarantine)</span></label>
+    <label class="radio long"><input type="checkbox" name="paranoid_checks" value="1" {{ "checked" if settings.paranoid_checks }}>
+      <span><strong>Paranoid mode:</strong> read both copies again before a file is deleted for good, emptied from the quarantine or
+      replaced with a hardlink. <span class="muted small">Slow for big files (two 3 GB videos take about a minute). Off, deedoop
+      trusts the scan's hash while the size and date are unchanged.</span></span></label>
     <p class="muted small">The quarantine is a hidden <span class="mono">.deedoop-quarantine</span> folder inside each share folder on each disk
       (or at the top of the writable folder, when only a subfolder is writable), so a file is renamed, not copied, stays on its disk,
       and does not create a new share. Scans skip it.</p>

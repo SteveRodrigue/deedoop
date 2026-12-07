@@ -792,7 +792,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.post("/setup/changes")
     def setup_changes(request: Request, allow_changes: str = Form(""), allow_direct_delete: str = Form(""),
-                      quarantine_days: int = Form(30),
+                      quarantine_days: int = Form(30), paranoid_checks: str = Form(""),
                       password: Annotated[str, Form(max_length=auth.MAX_PASSWORD)] = ""):
         c = conn()
         try:
@@ -803,7 +803,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 return RedirectResponse(f"/setup?error={_q(err)}#changes", status_code=303)
             db.set_settings(c, {"allow_changes": bool(allow_changes),
                                 "allow_direct_delete": bool(allow_changes) and bool(allow_direct_delete),
-                                "quarantine_days": max(0, min(quarantine_days, 3650))})
+                                "quarantine_days": max(0, min(quarantine_days, 3650)),
+                                "paranoid_checks": bool(paranoid_checks)})
         finally:
             c.close()
         return RedirectResponse("/setup?saved=changes#changes", status_code=303)

@@ -391,7 +391,7 @@ PHASE_NAMES = {
     "similar": "Finding similar photos", "metadata": "Reading metadata", "probe": "Reading video and audio headers",
     "hash_stream": "Hashing video and audio streams", "hash_partial": "Quick hashing same-size files",
     "hash_full": "Full hashing likely duplicates", "group": "Building duplicate groups", "done": "Finishing",
-    "changes": "Changing files", "undo": "Undoing",
+    "changes": "Changing files", "undo": "Undoing", "purge": "Emptying the quarantine",
     "fp_audio": "Fingerprinting songs", "fp_video": "Fingerprinting videos",
     "media_pairs": "Finding re-encoded songs and videos", "totals": "Updating the page totals",
 }

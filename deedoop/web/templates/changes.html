@@ -114,7 +114,7 @@
       <td><a href="/changes/{{ a.id }}">{{ a.label }}</a><div class="muted small">{{ modes.get(a.mode, "Move files") if a.kind == "remove" else "Move files" }}</div></td>
       <td><span class="pill {{ 'ok' if a.state == 'done' else 'warn' if a.state in ('failed', 'stopped') else '' }}">{{ a.state }}</span>{% if a.busy %} <span class="pill">working</span>{% endif %}</td>
       <td class="num hide-phone">{{ "{:,}".format(a.counts.get("done", 0) + a.counts.get("purged", 0)) }} of {{ "{:,}".format(a.total) }}</td>
-      <td class="small hide-phone">{% if a.quarantined %}{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}{% if a.undo_failed %} <span class="pill warn">undo failed</span>{% endif %}{% elif a.purged_at %}<span class="muted">emptied</span>{% else %}<span class="muted">none</span>{% endif %}</td>
+      <td class="small hide-phone">{% if a.quarantined %}{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}{% if a.undo_failed %} <span class="pill warn">undo failed</span>{% elif a.kept_back %} <span class="pill warn">kept back</span>{% endif %}{% elif a.purged_at %}<span class="muted">emptied</span>{% else %}<span class="muted">none</span>{% endif %}</td>
       <td class="muted small col-mtime">{{ a.created_at | time }}</td>
     </tr>
     {% endfor %}

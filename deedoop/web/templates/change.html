@@ -19,6 +19,7 @@
       · {{ a.done_bytes | bytes }}</dd>
     {% if a.quarantined %}<dt>Quarantine</dt><dd>{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}
       {% if a.undo_failed %}<span class="small">{{ "{:,}".format(a.undo_failed) }} could not be put back by Undo (see below), so they are kept until you undo again or empty the quarantine</span>
+      {% elif a.kept_back %}<span class="small">{{ "{:,}".format(a.kept_back) }} kept because the copy you kept no longer matches (see below); Undo puts them back</span>
       {% elif gate.quarantine_days and a.finished_at %}<span class="muted small">deleted automatically after {{ gate.quarantine_days }} days</span>{% endif %}</dd>{% endif %}
   </dl>
   {% if not a.busy and gate.open %}

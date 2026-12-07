@@ -262,7 +262,7 @@ def test_archive_scanner_off_leaves_archives_closed(unraid, conn):
 @needs_ffmpeg
 def test_removing_a_retagged_copy_checks_the_streams_again(unraid, conn, music):
     scan(unraid)
-    db.set_settings(conn, {"allow_changes": True})
+    db.set_settings(conn, {"allow_changes": True, "paranoid_checks": True})
     keep = conn.execute("SELECT id FROM files WHERE name = 'clip.mp4'").fetchone()[0]
     gid = conn.execute("SELECT group_id FROM group_members m JOIN groups g ON g.id = m.group_id "
                        "WHERE m.file_id = ? AND g.method = 'media'", (keep,)).fetchone()[0]
@@ -280,8 +280,14 @@ def test_removing_a_retagged_copy_checks_the_streams_again(unraid, conn, music):
         f.write(data[: st.st_size].ljust(st.st_size, b"\0"))
     os.utime(mkv, ns=(st.st_atime_ns, st.st_mtime_ns))
     changes.run_action(changes.RunContext(unraid.db_path, unraid.mnt, aid, Control(), Status()))
+    # The quarantine move is a rename; the streams are read again when it is emptied.
+    item = conn.execute("SELECT status, dst_path FROM action_items WHERE action_id = ?", (aid,)).fetchone()
+    assert item["status"] == "done"
+    changes.run_purge(changes.RunContext(unraid.db_path, unraid.mnt, aid, Control(), Status()))
     item = conn.execute("SELECT status, note FROM action_items WHERE action_id = ?", (aid,)).fetchone()
-    assert item["status"] == "skipped" and mkv.exists()
+    assert item["status"] == "done" and item["note"].startswith(changes.KEPT_BACK)
+    changes.run_undo(changes.RunContext(unraid.db_path, unraid.mnt, aid, Control(), Status()))
+    assert mkv.exists()
 
 
 @needs_ffmpeg
