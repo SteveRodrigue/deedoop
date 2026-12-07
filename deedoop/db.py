@@ -824,6 +824,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "allow_changes": False,
     "allow_direct_delete": False,  # removals skip the quarantine (cannot be undone)
     "quarantine_days": 30,         # quarantined files are deleted after this many days; 0 keeps them
+    # Paranoid mode: read both copies again (hash, decode) before a delete, a
+    # hardlink or emptying the quarantine. Off: the scan's hash plus unchanged
+    # size and date are trusted (Steve, 2026-12-07).
+    "paranoid_checks": False,
     # Milestone 6.5: what people who are not signed in can see. False: a status
     # page and the sign-in form only. True: every page, read-only.
     "public_view": False,

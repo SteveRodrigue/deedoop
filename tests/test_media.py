@@ -262,7 +262,7 @@ def test_archive_scanner_off_leaves_archives_closed(unraid, conn):
 @needs_ffmpeg
 def test_removing_a_retagged_copy_checks_the_streams_again(unraid, conn, music):
     scan(unraid)
-    db.set_settings(conn, {"allow_changes": True})
+    db.set_settings(conn, {"allow_changes": True, "paranoid_checks": True})
     keep = conn.execute("SELECT id FROM files WHERE name = 'clip.mp4'").fetchone()[0]
     gid = conn.execute("SELECT group_id FROM group_members m JOIN groups g ON g.id = m.group_id "
                        "WHERE m.file_id = ? AND g.method = 'media'", (keep,)).fetchone()[0]

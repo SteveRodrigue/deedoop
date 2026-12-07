@@ -21,13 +21,15 @@ Before touching a file deedoop checks, for every file:
   (a hardlink),
 * a move's destination is still free.
 
-Before a step that cannot be undone (a direct delete, a hardlink, emptying
-the quarantine) the two copies are also read again: for exact duplicates both
-are hashed, for "same photo, other metadata" both images are decoded, for
-"same recording" both streams are hashed. A move to the quarantine skips that
-read, so it stays a rename (two 3 GB videos took a minute each to read again,
-found live 2026-12-06); the read happens when the quarantine is emptied, and a
-file whose kept copy no longer matches stays in the quarantine (``KEPT_BACK``).
+A file that was hashed by the scan and is unchanged (size and date) is
+trusted: a move to the quarantine is a rename that reads nothing (two 3 GB
+videos took a minute each to read again, found live 2026-12-06). Emptying the
+quarantine checks the kept copy the same way (still there, unchanged, at its
+old place or where Organize moved it). In **paranoid mode** (Setup, off by
+default) both copies are also read again before a delete, a hardlink or
+emptying the quarantine: exact duplicates hashed, "same photo, other metadata"
+images decoded, "same recording" streams hashed. A quarantined file whose kept
+copy fails a check stays in the quarantine (``KEPT_BACK``).
 
 You can also mark every copy of a file for removal ("Mark all for removal" in
 Duplicates, "Remove both" in Review) when you want none of them. Those marks
@@ -1033,7 +1035,7 @@ def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control,
 
 
 def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | None = None,
-            status: Status | None = None) -> dict:
+            status: Status | None = None, paranoid: bool = False) -> dict:
     src, keep = item["src_path"], item["keep_path"]
     if w is not None:  # issue #64: checked again, a change may have been queued since this one
         if item["file_id"] in w.kept:
@@ -1070,10 +1072,10 @@ def _remove(item: sqlite3.Row, mode: str, mnt: Path, ctl: Control, w: Waiting | 
             raise Skip("on another disk: a hardlink needs both copies on the same disk")
         if not writable.current(mnt).same_folder(src, keep):
             raise Skip(SKIP_HARDLINK)
-    if mode != "quarantine":
-        # A delete cannot be undone and a hardlink swaps the content: read both
-        # copies now. A quarantine move is a rename that Undo reverses; the read
-        # waits until the quarantine is emptied (see run_purge).
+    if mode != "quarantine" and paranoid:
+        # Paranoid mode: a delete cannot be undone and a hardlink swaps the
+        # content, so read both copies now. A quarantine move is a rename that
+        # Undo reverses; its read waits until the quarantine is emptied (run_purge).
         _verify_same(item, ctl, status=status)
     ctl.checkpoint()
     if mode == "delete":
@@ -1475,6 +1477,7 @@ def run_action(ctx: RunContext) -> dict:
         ctx.status.set(phase="changes", action=a["id"], todo=total, done=done, current="")
         state = "done"
         w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
+        paranoid = bool(db.get_settings(conn)["paranoid_checks"])
         try:
             for it in items:
                 ctx.control.checkpoint()
@@ -1492,7 +1495,7 @@ def run_action(ctx: RunContext) -> dict:
                     elif it["method"] in ARCHIVE_METHODS:
                         res = _remove_archive(conn, it, a["mode"], ctx.mnt, ctx.control, w)
                     else:
-                        res = _remove(it, a["mode"], ctx.mnt, ctx.control, w, ctx.status)
+                        res = _remove(it, a["mode"], ctx.mnt, ctx.control, w, ctx.status, paranoid)
                     _record_done(conn, a, it, res.get("note", ""), res.get("made_dirs", []))
                 except Stopped:
                     # stopped before anything on disk changed (every checkpoint comes first)
@@ -1630,6 +1633,7 @@ def run_purge(ctx: RunContext) -> dict:
         purged = kept = 0
         roots = set()
         ctx.status.set(phase="purge", action=a["id"], todo=len(items), done=0, current="")
+        paranoid = bool(db.get_settings(conn)["paranoid_checks"])
         for n, it in enumerate(items):
             ctx.control.checkpoint()
             ctx.status.set(done=n)
@@ -1640,7 +1644,7 @@ def run_purge(ctx: RunContext) -> dict:
             if not writable.current(ctx.mnt).writable(q):
                 continue  # its folder is no longer writable: left for a later purge
             ctx.status.set(current=it["src_user"] or it["src_path"])
-            if why := _still_kept_elsewhere(conn, a, it, q, ctx):
+            if why := _still_kept_elsewhere(conn, a, it, q, ctx, paranoid):
                 kept += 1
                 conn.execute("UPDATE action_items SET note = ? WHERE action_id = ? AND seq = ?",
                              (KEPT_BACK + why, a["id"], it["seq"]))
@@ -1673,11 +1677,11 @@ def run_purge(ctx: RunContext) -> dict:
         conn.close()
 
 
-def _still_kept_elsewhere(conn, a, it, q: str, ctx: RunContext) -> str:
+def _still_kept_elsewhere(conn, a, it, q: str, ctx: RunContext, paranoid: bool = False) -> str:
     """Before a quarantined copy is deleted for good: "" when the copy you
-    kept still holds the same content, else why it does not. The move to the
-    quarantine did not read the two files (it is a rename), so this is where
-    they are read again (rule SC2: never lose the last copy)."""
+    kept is still there and unchanged (size and date: the scan's hash is
+    trusted), else why not (rule SC2: never lose the last copy). In paranoid
+    mode both files are read again too."""
     if a["kind"] != "remove" or a["mode"] != "quarantine" or it["keep_id"] is None:
         return ""  # a plan's move, an archive, a hardlink (checked when linked) or no copy kept by your choice
     if it["method"] not in CHECKED_METHODS:
@@ -1686,16 +1690,16 @@ def _still_kept_elsewhere(conn, a, it, q: str, ctx: RunContext) -> str:
         _matches(q, it["size"], it["mtime_ns"])
     except Skip as e:
         return f"the file in the quarantine: {e}"
-    # The kept copy where it was, or where the index says it is now (Organize may have moved it).
-    places = [(it["keep_path"], it["keep_size"], it["keep_mtime"])]
-    r = conn.execute("SELECT r.path, f.dir, f.name, f.size, f.mtime_ns FROM files f JOIN roots r ON r.id = f.root_id "
+    # The kept copy where it was, or where the index says it is now (Organize
+    # may have moved it), with the size and date it had when it was hashed.
+    places = [it["keep_path"]]
+    r = conn.execute("SELECT r.path, f.dir, f.name FROM files f JOIN roots r ON r.id = f.root_id "
                      "WHERE f.id = ? AND f.state = 'present' AND f.container_id = 0", (it["keep_id"],)).fetchone()
-    if r is not None:
-        now = (_join(r["path"], r["dir"], r["name"]), r["size"], r["mtime_ns"])
-        if now != places[0]:
-            places.append(now)
+    if r is not None and (now := _join(r["path"], r["dir"], r["name"])) != places[0]:
+        places.append(now)
+    size, mtime = it["keep_size"], it["keep_mtime"]
     why = ""
-    for path, size, mtime in places:
+    for path in places:
         try:
             ks = _matches(path, size, mtime)
         except Skip as e:
@@ -1704,6 +1708,8 @@ def _still_kept_elsewhere(conn, a, it, q: str, ctx: RunContext) -> str:
         qs = os.lstat(q)
         if (qs.st_dev, qs.st_ino) == (ks.st_dev, ks.st_ino):
             return "it is the same file as the copy you kept"
+        if not paranoid:
+            return ""
         try:
             _verify_same(it, ctx.control, src=q, keep=path, keep_size=size, keep_mtime=mtime, status=ctx.status)
             return ""

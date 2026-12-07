@@ -96,7 +96,7 @@ def test_quarantine_undo_and_purge(unraid, conn, dups):
 
 def test_every_file_is_checked_again(unraid, conn, dups):
     m = dups
-    allow(conn)
+    allow(conn, paranoid_checks=True)
     write(m / "disk1/Photos/b.bin", DATA[:200_000])
     write(m / "disk2/Photos/b.bin", DATA[:200_000])
     write(m / "disk1/Photos/c.bin", DATA[:100_000])
@@ -127,7 +127,7 @@ def test_every_file_is_checked_again(unraid, conn, dups):
     assert Path(changed).exists() and not Path(forged).exists()
     q = next(i["dst_path"] for i in changes.action_items(conn, aid)[0] if i["status"] == "done")
 
-    # Emptying the quarantine reads both copies: they differ, so the file is kept back.
+    # Paranoid mode: emptying the quarantine reads both copies; they differ, so the file is kept back.
     assert run(unraid, aid, changes.run_purge) == {"purged": 0, "kept": 1}
     assert Path(q).exists()
     item = next(i for i in changes.action_items(conn, aid)[0] if i["status"] == "done")
@@ -140,9 +140,9 @@ def test_every_file_is_checked_again(unraid, conn, dups):
     assert Path(forged).exists() and not Path(q).exists()
 
 
-def test_a_delete_reads_both_copies_first(unraid, conn, dups):
+def test_paranoid_mode_reads_both_copies_before_a_delete(unraid, conn, dups):
     m = dups
-    allow(conn, allow_direct_delete=True)
+    allow(conn, allow_direct_delete=True, paranoid_checks=True)
     gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
     changes.mark_group(conn, gid, fid(conn, "a.bin"))
     forged = m / "disk2/Photos/old/a copy.bin"
@@ -174,6 +174,7 @@ def test_quarantine_moves_without_reading_the_files(unraid, conn, dups, monkeypa
     q = m / f"disk2/Photos/.deedoop-quarantine/{aid}/old/a copy.bin"
     assert q.read_bytes() == DATA
     monkeypatch.undo()
+    allow(conn, paranoid_checks=True)  # Setup's paranoid mode: emptying reads both copies, with progress
 
     steps = []
     status = Status()
@@ -188,6 +189,47 @@ def test_quarantine_moves_without_reading_the_files(unraid, conn, dups, monkeypa
     assert changes.run_purge(changes.RunContext(unraid.db_path, m, aid, Control(), status)) == {"purged": 1}
     assert not q.exists() and (m / "disk1/Photos/keep/a.bin").read_bytes() == DATA
     assert steps and steps[-1].startswith("reading both copies again: 600.0 KB of 600.0 KB")
+
+
+def test_without_paranoid_mode_nothing_is_read_again(unraid, conn, dups, monkeypatch):
+    """Steve (2026-12-07): a file that was hashed, then quarantined, is safe
+    to delete. Off by default, the re-read is skipped for a delete and when the
+    quarantine is emptied; a kept copy that changed or vanished still stops it."""
+    m = dups
+    allow(conn, allow_direct_delete=True)
+    assert db.get_settings(conn)["paranoid_checks"] is False
+
+    def no_reading(*a, **kw):
+        raise AssertionError("nothing is read again without paranoid mode")
+
+    monkeypatch.setattr(changes, "full_hash", no_reading)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    keep = m / "disk1/Photos/keep/a.bin"
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "quarantine")
+    assert run(unraid, aid)["done"] == 1
+    q = m / f"disk2/Photos/.deedoop-quarantine/{aid}/old/a copy.bin"
+    os.utime(keep, ns=(0, 10**18))  # the kept copy changed after the move: kept back
+    assert run(unraid, aid, changes.run_purge) == {"purged": 0, "kept": 1}
+    assert q.exists()
+    item = changes.action_items(conn, aid)[0][0]
+    assert item["note"] == changes.KEPT_BACK + "the copy you kept: the file changed since the last scan"
+    run(unraid, aid, changes.run_undo)
+
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid)
+    assert run(unraid, aid, changes.run_purge) == {"purged": 1}
+    assert not q.exists() and keep.read_bytes() == DATA
+
+    write(m / "disk2/Photos/again.bin", DATA)
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, m, "delete")
+    assert run(unraid, aid)["done"] == 1 and not (m / "disk2/Photos/again.bin").exists()
 
 
 def test_emptying_finds_a_kept_copy_that_organize_moved(unraid, conn, dups):
@@ -306,6 +348,11 @@ def test_pages(unraid, conn, dups):
         assert "turned off" in r.text
         r = client.post("/setup/changes", data={"allow_changes": "1", "quarantine_days": "7"})
         assert "writable</span>" in r.text and "changes allowed" in r.text
+        assert 'name="paranoid_checks"' in r.text and not db.get_settings(conn)["paranoid_checks"]
+        client.post("/setup/changes", data={"allow_changes": "1", "quarantine_days": "7", "paranoid_checks": "1"})
+        assert db.get_settings(conn)["paranoid_checks"] is True
+        client.post("/setup/changes", data={"allow_changes": "1", "quarantine_days": "7"})
+        assert db.get_settings(conn)["paranoid_checks"] is False
         r = client.post("/changes/remove", data={"mode": "delete"})
         assert "Type DELETE" in r.text
         r = client.post("/changes/remove", data={"mode": "quarantine"})
