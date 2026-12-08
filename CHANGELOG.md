@@ -11,6 +11,15 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.42.1] - 2026-12-08
+
+Browse's music view, artist pages and date, camera, GPS and no-date filters answer in seconds on a big index read from an array disk. ([#128](https://github.com/SteveRodrigue/deedoop/pull/128))
+
+### Fixed
+
+- Browse: the music view of a share no longer counts every song on each visit. The artists are saved by jobs (scan, change, undo, Recount totals), and a change or Undo adjusts them by what it touched. Measured cold on a simulated array disk with 460,000 songs: 402 s → 2 s.
+- Browse: one artist's songs come from a new index (195 s → 9–21 s cold). A year or camera filter reads the photos in date order from an index and stops when the page is full (84 s → 8 s). "No GPS" and "No date" test an index before reading each file (350 s → 31 s).
+
 ## [0.42.0] - 2026-12-07
 
 Servers without a cache pool or SSD can keep the index in RAM, with a copy saved to appdata, so pages answer at once even during a scan. ([#127](https://github.com/SteveRodrigue/deedoop/pull/127))
