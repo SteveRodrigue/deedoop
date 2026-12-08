@@ -81,8 +81,88 @@ def test_music_lists_each_artist_once(conn):
         fid = _file(conn, r, "Lanterns", f"{i}.flac", "flac")
         conn.execute("INSERT INTO av(file_id, kind, artist, album, probed_at) VALUES (?, 'audio', ?, 'A', 0)",
                      (fid, "Lanterns" if i < 4 else "Tidewater"))
-    m = queries.music(conn, queries.BrowseFilter(loc="share:Music"))
-    assert [(a["name"], a["tracks"]) for a in m["artists"]] == [("Lanterns", 4), ("Tidewater", 2)]
+    for dir_ in ("Lanterns", ""):   # a folder counts live, the share reads the saved totals
+        m = queries.music(conn, queries.BrowseFilter(loc="share:Music", dir=dir_), queries.music_totals(conn))
+        assert [(a["name"], a["tracks"], a["albums"]) for a in m["artists"]] == [("Lanterns", 4, 1), ("Tidewater", 2, 1)]
+
+
+def _song(c, root: int, d: str, name: str, artist: str | None, album: str | None, album_artist: str | None = None,
+          seconds: int = 100) -> int:
+    fid = _file(c, root, d, name, "flac")
+    c.execute("INSERT INTO av(file_id, kind, artist, album, album_artist, duration, probed_at) "
+              "VALUES (?, 'audio', ?, ?, ?, ?, 0)", (fid, artist, album, album_artist, seconds))
+    return fid
+
+
+def test_music_view_of_a_share_reads_the_artists_a_job_saved(unraid, conn, monkeypatch):
+    """Found live (0.42.0, Browse "still unresponsive"): the music view of a
+    share counted every song on each visit: 400 s on a cold simulated array
+    disk for 460,000 songs, and 195 s for one artist's page."""
+    r1, r2 = _root(conn, "disk1", "Music"), _root(conn, "disk2", "Music")
+    _song(conn, r1, "Lanterns/One", "1.flac", "Lanterns", "One")
+    _song(conn, r2, "Lanterns/One", "2.flac", "Lanterns", "One")       # the same album on another disk
+    _song(conn, r2, "Lanterns/Two", "1.flac", "Guest", "Two", album_artist="Lanterns")
+    _song(conn, r1, "misc", "x.flac", None, None)
+
+    def counted(*_a, **_k):
+        raise AssertionError("the music view counted every song")
+
+    real = queries.music_totals
+    monkeypatch.setattr(queries, "music_totals", counted)
+    with make_client(unraid) as client:
+        page = client.get("/browse?loc=share:Music&view=music").text
+        assert "The artists fill in at the end of the next scan" in page
+        monkeypatch.setattr(queries, "music_totals", real)
+        totals.refresh(conn, "scan", None, ["music"])
+        monkeypatch.setattr(queries, "music_totals", counted)
+        page = client.get("/browse?loc=share:Music&view=music").text
+        assert "The artists fill in" not in page
+        assert re.search(r"Lanterns</a>\s*<div[^>]*>2 albums · 3 tracks", page), page
+        assert "(no artist)" in page
+        sqls = []
+        conn.set_trace_callback(sqls.append)
+        page = client.get("/browse?loc=share:Music&view=music&artist=Lanterns").text
+        conn.set_trace_callback(None)
+        assert page.count('href="/file/') == 3
+    assert "music" in totals.COMPUTES
+
+
+def test_an_artist_and_a_date_are_read_through_their_indexes(conn):
+    """One artist's songs come from av_artist, a year's or a camera's photos
+    from the photo details in date order: never every file of the share."""
+    r = _root(conn, "disk1")
+    for i in range(30):
+        fid = _file(conn, r, f"d{i % 3}", f"p{i}")
+        conn.execute("INSERT INTO media(file_id, taken_at, camera, extracted_at) VALUES (?, ?, ?, 0)",
+                     (fid, None if i % 7 == 0 else f"{2000 + i % 4}-01-0{1 + i % 9} 10:00:00",
+                      "Pixel" if i % 2 else "Nikon"))
+    m = _root(conn, "disk1", "Music")
+    for i in range(10):
+        _song(conn, m, "a", f"{i}.flac", "Lanterns" if i % 2 else "Tidewater", "One")
+    sqls = []
+    conn.set_trace_callback(sqls.append)
+    pages = {}
+    for flt in (queries.BrowseFilter(loc="share:Photos", year="2001", per_page=4),
+                queries.BrowseFilter(loc="share:Photos", camera="Pixel", per_page=4),
+                queries.BrowseFilter(loc="share:Photos", camera="Nikon", year="2002", per_page=4)):
+        pages[(flt.year, flt.camera)] = [(f["taken_at"], f["camera"]) for f in _all_pages(conn, flt) and
+                                         queries.browse(conn, flt)["files"]]
+        assert queries.browse_count(conn, flt)[0] == len(_all_pages(conn, flt))
+    songs = queries.music(conn, queries.BrowseFilter(loc="share:Music", artist="Lanterns"))
+    conn.set_trace_callback(None)
+    assert sum(len(a["tracks"]) for a in songs["albums"]) == 5
+    assert all(t == "2001" for t, _c in [(x[0][:4], x[1]) for x in pages[("2001", "")]])
+    camera = pages[("", "Pixel")]
+    assert [c for _t, c in camera] == ["Pixel"] * 4
+    assert [t for t, _c in camera] == sorted(t for t, _c in camera)
+    walks = [s for s in sqls if "FROM media md CROSS JOIN files f" in s or "FROM av CROSS JOIN files f" in s]
+    assert len(walks) >= 7
+    for sql in walks:
+        plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+        assert not re.search(r"\bSCAN (?!\(subquery)", plan), plan
+        if "FROM media md" in sql and "COUNT" not in sql:  # read in the order shown, stopping at the page's end
+            assert "TEMP B-TREE" not in plan, plan
+        assert any(ix in plan for ix in ("media_taken", "media_camera", "av_artist")), plan
 
 
 def test_filter_lists_are_saved_by_jobs_and_only_read_by_the_page(unraid, conn, monkeypatch):
@@ -142,7 +222,7 @@ def _plans(conn, run) -> list[str]:
     finally:
         conn.set_trace_callback(None)
     return [" | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + s))
-            for s in sqls if "FROM files f" in s]
+            for s in sqls if "FROM files f" in s or "FROM media md" in s]
 
 
 def test_a_name_search_at_the_top_tests_names_in_the_index(conn):
@@ -193,8 +273,10 @@ def test_a_year_page_finds_its_files_from_the_indexes_first(conn):
     assert [f["name"] for f in rest["files"]] == ["n1", "n0"] and rest["next"] is None
     by_camera = queries.browse(conn, queries.BrowseFilter(loc="share:Photos", camera="Pixel 7"))
     assert [f["name"] for f in by_camera["files"]][:2] == ["n3", "n6"]       # oldest first
+    # 0.42.0: walking files_root_state still looked up every file's photo
+    # details (84 s cold for one year): the year's range of media_taken now.
     ids_plan = _plans(conn, lambda: queries.browse(conn, flt))[0]
-    assert "COVERING INDEX files_root_state" in ids_plan, ids_plan
+    assert "COVERING INDEX media_taken" in ids_plan, ids_plan
 
 
 def test_thumbnails_are_made_two_at_a_time_without_holding_page_threads(unraid, conn, monkeypatch):
@@ -246,3 +328,24 @@ def test_thumbnails_are_made_two_at_a_time_without_holding_page_threads(unraid, 
         for t in threads:
             t.join(10)
     assert most[0] == 2 and set(got.values()) == {200}
+
+
+def test_no_gps_and_no_date_skip_rows_from_the_index(conn):
+    """A "no GPS" page read each file's row and its photo details, one by
+    one, until it found a page: 350 s cold on a simulated array disk."""
+    r = _root(conn, "disk1")
+    for i in range(20):
+        fid = _file(conn, r, "d", f"n{i:02}")
+        if i % 4 == 0:
+            continue  # not a photo: no details
+        conn.execute("INSERT INTO media(file_id, taken_at, gps_lat, gps_lon, extracted_at) VALUES (?, ?, ?, ?, 0)",
+                     (fid, None if i % 3 == 0 else "2020-01-01 10:00:00", None if i % 2 else 1.0,
+                      None if i % 2 else 2.0))
+    no_gps = queries.BrowseFilter(loc="share:Photos", no_gps=True)
+    no_date = queries.BrowseFilter(loc="share:Photos", no_date=True)
+    assert [f["name"] for f in queries.browse(conn, no_gps)["files"]] == [f"n{i:02}" for i in range(1, 20, 2)]
+    assert [f["name"] for f in queries.browse(conn, no_date)["files"]] == ["n03", "n06", "n09", "n15", "n18"]
+    assert queries.browse_count(conn, no_gps) == (10, False)
+    for flt, ix in ((no_gps, "media_no_gps"), (no_date, "media_taken")):
+        plan = _plans(conn, lambda flt=flt: queries.browse(conn, flt))[0]
+        assert f"INDEX {ix}" in plan and not re.search(r"SCAN media(?! USING)", plan), plan

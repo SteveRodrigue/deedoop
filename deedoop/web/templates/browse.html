@@ -68,6 +68,7 @@
     </div>
     {% endfor %}
   </div>
+  {% elif music.pending %}<p class="muted">The artists fill in at the end of the next scan, or with <a href="/setup#totals">Recount totals</a> in Setup. Open a folder to see its artists now.</p>
   {% else %}<p class="muted">No songs with readable tags here yet. The audio scanner reads them during the next scan.</p>{% endif %}
 </section>
 {% else %}

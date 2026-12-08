@@ -960,8 +960,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             after, skip = browse_cursor(after_dir, after_name, after_root, skip)
             res = queries.browse(c, flt, after, skip) if not music_view else {
                 "subdirs": [], "files": [], "next": None, "base": queries.loc_roots(c, loc)[1]}
-            music = queries.music(c, queries.BrowseFilter(loc=loc, dir=flt.dir, artist=bq.artist)) \
-                if music_view else None
+            music = None
+            if music_view:
+                # A share's artists read every song: jobs save them (totals.py).
+                saved = totals.read(c, "music")
+                music = queries.music(c, queries.BrowseFilter(loc=loc, dir=flt.dir, artist=bq.artist),
+                                      saved.value if saved.ready else None)
             crumbs, acc = [], []
             for part in flt.dir.split("/") if flt.dir else []:
                 acc.append(part)
