@@ -50,13 +50,15 @@
   {% elif flt.method == "similar" %}
   <p><strong>{{ total_text }}</strong> groups of similar photos, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> possibly reclaimable.
     <span class="muted small">Recompressed or resized copies. These are suggestions: check them in the <a href="/review">review queue</a>;
-    they are not counted in the dashboard total. The suggested keeper has the highest resolution, then the largest file.</span></p>
+    they are not counted in the dashboard total. The suggested keeper has the highest resolution, then the largest file.
+    Groups and their "to review" counts catch up with your Review decisions at the next scan.</span></p>
   {% if not method_on %}<p class="flash err">Similar photos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% elif flt.method == "media_similar" %}
   <p><strong>{{ total_text }}</strong> groups of re-encoded songs and videos, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> possibly reclaimable.
     <span class="muted small">The same song or video at another quality or size: a FLAC and its MP3, a phone video and the copy a
     messaging app made. These are suggestions: listen to or watch them in the <a href="/review?kind=media">review queue</a>; they are
-    not counted in the dashboard total. The suggested keeper is lossless, then the highest resolution or bitrate, then the longest.</span></p>
+    not counted in the dashboard total. The suggested keeper is lossless, then the highest resolution or bitrate, then the longest.
+    Groups and their "to review" counts catch up with your Review decisions at the next scan.</span></p>
   {% if not method_on %}<p class="flash err">Re-encoded songs and videos are turned off on the <a href="/setup#scanners">Setup</a> screen.</p>{% endif %}
   {% elif flt.method == "media" %}
   <p><strong>{{ total_text }}</strong> songs and videos stored more than once with other tags, <strong>{{ 'at least ' if capped }}{{ wasted | bytes }}</strong> reclaimable.
