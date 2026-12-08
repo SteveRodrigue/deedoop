@@ -119,3 +119,31 @@ def test_the_notes_never_grow_past_their_limit(conn, monkeypatch):
     d = dirty.read(conn)
     assert d.full and not any(d.keys.values())
     assert conn.execute("SELECT COUNT(*) FROM scan_dirty").fetchone()[0] <= 2
+
+
+def test_write_pairs_writes_only_the_difference(conn):
+    from deedoop import db as dbm
+
+    r = conn.execute("INSERT INTO roots(path, disk, share, user_path, created_at) "
+                     "VALUES ('/mnt/disk1/P', 'disk1', 'P', '/mnt/user/P', 0)").lastrowid
+    ids = [conn.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+                        "VALUES (?, '', ?, 10, 0, 1, ?, 1, 'jpg', 1)", (r, f"{i}.jpg", i)).lastrowid for i in range(5)]
+    a, b, c, d, e = ids
+    cols = ("a", "b", "pdist", "ddist")
+    assert dbm.write_pairs(conn, "similar_pairs", [(a, b, 1, 1), (b, c, 2, 2), (c, d, 3, 3)], cols) == (3, 0)
+    writes = []
+    conn.set_trace_callback(lambda sql: writes.append(sql) if sql.lstrip().upper().startswith(
+        ("INSERT", "UPDATE", "DELETE")) else None)
+    # one kept, one changed, one gone, one new, one duplicate row
+    added, removed = dbm.write_pairs(conn, "similar_pairs",
+                                     [(a, b, 1, 1), (b, c, 5, 2), (d, e, 4, 4), (d, e, 9, 9)], cols)
+    conn.set_trace_callback(None)
+    assert (added, removed) == (1, 1)
+    rows = conn.execute("SELECT a, b, pdist, ddist FROM similar_pairs ORDER BY a, b").fetchall()
+    assert [tuple(x) for x in rows] == [(a, b, 1, 1), (b, c, 5, 2), (d, e, 4, 4)]
+    writes.clear()
+    conn.set_trace_callback(lambda sql: writes.append(sql) if sql.lstrip().upper().startswith(
+        ("INSERT", "UPDATE", "DELETE")) else None)
+    assert dbm.write_pairs(conn, "similar_pairs", [(a, b, 1, 1), (b, c, 5, 2), (d, e, 4, 4)], cols) == (0, 0)
+    conn.set_trace_callback(None)
+    assert writes == []  # nothing changed: nothing written
