@@ -1,9 +1,11 @@
+import json
 import os
+import time
 from pathlib import Path
 
 import pytest
 
-from deedoop import db, writable
+from deedoop import db, totals, writable
 from deedoop.config import AppConfig
 from deedoop.control import Control, Status
 from deedoop.engine import ScanContext, run_scan
@@ -52,7 +54,18 @@ def scan(cfg: AppConfig, job_id: int | None = None, control: Control | None = No
         jid = job_id or db.enqueue_job(c, "scan")
     finally:
         c.close()
-    return run_scan(ScanContext(cfg.db_path, cfg.mnt, jid, control or Control(), Status()))
+    result = run_scan(ScanContext(cfg.db_path, cfg.mnt, jid, control or Control(), Status()))
+    # As the worker records it: the next scan with the same settings looks only
+    # at what changed since (engine.last_scan_like).
+    c = db.connect(cfg.db_path)
+    try:
+        c.execute("UPDATE jobs SET state = 'done', finished_at = ?, progress = ? WHERE id = ?",
+                  (time.time(), json.dumps({"result": result}), jid))
+        if not result.get("unchanged"):
+            totals.refresh(c, "scan", jid)
+    finally:
+        c.close()
+    return result
 
 
 # -- signed-in web clients (milestone 6.5) ----------------------------------------

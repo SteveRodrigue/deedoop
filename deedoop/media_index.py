@@ -18,7 +18,7 @@ import sqlite3
 import time
 from collections import defaultdict
 
-from . import av, db, media_similar, pace, scanners
+from . import av, db, dirty, media_similar, pace, scanners
 from .categories import group_category
 
 FLUSH = 50
@@ -46,6 +46,9 @@ def after_hashes(scan) -> None:
 def group(scan) -> dict:
     if scan.once("media_group"):
         return {}
+    ch = getattr(scan, "changed", None)
+    if ch is not None and dirty.MEDIA not in ch.flags:
+        return {}  # no song or video's details or fingerprint changed: the groups stay (dirty.py)
     res = rebuild_media_groups(scan.conn, scanners.media_exts(scan.settings), scan.min_size)
     _drop_stale_marks(scan.conn)
     return {"media_groups": res["groups"], "media_wasted": res["wasted"], **media_similar.group(scan)}
@@ -85,7 +88,7 @@ def probe_candidates(conn: sqlite3.Connection, exts: list[str], disk: str | None
     one = [disk] if disk is not None else []
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, f.ext, r.disk, r.path AS root_path
-            {_LOOSE} AND f.ext IN ({_marks(len(exts))})
+            {_LOOSE} AND f.ext IN ({_marks(len(exts))}){dirty.narrow(conn)}
               AND NOT EXISTS (SELECT 1 FROM av WHERE av.file_id = f.id) {"AND r.disk = ?" if one else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
         [*exts, *one],
@@ -150,7 +153,7 @@ def stream_candidates(conn: sqlite3.Connection, exts: list[str], min_size: int =
     cluster are not all byte-identical. Files already hashed are left out,
     but still count as partners for new files. With ``disk``, only the files
     on that disk are returned; their partners may be on any disk."""
-    if not exts:
+    if not exts or not dirty.anything_touched(conn):
         return []
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, f.ext, r.disk, r.path AS root_path,

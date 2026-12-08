@@ -177,7 +177,8 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
         except Exception as e:
             log.exception("job %s failed", job["id"])
             state, error = "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=5)}"
-        if job["type"] in totals.WRITES_TOTALS and state in ("done", "failed"):
+        unchanged = job["type"] == "scan" and isinstance(result, dict) and result.get("unchanged")
+        if job["type"] in totals.WRITES_TOTALS and state in ("done", "failed") and not unchanged:
             # The pages' totals, worked out now while the index is in memory
             # (totals.py). A stopped job keeps the last ones; Recount fixes them.
             status.set(phase="totals", current="")

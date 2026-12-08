@@ -43,7 +43,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from . import av, db, pace, review_sort, scanners
+from . import av, db, dirty, pace, review_sort, scanners
 from .categories import group_category
 from .similar import _DCT32
 
@@ -142,7 +142,7 @@ def fp_candidates(conn: sqlite3.Connection, kind: str, disk: str | None = None) 
     least = AUDIO_MIN_DURATION if kind == "audio" else VIDEO_MIN_DURATION
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, r.disk, r.path AS root_path, av.duration
-            {_LOOSE} AND av.kind = ? AND av.duration >= ?
+            {_LOOSE} AND av.kind = ? AND av.duration >= ?{dirty.narrow(conn)}
               AND NOT EXISTS (SELECT 1 FROM fingerprints fp WHERE fp.file_id = f.id AND fp.kind = ?)
               AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = ?)
               {"AND r.disk = ?" if disk is not None else ""}

@@ -783,6 +783,23 @@ MIGRATIONS: list[str | Batched] = [
     DROP INDEX IF EXISTS av_artist;
     DELETE FROM summaries WHERE key IN ('facets', 'music');
     """,
+    # Frugal with the database (Steve, 2026-12-08). A scan writes only the files
+    # that changed and rebuilds only the groups they touch: scan_dirty holds the
+    # duplicate keys (BLAKE3, image data) and the flags ('flag', b'...') of what
+    # changed until the scan's groups are rebuilt, so a stopped scan's changes
+    # are not forgotten. files_seen finds the files a scan added or changed
+    # (last_seen_run is only written for those now) without reading every file.
+    # Cost once on a 2M-file index on an array disk: one pass over the files
+    # table to build a ~30 MB index, about a minute or two.
+    """
+    CREATE TABLE IF NOT EXISTS scan_dirty (
+        kind   TEXT NOT NULL,     -- blake3, img_exact, or flag
+        value  BLOB NOT NULL,
+        PRIMARY KEY (kind, value)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS files_seen ON files(last_seen_run);
+    CREATE INDEX IF NOT EXISTS files_error ON files(id) WHERE error IS NOT NULL;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

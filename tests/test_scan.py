@@ -230,8 +230,8 @@ def test_an_unreadable_folder_keeps_its_files_and_reads_only_its_part(unraid, co
     assert scan(unraid)["groups"] == 1
     names = {r[0] for r in conn.execute("SELECT name FROM files WHERE state = 'present' AND container_id = 0")}
     assert {"a.jpg", "c.jpg", "b.jpg"} <= names and "d.jpg" not in names
-    sql = scanner.UNREADABLE_SQL
-    plans = " | ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", (1, 1, "x", "x0", "x", "x/")))
+    sql = scanner.FOLDER_GONE_SQL
+    plans = " | ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", (1, "x", "x0", "x", "x/")))
     assert "SEARCH files USING INDEX" in plans and "dir>? AND dir<?" in plans, plans
 
 
@@ -275,5 +275,5 @@ def test_a_file_that_cannot_be_read_now_is_kept(unraid, conn, monkeypatch):
     _, warns = scan_logged(unraid)
     after = conn.execute("SELECT id, state, last_seen_run FROM files WHERE name = 'a.jpg'").fetchone()
     assert after is not None and after["id"] == before["id"] and after["state"] == "present"
-    assert after["last_seen_run"] > before["last_seen_run"]
+    assert after["last_seen_run"] == before["last_seen_run"]  # kept as it was: not even written
     assert any("a.jpg: cannot read it" in w for w in warns)

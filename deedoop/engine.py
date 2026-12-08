@@ -41,12 +41,14 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, pace, prune, scanners
+from . import db, dirty, pace, prune, scanners
 from .archive_index import (
     archive_candidates,
     archive_disk,
+    archives_with_keys,
     json_disk,
     loose_json_candidates,
+    needed_version,
     pair_sidecars,
     refresh_coverage,
 )
@@ -74,6 +76,9 @@ class ScanContext:
     control: Control
     status: Status
     index_on_array: bool = False  # set by run_scan: scan results wait in memory longer (see pace.py)
+    # The last scan that finished with the same settings: phases look only at
+    # files added or changed since, and at files whose read failed (dirty.py).
+    since: int | None = None
     # Archives being read now, by (size, quick hash): another disk with a copy waits
     # for it instead of reading it too (archive_index._Claim).
     archive_claims: threading.Condition = field(default_factory=threading.Condition)
@@ -96,6 +101,8 @@ class Scan:
     disks: list[str]
     min_size: int = 1
     pairs: bool = True  # rebuild similar pairs and archive coverage too (False after a change: groups only)
+    # What the scan changed (dirty.py): None rebuilds every group, else only what it names.
+    changed: dirty.Dirty | None = None
     steps: list = field(default_factory=list)
     _once: set = field(default_factory=set)
 
@@ -268,6 +275,8 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
                     st.log("info", f"{disk}: this kernel does not say which program read what, so deedoop cannot "
                                    "step aside when another program reads this disk")
             got = step.worker(ctx, disk, step.phase, rows, settings)
+        if step.phase in dirty.PHASE_FLAGS:
+            _note_phase(ctx, step.phase)
         st.disk_phase_done(disk)
         return (got if isinstance(got, int) else len(rows)), True
 
@@ -323,12 +332,23 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
     return list(failed.values())
 
 
+def _note_phase(ctx: ScanContext, phase: str) -> None:
+    """A phase read something: note what it feeds, for the scan's end (dirty.py)."""
+    c = db.connect(ctx.db_path)
+    try:
+        with db.Tx(c):
+            dirty.flag(c, *dirty.PHASE_FLAGS[phase])
+    finally:
+        c.close()
+
+
 def _query(ctx: ScanContext, step: Step, disk: str | None) -> list:
     """Run a phase's candidate query on its own connection. Stop interrupts it:
     on a large index it can run for minutes."""
     c = db.connect(ctx.db_path)
     db.watch(c, stop=lambda: ctx.control.stopping)  # also tells the heartbeat a query is running
     try:
+        dirty.set_since(c, ctx.since)
         return step.candidates(c, disk)
     except sqlite3.OperationalError:
         ctx.control.checkpoint()  # raises Stopped when that is why the query ended
@@ -387,6 +407,8 @@ def _run_scan(ctx: ScanContext) -> dict:
                              "on the Setup screen, save, then start the scan again.")
         disks = _disks_in_order(roots)
         st = ctx.status
+        sig = scan_signature(conn, settings)
+        ctx.since = last_scan_like(conn, sig)  # phases then look at what changed since (dirty.py)
         on = scanners.active_keys(settings)
         st.set(phase="walk", disks_order=disks, mode=settings["disk_mode"], scanners=on,
                plan=scanners.plan(settings), slots=slots(settings, len(disks)))
@@ -453,9 +475,18 @@ def _run_scan(ctx: ScanContext) -> dict:
             st.log("info", f"{n:,} archive{'s' if n > 1 else ''} no longer on disk dropped from the index")
 
         # 7. groups: the one step that needs every disk (with what the disks
-        # that did not fail found, so the pages are as current as they can be)
+        # that did not fail found, so the pages are as current as they can be).
+        # Only what the scan changed is rebuilt, and nothing when it changed
+        # nothing (frugal rule, 2026-12-08; dirty.py).
         st.set(phase="group", per_disk=False)
+        changed = dirty.read(conn)
+        if ctx.since is not None and changed.empty and not failures:
+            st.log("info", "Nothing changed since the last scan: the duplicate groups and page totals stay as they are")
+            st.set(phase="done")
+            return {**last_scan_result(conn), "sig": sig, "unchanged": True}
+        scan.changed = changed if ctx.since is not None and not changed.full else None
         summary = regroup(conn, settings, scan=scan)
+        summary["sig"] = sig
         if not failures:
             # what no file needs any more: members of nested archives that are gone,
             # review decisions about photos and recordings no file has (prune.py)
@@ -488,14 +519,21 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
                         max(1, int(settings["min_size"])))
     scan.pairs = pairs
     st = scan.ctx.status
+    ch = scan.changed
     st.set(step="exact copies")
-    summary = rebuild_exact_groups(conn, scan.min_size, members=scanners.active(settings, "archive"))
+    members = scanners.active(settings, "archive")
+    if ch is None:
+        summary = rebuild_exact_groups(conn, scan.min_size, members=members)
+    else:  # only the groups of the hashes the scan touched (dirty.py)
+        if keys := ch.keys["blake3"]:
+            rebuild_exact_groups(conn, scan.min_size, members=members, only=keys)
+        summary = {**method_totals(conn, "exact"), "partial": True}
     # The pages count the groups again now, not when the whole scan ends: the
     # later steps (similar photos, re-encoded songs) can take a while (summaries.py).
     st.set(groups_built=time.time())
     on = scanners.active_keys(settings)
     for key, s in scanners.REGISTRY.items():
-        if key not in on and s.drop:
+        if key not in on and s.drop and ch is None:  # same settings as the last scan: nothing to drop
             scanners.hook(s.drop)(scan)
     for key in on:
         if scanners.REGISTRY[key].group:
@@ -505,7 +543,67 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
     methods = scanners.methods(settings)
     with db.Tx(conn):
         conn.execute(f"DELETE FROM marks WHERE method NOT IN ({','.join('?' * len(methods))})", methods)
+        if scan.ctx.job_id:  # a scan: what it noted is rebuilt now (a stopped one keeps its notes)
+            dirty.clear(conn)
     return summary
+
+
+def method_totals(conn: sqlite3.Connection, method: str) -> dict:
+    """Groups and wasted space of a method after a partial rebuild, for the
+    scan's summary: one pass over the groups_wasted index, never the files."""
+    n, w = conn.execute("SELECT COUNT(*), COALESCE(SUM(wasted), 0) FROM groups WHERE method = ? AND wasted > 0",
+                        (method,)).fetchone()
+    return {"groups": n, "wasted": w}
+
+
+# Settings that change how a scan reads or shows things, not what it finds:
+# changing them keeps the next scan narrowed (scan_signature). Any other key,
+# including one added later, counts.
+NOT_FOR_RESULTS = frozenset({
+    "review_sort", "review_media_sort", "disk_mode", "parallel_disks", "scan_pace", "gentle_limit",
+    "busy_target_pct", "step_aside", "read_limit_mbps", "hash_threads", "bench_applied", "bench_hint_dismissed",
+    "allow_changes", "allow_direct_delete", "quarantine_days", "paranoid_checks", "public_view", "allowed_hosts",
+    "resume_after_restart", "log_detail", "pause_for_parity", "schedule_enabled", "schedule_start", "schedule_end",
+})
+SCAN_LOGIC = 1  # raise when what a phase looks for changes: the next scan then looks at every file
+
+
+def scan_signature(conn: sqlite3.Connection, settings: dict) -> str:
+    """What a scan's results depend on besides the files: the settings that
+    matter, the folders, the scanners' plan and the archive reader's version.
+    A scan with the same signature as the last finished one only looks at
+    what changed since (dirty.py)."""
+    import hashlib
+
+    data = {"settings": {k: v for k, v in settings.items() if k not in NOT_FOR_RESULTS},
+            "roots": [tuple(r) for r in conn.execute("SELECT id, path, enabled FROM roots ORDER BY id")],
+            "plan": sorted(scanners.plan(settings)), "methods": sorted(scanners.methods(settings)),
+            "archive": needed_version(settings), "logic": SCAN_LOGIC}
+    return hashlib.blake2b(json.dumps(data, sort_keys=True, default=str).encode(), digest_size=12).hexdigest()
+
+
+def last_scan_result(conn: sqlite3.Connection) -> dict:
+    """The summary the last finished scan returned ({} if none)."""
+    row = conn.execute("SELECT progress FROM jobs WHERE type = 'scan' AND state = 'done' "
+                       "ORDER BY id DESC LIMIT 1").fetchone()
+    try:
+        return ((json.loads(row["progress"]) or {}).get("result") or {}) if row and row["progress"] else {}
+    except ValueError:
+        return {}
+
+
+def last_scan_like(conn: sqlite3.Connection, sig: str) -> int | None:
+    """The id of the last scan, if it finished (no error, not stopped) with
+    this signature; None otherwise (the scan then looks at every file)."""
+    row = conn.execute("SELECT id, state, progress FROM jobs WHERE type = 'scan' AND state NOT IN ('queued', 'running') "
+                       "ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None or row["state"] != "done" or not row["progress"]:
+        return None
+    try:
+        result = (json.loads(row["progress"]) or {}).get("result") or {}
+    except ValueError:
+        return None
+    return row["id"] if result.get("sig") == sig else None
 
 
 # -- the photo scanner (milestones 2 and 4) --------------------------------------------
@@ -535,10 +633,19 @@ def photo_group(scan: Scan) -> dict:
     conn, settings, min_size = scan.conn, scan.settings, scan.min_size
     members = scanners.active(settings, "archive")
     summary: dict = {}
-    img = rebuild_image_groups(conn, min_size, members=members) if settings["image_matching"] \
-        else _drop_groups(conn, "image")
+    ch = scan.changed
+    if not settings["image_matching"]:
+        img = _drop_groups(conn, "image")
+    elif ch is None:
+        img = rebuild_image_groups(conn, min_size, members=members)
+    else:
+        if ch.keys["img_exact"]:
+            rebuild_image_groups(conn, min_size, members=members, only=ch.keys["img_exact"])
+        img = method_totals(conn, "image")
     summary.update({"image_groups": img["groups"], "image_wasted": img["wasted"]})
-    if settings["similar_matching"]:
+    if settings["similar_matching"] and ch is not None and dirty.PHOTO_PAIRS not in ch.flags:
+        pass  # no photo fingerprint came or went: the pairs and their groups stay
+    elif settings["similar_matching"]:
         if scan.pairs:
             st = scan.ctx.status
             st.set(phase="similar")
@@ -570,9 +677,20 @@ def archive_index(scan: Scan) -> None:
 def archive_group(scan: Scan) -> dict:
     conn, settings = scan.conn, scan.settings
     similar = scanners.active(settings, "photo") and settings["similar_matching"]
-    out = {"sidecars": pair_sidecars(conn)}
-    if scan.pairs:
-        refresh_coverage(conn, similar_threshold(settings) if similar else None)
+    ch = scan.changed
+    if ch is None or ch.flags & {dirty.FILES, dirty.COVERAGE}:
+        out = {"sidecars": pair_sidecars(conn)}
+    else:
+        out = {}
+    t = similar_threshold(settings) if similar else None
+    if not scan.pairs:
+        pass
+    elif ch is None or dirty.COVERAGE in ch.flags or (similar and dirty.PHOTO_PAIRS in ch.flags):
+        refresh_coverage(conn, t)
+    elif any(ch.keys.values()):
+        # only the archives with a member that shares a touched file's content
+        if only := archives_with_keys(conn, ch.keys):
+            refresh_coverage(conn, t, only=only)
     out["archives"] = conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0]
     return out
 
@@ -596,7 +714,10 @@ _LIVE = f"""
 def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str | None = None) -> list[sqlite3.Row]:
     """Files to quick-hash (they share a size with another physical copy) or
     to hash in full (they also share a quick hash), on ``disk`` or on every
-    disk. The copies they share it with may be on any disk."""
+    disk. The copies they share it with may be on any disk. Nothing to look
+    for when no file was added, changed or failed since the last scan (dirty.py)."""
+    if not dirty.anything_touched(conn):
+        return []
     on_disk = "AND live.disk = :disk" if disk is not None else ""
     if phase == "hash_partial":
         live = _LIVE.format(extra="", join="")
@@ -637,7 +758,7 @@ def _image_candidates(conn: sqlite3.Connection, min_size: int, disk: str | None 
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
         WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
-                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""})
+                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""}{dirty.narrow(conn)})
         SELECT * FROM live
         WHERE NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind IN ('img_exact', 'img_none'))
         ORDER BY live.disk, live.dev, live.inode
@@ -650,7 +771,7 @@ def _similar_candidates(conn: sqlite3.Connection, min_size: int, disk: str | Non
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
         WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
-                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""})
+                      AND f.size <= {MAX_IMAGE_BYTES} {_DISK if disk is not None else ""}{dirty.narrow(conn)})
         SELECT * FROM live
         WHERE EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'img_exact')
           AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind IN ('phash', 'sim_none'))
@@ -672,7 +793,7 @@ def _metadata_candidates(conn: sqlite3.Connection, exts: set[str] | None = None,
     live = _LIVE.format(extra=", f.ext", join="")
     sql = f"""
         WITH live AS ({live} AND f.container_id = 0 AND f.ext IN ({",".join("?" * len(exts))})
-                      {_DISK if disk is not None else ""})
+                      {_DISK if disk is not None else ""}{dirty.narrow(conn)})
         SELECT * FROM live WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.file_id = live.id)
         ORDER BY live.disk, live.root_path, live.dir, live.name
     """
@@ -725,6 +846,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
                 conn.executemany(
                     "INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)", pending
                 )
+                dirty.note_values(conn, ((k, v) for _fid, k, v in pending))  # their groups are rebuilt at the end
                 conn.executemany("UPDATE files SET error = ? WHERE id = ?", errors)
                 conn.executemany(
                     "UPDATE files SET error = NULL WHERE id = ? AND error IS NOT NULL",

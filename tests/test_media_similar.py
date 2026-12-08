@@ -234,6 +234,7 @@ def test_decisions_survive_a_rescan_and_feed_changes(unraid, conn, library):
                                                              "media_similar")
     # "Not the same" takes the pair out of the groups for good, even after a rescan.
     assert media_similar.decide(conn, a, b, "not_dup")
+    media_similar.rebuild_around(conn, a, b)  # as the Review route does
     scan(unraid)
     assert not conn.execute("SELECT 1 FROM groups g JOIN group_members m ON m.group_id = g.id "
                             "WHERE g.method = 'media_similar' AND m.file_id = ?", (a,)).fetchone()
