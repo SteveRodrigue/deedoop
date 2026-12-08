@@ -633,10 +633,14 @@ def _filters(flt: BrowseFilter) -> tuple[list[str], list]:
     if flt.camera:
         where.append("md.camera = ?")
         args.append(flt.camera)
+    # IN, like dups below: tested on the file's id from the index walk, against
+    # a small index of the photo details, before the file's row is read. The
+    # photo details read row by row took 350 s for one "no GPS" page on a cold
+    # array disk (found live, 0.42.0).
     if flt.no_gps:
-        where.append("md.file_id IS NOT NULL AND md.gps_lat IS NULL")
+        where.append("f.id IN (SELECT file_id FROM media WHERE gps_lat IS NULL)")
     if flt.no_date:
-        where.append("md.file_id IS NOT NULL AND md.taken_at IS NULL")
+        where.append("f.id IN (SELECT file_id FROM media WHERE taken_at IS NULL)")
     if flt.dups:
         # IN, not EXISTS: SQLite tests IN on group_members_file before it reads
         # the file's row, so a disk with few duplicates costs an index walk
@@ -759,6 +763,31 @@ def _by_date(flt: BrowseFilter) -> bool:
     return bool(flt.year or flt.camera)
 
 
+# Found live (2026-12-07, Browse "still unresponsive"): a year filter walked
+# every file of the share and looked up its photo details, to sort them all by
+# date for one page: 84 s for "2001" on a cold array disk (1.9M files). The
+# photo details are now read in date order from an index (media_taken, or
+# media_camera with a camera) and the walk stops once the page is full.
+DATE_FROM = ("FROM media md CROSS JOIN files f ON f.id = md.file_id LEFT JOIN av ON av.file_id = f.id")
+
+
+def _date_walk(flt: BrowseFilter) -> tuple[str, str, list, str]:
+    """FROM, extra conditions and ORDER BY of a listing sorted by date: one
+    range of an index of the photo details, in the order it is shown (photos
+    without a date last, then by file id)."""
+    if flt.camera:
+        # media_camera is (camera, taken_at IS NULL, taken_at): the same order.
+        return DATE_FROM, "", [], "md.taken_at IS NULL, md.taken_at, md.file_id"
+    # A year: photos with a date only, so taken_at alone gives the order.
+    return DATE_FROM, " AND md.taken_at >= ? AND md.taken_at < ?", \
+        [flt.year, _next_text(flt.year)], "md.taken_at, md.file_id"
+
+
+def _next_text(s: str) -> str:
+    """The first text after every text that starts with ``s``."""
+    return s[:-1] + chr(ord(s[-1]) + 1) if s else "\uffff"
+
+
 def browse(conn: sqlite3.Connection, flt: BrowseFilter, after: Cursor | None = None, skip: int = 0) -> dict:
     """One page of a folder (or of a search below it), fetched a page at a time.
 
@@ -789,10 +818,10 @@ def browse(conn: sqlite3.Connection, flt: BrowseFilter, after: Cursor | None = N
         # (files_root_state holds a file's disk, state and id), then the rows
         # of just those files. Sorting the full rows read every file of the
         # share from the disk: minutes from a cold array disk for one page.
+        frm, dw, da, order = _date_walk(flt)
         ids = [r[0] for r in conn.execute(  # SC5: constants and ? marks only
-            "SELECT f.id FROM files f LEFT JOIN media md ON md.file_id = f.id LEFT JOIN av ON av.file_id = f.id "
-            f"WHERE {w} ORDER BY md.taken_at IS NULL, md.taken_at, f.id LIMIT ? OFFSET ?",
-            roots + pargs + [per + 1, max(skip, 0)])]
+            f"SELECT f.id {frm} WHERE {w}{dw} ORDER BY {order} LIMIT ? OFFSET ?",
+            roots + pargs + da + [per + 1, max(skip, 0)])]
         nxt = {"skip": skip + per} if len(ids) > per else None
         ids = ids[:per]
         found = {r["id"]: r for r in conn.execute(  # SC5: constants and ? marks only
@@ -831,8 +860,11 @@ def browse_count(conn: sqlite3.Connection, flt: BrowseFilter, cap: int = COUNT_C
     place, pargs = _place(flt)
     rmarks = ",".join("?" * len(roots))
     w = " AND ".join([f"f.root_id IN ({rmarks})", LOOSE] + place)
-    n = conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 {BROWSE_JOINS} WHERE {w} LIMIT ?)",  # SC5: constants
-                     roots + pargs + [cap + 1]).fetchone()[0]
+    frm, dw, da = BROWSE_JOINS, "", []
+    if _by_date(flt):
+        frm, dw, da, _order = _date_walk(flt)
+    n = conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 {frm} WHERE {w}{dw} LIMIT ?)",  # SC5: constants
+                     roots + pargs + da + [cap + 1]).fetchone()[0]
     return min(n, cap), n > cap
 
 
@@ -1108,32 +1140,88 @@ def similar_for_file(conn: sqlite3.Connection, file_id: int, threshold: int) -> 
 # -- music (milestone 7) -------------------------------------------------------------
 
 
-def music(conn: sqlite3.Connection, flt: BrowseFilter) -> dict:
+ARTIST = "COALESCE(av.album_artist, av.artist, '')"  # the av_artist index's expression, spelled the same
+SONG = "av.kind = 'audio' AND av.error IS NULL"
+
+
+def music_totals(conn: sqlite3.Connection) -> dict:
+    """The artists of each folder (root) for the music view, worked out by a
+    job (totals.py): {root id: {artist: [tracks, bytes, seconds, duplicates,
+    {album: tracks}]}}.
+
+    Found live (2026-12-07, Browse "still unresponsive"): the music view of a
+    share counted every song on every visit, reading each song's file row
+    from the disk: 400 s on a cold array disk for 460,000 songs."""
+    out: dict[str, dict] = {}
+    for r in conn.execute(
+            f"""SELECT f.root_id, {ARTIST}, av.album, COUNT(*), SUM(f.size), SUM(av.duration),
+                       SUM(EXISTS (SELECT 1 FROM group_members gm WHERE gm.file_id = f.id))
+                FROM av CROSS JOIN files f ON f.id = av.file_id
+                WHERE +{SONG} AND f.state = 'present' AND f.container_id = 0
+                GROUP BY 1, 2, 3"""):
+        # "+": the whole av table in file id order, so the files' rows (and
+        # the group_members_file entries) are read in order too, nearly one
+        # sweep of the disk. Through av_music they came in artist order, one
+        # random read per song: 421 s cold for 460,000 songs.
+        a = out.setdefault(str(r[0]), {}).setdefault(r[1], [0, 0, 0, 0, {}])
+        a[0] += r[3]
+        a[1] += r[4] or 0
+        a[2] += r[5] or 0
+        a[3] += r[6] or 0
+        if r[2]:
+            a[4][r[2]] = a[4].get(r[2], 0) + r[3]
+    return out
+
+
+def _artists_of(saved: dict, roots: list[int]) -> list[dict]:
+    """The artists of these folders, from the saved music totals."""
+    agg: dict[str, list] = {}
+    for rid in roots:
+        for name, (tracks, size, seconds, dups, albums) in (saved.get(str(rid)) or {}).items():
+            a = agg.setdefault(name, [0, 0, 0, 0, set()])
+            a[0] += tracks
+            a[1] += size
+            a[2] += seconds
+            a[3] += dups
+            a[4].update(al for al, n in albums.items() if n > 0)
+    rows = [{"name": n, "tracks": a[0], "albums": len(a[4]), "bytes": a[1], "seconds": a[2], "dups": a[3]}
+            for n, a in agg.items() if a[0] > 0]
+    return sorted(rows, key=lambda r: (r["name"] == "", r["name"].lower()))
+
+
+def music(conn: sqlite3.Connection, flt: BrowseFilter, saved: dict | None = None) -> dict:
     """The music view of a folder and everything below it: artists, or the
-    albums and tracks of one artist."""
+    albums and tracks of one artist. At the top of a share or disk the
+    artists come from ``saved`` (music_totals, saved by the last job; None:
+    not saved yet, ``pending``); in a folder they are counted from the
+    folder's part of the files index."""
     roots, base = loc_roots(conn, flt.loc)
     if not roots:
         return {"artists": [], "albums": [], "base": ""}
     sub, sargs = _subtree(flt.dir)
     rmarks = ",".join("?" * len(roots))
-    where = (f"f.root_id IN ({rmarks}) AND {LOOSE} AND {sub} "
-             "AND av.kind = 'audio' AND av.error IS NULL")
+    where = f"f.root_id IN ({rmarks}) AND {LOOSE} AND {sub} AND {SONG}"
     args = roots + sargs
     if not flt.artist:
+        if not flt.dir:
+            if saved is None:
+                return {"artists": [], "albums": [], "base": base, "pending": True}
+            return {"artists": _artists_of(saved, roots), "albums": [], "base": base}
         artists = conn.execute(
-            f"""SELECT COALESCE(av.album_artist, av.artist, '') AS name, COUNT(*) AS tracks,
+            f"""SELECT {ARTIST} AS name, COUNT(*) AS tracks,
                        COUNT(DISTINCT av.album) AS albums, SUM(f.size) AS bytes, SUM(av.duration) AS seconds,
                        SUM(EXISTS (SELECT 1 FROM group_members gm WHERE gm.file_id = f.id)) AS dups
                 FROM files f JOIN av ON av.file_id = f.id WHERE {where}
-                GROUP BY COALESCE(av.album_artist, av.artist, '')
-                ORDER BY COALESCE(av.album_artist, av.artist, '') = '',
-                         COALESCE(av.album_artist, av.artist, '') COLLATE NOCASE""",
+                GROUP BY {ARTIST}
+                ORDER BY {ARTIST} = '', {ARTIST} COLLATE NOCASE""",
             # Spelled out: "GROUP BY name" meant files.name, one artist per song.
             args).fetchall()
         return {"artists": [dict(r) for r in artists], "albums": [], "base": base}
+    # One artist: their songs through av_artist, then those files' rows only.
     rows = conn.execute(
-        f"SELECT {FILE_COLUMNS}, av.disc, av.year, av.album_artist {BROWSE_JOINS} WHERE {where} "
-        "AND COALESCE(av.album_artist, av.artist, '') = ? "
+        f"SELECT {FILE_COLUMNS}, av.disc, av.year, av.album_artist FROM av CROSS JOIN files f ON f.id = av.file_id "
+        "JOIN roots r ON r.id = f.root_id LEFT JOIN media md ON md.file_id = f.id " + CONTAINER_JOINS + " "
+        f"WHERE {where} AND {ARTIST} = ? "
         "ORDER BY av.album IS NULL, av.album COLLATE NOCASE, av.disc, av.track, f.name LIMIT 5000",
         args + [flt.artist if flt.artist != "(no artist)" else ""]).fetchall()
     albums: dict[str, dict] = {}

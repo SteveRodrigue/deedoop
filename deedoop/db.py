@@ -768,6 +768,14 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX IF NOT EXISTS groups_category ON groups(method, category, wasted DESC);
     CREATE INDEX IF NOT EXISTS marks_size ON marks(size DESC, file_id);
     """,
+    # Browse reads a camera's photos in date order (photos without a date
+    # last) and an artist's songs from these, instead of every photo or song
+    # of the share (minutes on a cold array disk for one page).
+    """
+    CREATE INDEX IF NOT EXISTS media_camera ON media(camera, taken_at IS NULL, taken_at);
+    CREATE INDEX IF NOT EXISTS av_artist ON av(COALESCE(album_artist, artist, ''));
+    CREATE INDEX IF NOT EXISTS media_no_gps ON media(file_id) WHERE gps_lat IS NULL;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).
