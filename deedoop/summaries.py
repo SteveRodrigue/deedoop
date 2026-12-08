@@ -92,9 +92,15 @@ class _Entry:
 
 
 class Summaries:
-    def __init__(self, db_path: Path | str, wait: float | None = None, running_every: float = RUNNING_EVERY,
-                 workers: int = WORKERS, running_rev: Callable[[], Any] | None = None):
+    def __init__(self, db_path: Path | str, wait: float | None = None, running_every: float | None = RUNNING_EVERY,
+                 workers: int = WORKERS, running_rev: Callable[[], Any] | None = None,
+                 job_types: tuple[str, ...] = ()):
+        """``running_every=None``: a running job never ages a result out (it
+        is worked out again when the job ends). ``job_types``: only jobs of
+        these types outdate a result, once they end (others change nothing
+        it shows)."""
         self.db_path = db_path
+        self.job_types = job_types
         # Changes when the running job rebuilt the groups: the counts are
         # worked out again then, not up to an hour later at the end of the scan.
         self.running_rev = running_rev
@@ -123,10 +129,16 @@ class Summaries:
 
     def _state(self, conn: sqlite3.Connection) -> tuple[str, bool]:
         """The signature, and whether a job is running (results then also age out)."""
-        top, running, finished = conn.execute(
-            "SELECT MAX(id), COALESCE(SUM(state = 'running'), 0), MAX(finished_at) FROM jobs").fetchone()
+        if self.job_types:
+            top, finished = conn.execute(
+                f"SELECT MAX(id), MAX(finished_at) FROM jobs WHERE state NOT IN ('queued', 'running') "  # noqa: S608
+                f"AND type IN ({','.join('?' * len(self.job_types))})", self.job_types).fetchone()  # SC5
+            running = 0
+        else:
+            top, running, finished = conn.execute(
+                "SELECT MAX(id), COALESCE(SUM(state = 'running'), 0), MAX(finished_at) FROM jobs").fetchone()
         sig = f"{self._boot}.{self._rev}:{top}:{finished}"
-        if running:
+        if running and self.running_every is not None:
             sig += ":running"
             if self.running_rev is not None:
                 sig += f":{self.running_rev()}"
@@ -134,7 +146,7 @@ class Summaries:
 
     def every(self, took: float) -> float:
         """While a job runs: how long a result that took ``took`` seconds stays fresh."""
-        return max(self.running_every, 4 * took)
+        return float("inf") if self.running_every is None else max(self.running_every, 4 * took)
 
     def _fresh(self, entry: _Entry | None, sig: str, running: bool) -> bool:
         if entry is None or entry.sig != sig:
@@ -147,7 +159,7 @@ class Summaries:
         failed = self._failed.get(key)
         if failed is None or failed[0] != sig:
             return False
-        return not running or time.time() - failed[1] < self.running_every
+        return not running or time.time() - failed[1] < self.every(0)
 
     # -- reading ----------------------------------------------------------------------
 

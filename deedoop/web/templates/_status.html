@@ -1,5 +1,5 @@
-{# Live scan status. Polled by htmx every second while a job is active. #}
-<div id="status" {% if active %}hx-get="/partials/status" hx-trigger="every 1s" hx-swap="outerHTML"{% endif %}>
+{# Live scan status. Polled by htmx every 2 s while a job is active and the tab is visible (app.js). #}
+<div id="status" {% if active %}hx-get="/partials/status" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
 {% if active %}
   {% set job_names = {"benchmark": "Benchmark", "action": "Change", "undo": "Undo", "purge": "Emptying quarantine", "regroup": "Regrouping"} %}
   <div class="row between">

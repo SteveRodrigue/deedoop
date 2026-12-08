@@ -162,15 +162,20 @@ document.addEventListener("error", function (ev) {
   still.hidden = false;
 }, true);
 
-// Resource monitor in the header: no polling while the tab is hidden, and the
-// details close on a click elsewhere or Escape, like a menu.
+// Polls (resource monitor, scan status, job bar, job log): none while the tab
+// is hidden, so a forgotten tab reads nothing from the index (frugal rule in
+// CLAUDE.md). The resource monitor catches up as soon as the tab shows again;
+// the others on their next tick.
+var POLLS = ["res-poll", "status", "jobbar", "scan-log"];
 document.addEventListener("htmx:beforeRequest", function (ev) {
-  if (document.hidden && ev.detail && ev.detail.elt && ev.detail.elt.id === "res-poll") ev.preventDefault();
+  var elt = ev.detail && ev.detail.elt;
+  if (document.hidden && elt && POLLS.indexOf(elt.id) >= 0) ev.preventDefault();
 });
 document.addEventListener("visibilitychange", function () {
   var p = document.getElementById("res-poll");
   if (!document.hidden && p && window.htmx) window.htmx.trigger(p, "res-refresh");
 });
+// The details of the resource monitor close on a click elsewhere or Escape, like a menu.
 document.addEventListener("click", function (ev) {
   var res = document.getElementById("res");
   if (res && res.open && !res.contains(ev.target)) res.open = false;

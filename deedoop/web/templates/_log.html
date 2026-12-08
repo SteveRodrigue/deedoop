@@ -1,5 +1,7 @@
-{# Scan log lines. Polled by htmx every 5 s while the job runs. #}
-<div id="scan-log" {% if running %}hx-get="/log?job={{ job.id }}&level={{ level }}&partial=1" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+{# Scan log lines. Polled by htmx every 15 s while the job runs and the tab is
+   visible (app.js); the job copies its lines into the index about once a
+   minute, and a poll with nothing newer than last_id is answered 204. #}
+<div id="scan-log" {% if running %}hx-get="/log?job={{ job.id }}&level={{ level }}&partial=1&after={{ last_id }}" hx-trigger="every 15s" hx-swap="outerHTML"{% endif %}>
 {% if not job %}
   <p class="muted">No scan yet.</p>
 {% elif job.app and not rows %}
@@ -20,5 +22,5 @@
   <p class="muted">{% if level == "warn" %}No warnings or errors.{% else %}Nothing logged for this job{% if job.id and not running %} (it ran before deedoop kept logs){% endif %}.{% endif %}</p>
 {% endif %}
 {% if job and job.app and rows %}<p class="muted small">The latest {{ rows | length }} lines since deedoop started; a restart clears them. The container log has them too.</p>{% endif %}
-{% if running %}<p class="muted small">This job is running; new lines appear every few seconds.</p>{% endif %}
+{% if running %}<p class="muted small">This job is running; new lines appear on their own.</p>{% endif %}
 </div>
