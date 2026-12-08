@@ -250,7 +250,7 @@ def make_client(cfg: AppConfig):
         raise SystemExit(f"sign-in failed: {r.status_code}")
     c = db.connect(cfg.db_path)
     try:
-        client.headers["X-CSRF-Token"] = c.execute(
+        client.headers["X-CSRF-Token"] = db.web(c).execute(
             "SELECT csrf FROM sessions ORDER BY created_at DESC LIMIT 1").fetchone()[0]
     finally:
         c.close()
@@ -410,23 +410,6 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
                 "SELECT name, id FROM files WHERE dir = 'Home videos' AND root_id IN "
                 "(SELECT id FROM roots WHERE disk = 'disk1')"))
             avi = ids.get("2009 Camping.avi")
-            # Browse: filter lists saved by the last job, then before any job saved them
-            snap("browse-lists-light.png", "/browse?loc=share:Media&dir=Home%20videos", "light")
-            snap("browse-lists-phone.png", "/browse?loc=share:Media&dir=Home%20videos", "dark", PHONE, scale=2,
-                 mobile=True)
-            db_file = sqlite3.connect(work / "config/deedoop.db")
-            saved = db_file.execute("SELECT key, sig, at, took, value FROM summaries WHERE key = 'facets'").fetchone()
-            with db_file:
-                db_file.execute("DELETE FROM summaries WHERE key = 'facets'")
-            snap("browse-no-lists-dark.png", "/browse?loc=share:Media&dir=Home%20videos", "dark")
-            snap("browse-no-lists-phone.png", "/browse?loc=share:Media&dir=Home%20videos", "light", PHONE, scale=2,
-                 mobile=True)
-            if saved:
-                with db_file:
-                    db_file.execute("INSERT INTO summaries(key, sig, at, took, value) VALUES (?, ?, ?, ?, ?)", saved)
-            db_file.close()
-            snap("videos-grid-light.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "light")
-            snap("videos-grid-dark.png", "/browse?loc=share:Media&dir=Home%20videos&view=grid", "dark")
             snap("video-unplayable-dark.png", f"/file/{avi}", "dark")
             snap("video-unplayable-phone.png", f"/file/{avi}", "light", PHONE, scale=2, mobile=True)
             snap("archives-light.png", "/archives", "light")

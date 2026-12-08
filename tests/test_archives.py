@@ -336,8 +336,8 @@ def test_archive_pages(unraid, conn, takeout):
         assert "in archive" in r.text and "laptop.tar.gz › docs/report.pdf" in r.text
         rows = client.get("/export/duplicates.csv?archives=1").text
         assert "laptop.tar.gz › inner.zip › old/a.jpg" in rows
-        # Browse lists loose files only
-        r = client.get("/browse?loc=share:Backups&dir=Takeout")
+        # Organize picks loose files only
+        r = client.get("/reorganize?loc=share:Backups&dir=Takeout&template=Photos/{name}")
         assert "laptop.tar.gz" in r.text and "IMG_0003" not in r.text
 
 

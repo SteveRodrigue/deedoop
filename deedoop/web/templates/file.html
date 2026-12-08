@@ -60,7 +60,7 @@
     {% if v.title or v.artist or v.album %}
     <dl class="kv">
       {% if v.title %}<dt>Title</dt><dd>{{ v.title }}</dd>{% endif %}
-      {% if v.artist %}<dt>Artist</dt><dd><a href="/browse?view=music&artist={{ (v.album_artist or v.artist) | urlencode }}">{{ v.artist }}</a></dd>{% endif %}
+      {% if v.artist %}<dt>Artist</dt><dd>{{ v.artist }}</dd>{% endif %}
       {% if v.album_artist and v.album_artist != v.artist %}<dt>Album artist</dt><dd>{{ v.album_artist }}</dd>{% endif %}
       {% if v.album %}<dt>Album</dt><dd>{{ v.album }}</dd>{% endif %}
       {% if v.track %}<dt>Track</dt><dd>{{ v.track }}{% if v.disc %} (disc {{ v.disc }}){% endif %}</dd>{% endif %}

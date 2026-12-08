@@ -13,16 +13,25 @@
   <p style="margin-top:0">Move files into a tidy folder layout. Pick a rule and see where every file would go. <strong>This is a preview:</strong> nothing is moved.
     Save the plan, then apply it from the plan's page after you confirm it there.</p>
   <form method="get" action="/reorganize" class="plan-form">
-    {% for k, v in source.items() if k not in ("loc", "dir") and v %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
     <div class="row">
       <label class="small">Files from
         <select name="loc" data-change="reset-dir">
           {% for l in locs %}<option value="{{ l.key }}" {{ "selected" if l.key == flt.loc }}>{{ l.label }}</option>{% endfor %}
         </select></label>
       <label class="small">folder <input type="text" name="dir" value="{{ flt.dir }}" placeholder="(whole share)" size="24"></label>
-      {% if flt.flat %}<span class="pill" title="Filters from Browse">filtered</span>
-        <a class="small" href="/reorganize?loc={{ flt.loc | urlencode }}&dir={{ flt.dir | urlencode }}&{{ rule_qs }}">clear filters</a>{% endif %}
-      <a class="small" href="/browse?{{ src_qs }}">open in Browse</a>
+    </div>
+    <div class="row small" style="margin-top:10px">
+      <label>name contains <input type="text" name="q" value="{{ flt.q }}" size="14"></label>
+      <label>kind
+        <select name="kind"><option value="">any</option>
+          {% for k in categories %}<option value="{{ k }}" {{ "selected" if flt.kind == k }}>{{ k }}</option>{% endfor %}
+        </select></label>
+      <label>year <input type="text" name="year" value="{{ flt.year }}" size="5" inputmode="numeric" pattern="[0-9]{4}" placeholder="any"></label>
+      <label>camera <input type="text" name="camera" value="{{ flt.camera }}" size="14" placeholder="any"></label>
+      <label><input type="checkbox" name="no_date" value="1" {{ "checked" if flt.no_date }}> no date taken</label>
+      <label><input type="checkbox" name="no_gps" value="1" {{ "checked" if flt.no_gps }}> no GPS</label>
+      <label><input type="checkbox" name="dups" value="1" {{ "checked" if flt.dups }}> duplicates only</label>
+      {% if flt.flat %}<a href="/reorganize?loc={{ flt.loc | urlencode }}&dir={{ flt.dir | urlencode }}&{{ rule_qs }}">clear filters</a>{% endif %}
     </div>
     <label class="small" style="display:block;margin-top:10px">Move rule
       <input type="text" name="template" value="{{ rule.template }}" class="mono rule" spellcheck="false" autocomplete="off"></label>

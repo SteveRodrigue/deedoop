@@ -776,6 +776,13 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX IF NOT EXISTS av_artist ON av(COALESCE(album_artist, artist, ''));
     CREATE INDEX IF NOT EXISTS media_no_gps ON media(file_id) WHERE gps_lat IS NULL;
     """,
+    # Browse is gone (0.43, Steve: Unraid's file manager lists folders): its
+    # artist index and the totals saved for it go too. Organize's filters keep
+    # media_camera, media_taken and media_no_gps.
+    """
+    DROP INDEX IF EXISTS av_artist;
+    DELETE FROM summaries WHERE key IN ('facets', 'music');
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

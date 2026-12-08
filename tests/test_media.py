@@ -317,14 +317,6 @@ def test_media_pages(unraid, conn, music):
     with make_client(unraid) as client:
         r = client.get("/duplicates?method=media")
         assert r.status_code == 200 and "Same recording, other tags" in r.text and "suggested keeper" in r.text
-        r = client.get("/browse?loc=share:Docs&view=music")
-        assert r.status_code == 200 and "Artist" in r.text and "Other" in r.text
-        r = client.get("/browse?loc=share:Docs&view=music&artist=Artist")
-        assert r.status_code == 200 and "Album" in r.text and "Song" in r.text
-        r = client.get("/browse?loc=share:Docs&codec=mpeg4")
-        assert r.status_code == 200 and "clip.mp4" in r.text and "song.mp3" not in r.text
-        r = client.get("/browse?loc=share:Docs&length=short")
-        assert "clip.mp4" in r.text and "song.mp3" in r.text
         fid = conn.execute("SELECT id FROM files WHERE name = 'clip.mp4'").fetchone()[0]
         r = client.get(f"/file/{fid}")  # MPEG-4 part 2 (DivX, Xvid) in .mp4: a browser can't play it
         assert f'src="/media/{fid}"' not in r.text and "mpeg4" in r.text and f'src="/poster/{fid}"' in r.text
@@ -429,7 +421,6 @@ def test_every_video_gets_a_thumbnail_even_one_the_browser_cannot_play(unraid, c
         assert f'src="/media/{ids["clip.mp4"]}"' in r.text and f'poster="/poster/{ids["clip.mp4"]}"' in r.text
         assert f'data-fallback="still-{ids["clip.mp4"]}"' in r.text  # app.js swaps in the frame if it won't play
 
-        r = client.get("/browse?loc=share:Docs&dir=Videos")
-        assert f'src="/thumb/{ids["old.avi"]}' in r.text
+        assert client.get(f"/thumb/{ids['old.avi']}").status_code == 200
     # The frame is cached: one ffmpeg run per video, every size made from it.
     assert list((unraid.thumbs_dir / "poster").rglob(f"{ids['old.avi']}-*.jpg"))

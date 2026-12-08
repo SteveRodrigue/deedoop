@@ -145,8 +145,9 @@ def test_pages(unraid, conn, library):
     from tests.test_web import make_client
 
     with make_client(unraid) as client:
-        r = client.get("/browse?loc=share:Backups")
-        assert "Organize this folder" in r.text and 'href="/plans" class="on">Organize</a>' not in r.text
+        r = client.get("/reorganize?loc=share:Backups&year=2019&no_gps=1&dups=1")
+        assert 'name="year" value="2019"' in r.text and 'name="no_gps" value="1" checked' in r.text
+        assert "clear filters" in r.text
         r = client.get("/reorganize?loc=share:Backups&template=Photos/{year}/{month}/{name}")
         assert r.status_code == 200 and "Would move" in r.text and "c (1).jpg" in r.text
         r = client.get("/reorganize?loc=share:Backups&template=Nope/{name}")
