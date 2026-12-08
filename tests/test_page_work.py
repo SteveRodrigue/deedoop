@@ -115,3 +115,46 @@ def test_the_changes_list_reads_the_marks_in_size_order(big):
         assert sizes == sorted(sizes, reverse=True) and len(rows) == 20
     finally:
         c.close()
+
+
+def test_a_review_click_saves_the_decision_and_regroups_nothing(big, monkeypatch):
+    """Steve, 2026-12-08: Keep or "Images are different" took minutes on his
+    ~2M-file index, because each click rebuilt the similar groups around the
+    pair: similar photos chain into sets of tens of thousands, and the click
+    walked all of them. A click saves the decision and the Review counts only;
+    the groups follow at the next scan or change."""
+    from deedoop import similar
+
+    cfg, ids = big
+    c = db.connect(cfg.db_path)
+    try:
+        similar.rebuild_similar_groups(c, 8)
+        media_similar.rebuild_groups(c)
+        before = {m: _members(c, m) for m in ("similar", "media_similar")}
+        t0 = totals.read(c, "review").value
+    finally:
+        c.close()
+
+    def walked(*_a, **_k):
+        raise AssertionError("a Review click rebuilt groups")
+
+    for name in ("rebuild_similar_around", "rebuild_similar_groups"):
+        monkeypatch.setattr(similar, name, walked)
+    for name in ("rebuild_around", "rebuild_groups"):
+        monkeypatch.setattr(media_similar, name, walked)
+    monkeypatch.setattr(totals, "after_review", walked)
+    a, b = ids["pair"]
+    ma, mb = ids["media_pair"]
+    with make_client(cfg) as client:
+        assert client.post("/review/decide", data={"a": a, "b": b, "decision": "not_dup"}).status_code == 200
+        assert client.post("/review/media/decide", data={"a": ma, "b": mb, "decision": "keep_a"}).status_code == 200
+        c = db.connect(cfg.db_path)
+        try:
+            assert c.execute("SELECT decision FROM reviews").fetchall()[0][0] == "not_dup"
+            assert c.execute("SELECT decision FROM media_reviews").fetchall()[0][0] == "keep_a"
+            assert {m: _members(c, m) for m in ("similar", "media_similar")} == before
+            assert totals.read(c, "review").value != t0  # the counts followed the decisions
+        finally:
+            c.close()
+        assert client.post("/review/undo", data={"a": a, "b": b}).status_code == 200
+        assert client.post("/review/media/undo", data={"a": ma, "b": mb}).status_code == 200

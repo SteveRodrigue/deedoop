@@ -1125,11 +1125,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_media_decide(a: int = Form(...), b: int = Form(...), decision: str = Form(...)):
         c = conn()
         try:
-            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
+            # The click saves the decision and the Review counts, nothing more
+            # (see review_decide).
+            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)):
                 ok = media_similar.decide(c, a, b, decision)
-                if ok and decision != "later":
-                    media_similar.rebuild_around(c, a, b)
-                    regroup()
         finally:
             c.close()
         # SC7: the redirect carries only a name from our own list, never the posted text.
@@ -1140,10 +1139,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def review_media_undo(a: int = Form(...), b: int = Form(...)):
         c = conn()
         try:
-            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)) as regroup:
+            with totals.review_change(c, "media_similar", media_similar.pair_key(c, a, b)):
                 media_similar.undo(c, a, b)
-                media_similar.rebuild_around(c, a, b)
-                regroup()
         finally:
             c.close()
         return RedirectResponse(_with_msg("/review?kind=media&view=decided", "Decision undone"), status_code=303)
@@ -1166,11 +1163,16 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         c = conn()
         try:
             t = threshold_of(db.get_settings(c))
-            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t) as regroup:
+            # The click saves the decision and the Review counts (which read only
+            # the copies of these two photos), nothing more. It used to rebuild
+            # the similar groups around the pair too: similar photos chain into
+            # big sets, and that walk took minutes per click on a cold 2M-file
+            # index on an array disk (Steve, 2026-12-08). The groups on the
+            # Duplicates tab only show suggestions; they follow the decisions
+            # when the next scan or change rebuilds them. Marks and removals read
+            # the decisions themselves (changes.review_removals).
+            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t):
                 ok = similar.decide(c, a, b, decision)
-                if ok and decision != "later":
-                    similar.rebuild_similar_around(c, t, a, b)
-                    regroup()
         finally:
             c.close()
         return RedirectResponse(f"/review?done={_q(decision) if ok else ''}", status_code=303)
@@ -1180,10 +1182,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         c = conn()
         try:
             t = threshold_of(db.get_settings(c))
-            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t) as regroup:
+            with totals.review_change(c, "similar", similar.pair_key(c, a, b), t):
                 similar.undo(c, a, b)
-                similar.rebuild_similar_around(c, t, a, b)
-                regroup()
         finally:
             c.close()
         return RedirectResponse(_with_msg("/review?view=decided", "Decision undone"), status_code=303)
