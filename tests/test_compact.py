@@ -40,7 +40,6 @@ def _stats(path):
 
 def test_one_full_compaction_then_a_little_at_a_time(unraid, monkeypatch):
     monkeypatch.setattr(compact, "MIN_FREE_BYTES", 1 << 20)
-    monkeypatch.setattr(compact, "DEFRAG_BELOW", 0.0)  # the order of the pages: its own test below
     _fill(unraid.db_path)
     _drop_most(unraid.db_path)
     before, _ = _stats(unraid.db_path)
@@ -166,52 +165,10 @@ def test_a_sent_form_makes_way_and_a_page_view_does_not(unraid, monkeypatch):
         assert calls == [1]
 
 
-def _scatter(path, rows=3000):
-    """Files and their hashes written one by one, as scans do: their pages interleave."""
-    c = db.connect(path)
-    c.execute("INSERT OR IGNORE INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/x', 'disk1', 'x', 0)")
-    for i in range(rows):
-        with db.Tx(c):
-            fid = c.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
-                            "VALUES (1, 'd', ?, 1, 0, 1, ?, 1, 'bin', 1)", (f"s{i}", 10_000 + i)).lastrowid
-            c.execute("INSERT INTO hashes(file_id, kind, value) VALUES (?, 'blake3', randomblob(600))", (fid,))
-    db.shrink_wal(c)
-    c.close()
-
-
-def test_scattered_pages_are_rewritten_in_order_when_quiet(unraid, monkeypatch):
-    """Found on a 2M-file index on a slow disk (2026-12-07): a cold read of the
-    files per disk took 86 s with the pages scattered by the way scans write
-    them, 2.8 s after a VACUUM put them back in order."""
-    monkeypatch.setattr(compact, "DEFRAG_TREES", ("files", "hashes"))
-    c = db.connect(unraid.db_path)
-    c.execute("PRAGMA auto_vacuum=INCREMENTAL")
-    c.execute("VACUUM")
-    c.close()
-    _scatter(unraid.db_path)
-    c = db.connect(unraid.db_path)
-    try:
-        assert compact.in_order(c) < compact.DEFRAG_BELOW
-    finally:
-        c.close()
-    res = Compactor(unraid.db_path).run_once()
-    assert res["done"] == "defragment"
-    c = db.connect(unraid.db_path)
-    try:
-        assert compact.in_order(c) > 0.8
-        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert c.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
-    finally:
-        c.close()
-    assert Compactor(unraid.db_path).run_once()["done"] is None  # in order now: nothing to do
-
-
-def test_a_small_index_is_never_rewritten_for_its_order(unraid):
-    c = db.connect(unraid.db_path)
-    try:
-        assert compact.in_order(c) == 1.0
-    finally:
-        c.close()
-    assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.9}, 10 << 30)[0] is None
-    assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.1}, 1 << 30)[0] is None  # no room
-    assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.1}, 10 << 30)[0] == "defragment"
+def test_the_index_is_never_rewritten_for_the_order_of_its_pages():
+    """0.41 rewrote the whole index (a full VACUUM) when its pages had come
+    apart, to read faster: a trick for speed that rewrote 1 GB on the array.
+    Removed (CLAUDE.md, Safe first): a converted index with no free space is
+    left alone."""
+    assert compact.plan({"size": 1 << 30, "free": 0, "auto_vacuum": 2, "order": 0.1}, 10 << 30)[0] is None
+    assert not hasattr(compact, "in_order")

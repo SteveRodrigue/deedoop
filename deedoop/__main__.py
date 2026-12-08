@@ -15,6 +15,23 @@ import sys
 from .config import load
 
 
+def _remove_ram_leftover(db_path) -> None:
+    """0.42 could keep the index in RAM (removed: copying it there and saving
+    it back took most of the memory of a 12 GB server and brought it down).
+    A save cut short left ``deedoop.db.saving`` next to the index: as big as
+    the index and never read. The index itself was only replaced once a save
+    was whole, so it needs nothing."""
+    from pathlib import Path
+
+    left = Path(str(db_path) + ".saving")
+    try:
+        if left.is_file():
+            left.unlink()
+            logging.getLogger("deedoop.startup").warning("Removed %s, left by an unfinished save from RAM", left)
+    except OSError as e:
+        logging.getLogger("deedoop.startup").warning("Could not remove %s: %s", left, e)
+
+
 def serve() -> None:
     import uvicorn
 
@@ -27,6 +44,7 @@ def serve() -> None:
     from .worker import Worker
 
     cfg = load()
+    _remove_ram_leftover(cfg.db_path)
     info = tls.prepare(cfg)
     extra = {}
     if info.enabled:
