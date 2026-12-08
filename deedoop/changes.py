@@ -432,10 +432,27 @@ def removal_skip(wm: writable.WritableMap, mode: str, src: str, keep: str, cache
     return ""
 
 
+# The Changes page's folder checks (issue #79), kept for a few minutes: each
+# view used to look at every marked copy's folder on the array again, which
+# can wake a spun-down disk. The removal itself always checks afresh.
+_PREVIEW_PERMS: dict = {}
+_PREVIEW_PERMS_AT = [0.0]
+PREVIEW_PERMS_FOR = 600.0  # seconds
+PREVIEW_PERMS_MAX = 50_000  # folders kept at most (a few MB)
+
+
+def _preview_perms() -> dict:
+    now = time.monotonic()
+    if now - _PREVIEW_PERMS_AT[0] > PREVIEW_PERMS_FOR or len(_PREVIEW_PERMS) > PREVIEW_PERMS_MAX:
+        _PREVIEW_PERMS.clear()
+        _PREVIEW_PERMS_AT[0] = now
+    return _PREVIEW_PERMS
+
+
 def removal_preview(conn: sqlite3.Connection, mnt: Path, mode: str = "quarantine") -> dict:
     """What a removal in ``mode`` would skip before it starts, by reason."""
     wm = writable.current(mnt)
-    cache: dict = {}
+    cache = _preview_perms()
     skips: dict[str, list] = {}
     n = 0
     for r in conn.execute(MARKED_SQL + " WHERE f.state = 'present' AND f.container_id = 0"):

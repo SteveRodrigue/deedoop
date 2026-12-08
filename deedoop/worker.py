@@ -32,8 +32,15 @@ from .engine import ScanContext, drop_methods, regroup, run_scan, similar_thresh
 log = logging.getLogger("deedoop.worker")
 
 PERSIST_SECONDS = 5.0
-ARRAY_PERSIST_SECONDS = 15.0  # the index on an array disk: fewer progress writes (each one updates parity)
+# The index on an array disk: fewer progress writes (each one updates parity).
+# The pages read the running job's progress from the worker, not from here: this
+# copy is for after a restart, so a minute of it is all a crash can lose.
+ARRAY_PERSIST_SECONDS = 60.0
 WAL_SHRINK_SECONDS = 60.0
+# With nothing to run, the worker looks at the schedule and the queue this often.
+# A job queued from the web wakes it at once (wake()); the tick only serves the
+# schedule and the hourly checks, so it reads the index 4x less than every 15 s.
+IDLE_SECONDS = 60.0
 PARITY_POLL_SECONDS = 10.0  # var.ini is on Unraid's RAM disk: reading it wakes no disk
 WATCH_SECONDS = 1.0         # how often the heartbeat looks at the running job (heartbeat.py)
 STACK_SIGNAL = getattr(signal, "SIGUSR1", None)  # asks a job's process for its Python stack
@@ -466,7 +473,7 @@ class Worker:
                 log.exception("worker loop error")
                 ran = False
             if not ran:
-                self._wake.wait(15)
+                self._wake.wait(IDLE_SECONDS)
                 self._wake.clear()
 
     _last_purge_check = 0.0
@@ -619,15 +626,24 @@ class Worker:
         last_shrink = time.monotonic()
         try:
             every = ARRAY_PERSIST_SECONDS if pace.index_on_array(self.cfg.config_dir, self.cfg.mnt) else PERSIST_SECONDS
+            saved = ""
+            wal = f"{self.cfg.db_path}-wal"
             while not stop.wait(every):
-                conn.execute("UPDATE jobs SET progress = ? WHERE id = ?",
-                             (json.dumps(self.status.snapshot()), job_id))
+                now = json.dumps(self.status.snapshot())
+                if now != saved:  # a paused or quiet job writes nothing
+                    conn.execute("UPDATE jobs SET progress = ? WHERE id = ?", (now, job_id))
+                    saved = now
                 db.add_log(conn, job_id, self.status.drain_log())
                 # A long scan writes constantly while pages read: the automatic
-                # checkpoints rarely find the log free, so it kept growing.
+                # checkpoints rarely find the log free, so it kept growing. The
+                # log is copied every minute and cut back only when over its limit.
                 if time.monotonic() - last_shrink > WAL_SHRINK_SECONDS:
                     last_shrink = time.monotonic()
-                    db.shrink_wal(conn)
+                    try:
+                        big = os.path.getsize(wal) > db.WAL_SIZE_LIMIT
+                    except OSError:
+                        big = False
+                    db.shrink_wal(conn, truncate=big)
         except Exception:
             log.exception("progress persist failed")
         finally:

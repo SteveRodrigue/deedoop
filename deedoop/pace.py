@@ -612,7 +612,6 @@ def array_checklist(place: dict, settings: dict, thumbs_dir: Path, config_dir: P
     per thing that matters while the index is on the array, ``ok`` when it is
     already as good as it gets without an SSD."""
     on_array = bool(place["array"])
-    thumbs_on_config = thumbs_dir == config_dir / "thumbs" or config_dir in thumbs_dir.parents
     return [
         {"label": "Where the index is", "ok": not on_array,
          "now": f"on the array ({', '.join(place['array'])})" if on_array else "not on an array disk",
@@ -620,9 +619,6 @@ def array_checklist(place: dict, settings: dict, thumbs_dir: Path, config_dir: P
         {"label": "How /config is mapped", "ok": not place["shfs"],
          "now": "through /mnt/user (Unraid's share layer)" if place["shfs"] else "directly",
          "fix": "Map Appdata to the disk that holds it, for example /mnt/disk1/appdata/deedoop."},
-        {"label": "Thumbnails", "ok": not (on_array and thumbs_on_config),
-         "now": f"in {thumbs_dir}",
-         "fix": "Set the template's Thumbnail cache to /tmp/deedoop-thumbs to keep them in RAM."},
         {"label": "Scan speed", "ok": pace_of(settings) == "gentle",
          "now": "Gentle" if pace_of(settings) == "gentle" else "Full speed",
          "fix": "Gentle reads only when other containers are not waiting on a disk, and caps each disk."},

@@ -29,6 +29,15 @@ def _counts_wait_for_results(monkeypatch):
     monkeypatch.setattr(summaries, "WAIT", 10.0)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_folder_checks():
+    """The Changes page keeps its folder checks a few minutes; each test's
+    folders are new."""
+    from deedoop import changes
+
+    changes._PREVIEW_PERMS.clear()
+
+
 @pytest.fixture
 def unraid(tmp_path):
     """A fake Unraid /mnt: disk1, disk2, a cache pool and /mnt/user."""

@@ -43,7 +43,7 @@ class AppConfig:
 
     thumbs: Path | None = None
     """Thumbnail and poster cache (``DEEDOOP_THUMBS``); default ``/config/thumbs``.
-    ``/tmp/deedoop-thumbs`` keeps it in RAM, off the array, rebuilt after a restart."""
+    Not in ``/tmp``: that is RAM on Unraid (Safe first, CLAUDE.md)."""
     thumb_cache_mb: int = 1024
     """The cache's size limit (``DEEDOOP_THUMB_CACHE_MB``); the oldest go first beyond it."""
 

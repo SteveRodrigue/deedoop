@@ -1045,9 +1045,11 @@ DEFAULT_AUTOCHECKPOINT_PAGES = 1000
 AUTOCHECKPOINT_PAGES = DEFAULT_AUTOCHECKPOINT_PAGES
 
 
-def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
+def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200, truncate: bool = True) -> bool:
     """Copy the write-ahead log into the database and truncate it, if no reader
-    holds it right now. True when it was emptied.
+    holds it right now. True when it was emptied (``truncate=False``: when
+    every page was copied; SQLite then writes the log again from its start,
+    without cutting and regrowing the file every minute).
 
     The copy is made first without blocking anyone (PASSIVE). Only when every
     page is in the database is the log cut back (TRUNCATE), which then has
@@ -1060,6 +1062,8 @@ def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
         busy, log, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         if busy or log < 0 or copied < log:
             return False  # a reader still needs the older pages: next time
+        if not truncate:
+            return True
         busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return busy == 0
     except sqlite3.OperationalError:
