@@ -22,6 +22,10 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
 - No tricks to make deedoop look faster: no copies of the index, no full-index
   rewrites to reorder pages, and no new modes the user has to configure by hand.
   Speed comes from queries that read less, and from totals saved by jobs.
+- Don't replace or copy what Unraid already does (Steve, 2026-12-08): its
+  dashboard, file manager, Docker logs, scheduler, notifications, disk health and
+  reverse proxies. Use them or link to them. deedoop does duplicates and what
+  only an index of file contents can do.
 - Every PR that adds work says its worst-case cost (memory, CPU, I/O, disk
   space, time) on Steve's setup: about 2M files, a 1 GB index on an array disk,
   12 GB RAM, no cache pool.
@@ -57,6 +61,7 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
 
 ## Never
 
+- Rebuild a feature Unraid already has (link to it instead).
 - Keep the index, a copy of it, or temporary files the size of the index in RAM,
   or run heavy work when the container starts (see "Safe first" above).
 - Weaken, skip or delete a security test, or add `# noqa` to a security rule

@@ -31,6 +31,8 @@ speed:
   resumable.
 - Background work is paced, stoppable, and gives way to other containers.
 - No tricks to look faster: make queries read less instead.
+- Don't replace or copy what Unraid already does (dashboard, file manager,
+  Docker logs, scheduler, notifications, disk health): use it or link to it.
 - A pull request that adds work states its worst-case memory, CPU, I/O, disk
   space and time on a big index (about 2M files) on an array disk.
 

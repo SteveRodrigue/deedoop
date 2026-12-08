@@ -14,6 +14,6 @@
 - [ ] SC8: no secrets in logs, URLs or messages
 - [ ] SC9: new dependencies justified, `make lock` run, pip-audit clean
 - [ ] SC10: security changes have tests that fail without them
-- [ ] Safe first (CONTRIBUTING.md): resources bounded, nothing heavy at startup, worst-case cost stated if it adds work
+- [ ] Safe first (CONTRIBUTING.md): resources bounded, nothing heavy at startup, worst-case cost stated if it adds work, nothing Unraid already does
 - [ ] Behaviour changes: a fragment in `changelog.d/` (no version bump: it is set at merge)
 - [ ] `make ci` passes; screens checked in light and dark, desktop and phone
