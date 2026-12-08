@@ -197,32 +197,8 @@ reading, which the next scan redoes. What you can do on top:
 4. Keep **Gentle**. Its busy target slows a disk down while it also holds the
    index and the index is being written.
 
-5. **Keep the index in RAM, with a copy saved in Appdata** (from 0.42). Add a
-   Variable `DEEDOOP_INDEX_RAM` = `/tmp/deedoop-index` (the template has it
-   under advanced settings) and add `--stop-timeout 120` to **Extra
-   Parameters**. Pages then read the index from memory: on a 2-million-file
-   index every page answers in under a tenth of a second, also during a scan,
-   where the same pages took seconds to minutes from the array disk. It needs
-   about twice the index's size in free RAM (the Dashboard's **Index size**;
-   about 2 GB for 2 million files).
-
-   deedoop saves the index to `/config/deedoop.db` after every job, every hour
-   while a job runs (`DEEDOOP_INDEX_SAVE_MINUTES`), hourly when idle and
-   anything changed, and when the container stops. Each save writes the whole
-   index once, in order, to a temporary file and then replaces the old copy, so
-   a power cut during a save keeps the previous copy. At the next start deedoop
-   copies the saved index back into RAM (seconds to a minute). A power cut or
-   crash loses what was indexed since the last save, which the next scan finds
-   again, and, for a change running at that moment, its list of what it moved
-   since the last save (the moved files stay in the `.deedoop-quarantine`
-   folder of each disk). The Dashboard shows when the index was last saved.
-   Your account, sessions and settings are always written to Appdata at once
-   (`deedoop-web.db`).
-
-   `/tmp` inside the container is RAM already (the template runs it with
-   `--tmpfs /tmp`). To keep the RAM copy across container restarts too (an
-   update still restarts it), map a Path of the host's RAM, for example host
-   `/tmp/deedoop` to container `/ram`, and use `DEEDOOP_INDEX_RAM` = `/ram`.
+Keeping the whole index in RAM is not offered: a restart or update would lose
+it, and the first scan of a big array takes days.
 
 How much the I/O priority helps depends on each disk's I/O scheduler (on the
 Unraid terminal: `cat /sys/block/sdX/queue/scheduler`). `bfq` honours it fully,

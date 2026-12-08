@@ -50,8 +50,6 @@ See [`docker-compose.yml`](../docker-compose.yml) for a Compose example.
 | `DEEDOOP_HTTPS` | `off` | `on` serves HTTPS on the web UI port instead of HTTP |
 | `DEEDOOP_TLS_CERT`, `DEEDOOP_TLS_KEY` | `/config/tls/cert.pem`, `/config/tls/key.pem` | Your certificate (with any intermediates) and its key. If missing or unusable, deedoop uses a self-signed certificate in `/config/tls/self-signed.*` |
 | `DEEDOOP_THUMBS` | `/config/thumbs` | Thumbnail and video frame cache (one frame per video, made with ffmpeg the first time it is shown). `/tmp/deedoop-thumbs` keeps it in RAM (rebuilt after a restart), useful when `/config` is on the array. A path under `/mnt` is ignored |
-| `DEEDOOP_INDEX_RAM` | (none) | A folder in RAM (for example `/tmp/deedoop-index`) to keep the index in; `/config/deedoop.db` becomes its saved copy. See [Keep the index in RAM](install-unraid.md#no-cache-pool). Not `/config` and nothing under `/mnt` |
-| `DEEDOOP_INDEX_SAVE_MINUTES` | `60` | With `DEEDOOP_INDEX_RAM`: how often the index is saved to `/config` while a job runs (at least 5); it is also saved after every job and at a stop |
 | `DEEDOOP_THUMB_CACHE_MB` | `1024` | Size limit of the thumbnail cache, checked once a day; the ones looked at least recently go first |
 | `DEEDOOP_UMASK` | `000` | Octal umask for folders deedoop creates in writable folders (quarantine, plan destinations): `000` gives 777 like Unraid's shares, `002` gives 775. Files keep their own mode |
 | `DEEDOOP_UNRAID_VAR` | `/var/local/emhttp/var.ini` | Where deedoop reads Unraid's array status, for an unusual mount. Only the `mdResync…` fields are read |

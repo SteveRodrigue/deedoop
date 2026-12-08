@@ -17,10 +17,8 @@ services:
     security_opt:
       - no-new-privileges:true
     cpu_shares: 256  # other containers (Jellyfin, Plex) get the CPU first; deedoop gets what they leave
-    stop_grace_period: 2m  # time to save an index kept in RAM (DEEDOOP_INDEX_RAM) when it stops
     # environment:
     #   DEEDOOP_ADMIN_PASSWORD: a long passphrase   # first run only; otherwise use the setup code in the log
     #   DEEDOOP_TRUSTED_PROXIES: 172.18.0.0/16      # only behind a reverse proxy
     #   DEEDOOP_HTTPS: "on"                         # HTTPS on port 8080: your cert in appdata/deedoop/tls, or self-signed
-    #   DEEDOOP_INDEX_RAM: /tmp/deedoop-index       # no cache pool or SSD: index in RAM, saved to /config
     restart: unless-stopped
