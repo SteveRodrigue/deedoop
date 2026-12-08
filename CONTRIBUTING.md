@@ -20,6 +20,22 @@ A pull request that changes behaviour adds a changelog fragment in
 [CHANGELOG.md](CHANGELOG.md) alone: both are written when it is merged. Ideas
 for later go in [ROADMAP.md](ROADMAP.md).
 
+## Safe first
+
+deedoop runs next to everything else on a home server. Safety comes before
+speed:
+
+- RAM, CPU, disk I/O and disk space stay bounded, with limits that do not grow
+  with the index. The index and its temporary files never go to RAM (`/tmp`).
+- Starting the container does nothing heavy. Upgrades are batched and
+  resumable.
+- Background work is paced, stoppable, and gives way to other containers.
+- No tricks to look faster: make queries read less instead.
+- Don't replace or copy what Unraid already does (dashboard, file manager,
+  Docker logs, scheduler, notifications, disk health): use it or link to it.
+- A pull request that adds work states its worst-case memory, CPU, I/O, disk
+  space and time on a big index (about 2M files) on an array disk.
+
 ## Security rules
 
 Read [docs/secure-coding.md](docs/secure-coding.md). In short:

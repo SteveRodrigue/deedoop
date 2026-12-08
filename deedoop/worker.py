@@ -20,7 +20,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, heartbeat, pace, parity, prune, ramindex, restarts, totals
+from . import changes, db, heartbeat, pace, parity, prune, restarts, totals
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
@@ -228,7 +228,6 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
     lower CPU priority the pages come first."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db.set_patience(JOB_BUSY_MS)
-    db.set_web_home(cfg.config_dir if cfg.index_ram is not None else None)  # ramindex.py
     try:
         os.nice(JOB_NICE)
     except OSError:
@@ -285,8 +284,7 @@ class Worker:
         self._thread: threading.Thread | None = None
         self._last_schedule_day: dt.date | None = None
         # Gives free space in the index back to the disk while nothing runs (compact.py).
-        self.compactor = Compactor(cfg.db_path, in_ram=cfg.index_ram is not None)
-        self.saver = ramindex.Saver(cfg)
+        self.compactor = Compactor(cfg.db_path)
         # Unraid's parity checks and rebuilds (parity.py): jobs wait while one runs.
         self.array = parity.ArrayState(parity.MISSING)
         self._parity_lock = threading.Lock()
@@ -313,7 +311,6 @@ class Worker:
         self._check_parity()  # before the first job: one queued during a parity check waits
         self._thread = threading.Thread(target=self._loop, name="deedoop-worker", daemon=True)
         self._thread.start()
-        self.saver.start()
         self._watcher = threading.Thread(target=self._watch_parity, name="deedoop-parity", daemon=True)
         self._watcher.start()
 
@@ -326,7 +323,6 @@ class Worker:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout)
-        self.saver.stop(final=True)  # the index kept in RAM: a last save (ramindex.py)
         logging.getLogger("deedoop").removeHandler(self._log_handler)
 
     def wake(self) -> None:
@@ -543,7 +539,6 @@ class Worker:
             watching = threading.Thread(target=self._watch, args=(watcher, stop_persist), name="deedoop-heartbeat",
                                         daemon=True)
             watching.start()
-            self.saver.job_started()
             try:
                 state, error, result = self._run_job(dict(job), params)
             finally:
@@ -563,7 +558,6 @@ class Worker:
                 # its process may have died before recording how it ended (issue #68)
                 changes.close_action(conn, params.get("action_id"))
             self.compactor.touch()  # after a quiet spell, see whether there is space to give back
-            self.saver.job_ended()  # the index kept in RAM: saved to appdata now (ramindex.py)
             return state != "queued"
         finally:
             with self._parity_lock:
@@ -601,7 +595,7 @@ class Worker:
         conn = db.connect(self.cfg.db_path)
         last_shrink = time.monotonic()
         try:
-            every = ARRAY_PERSIST_SECONDS if pace.index_on_array(self.cfg.db_path.parent, self.cfg.mnt) else PERSIST_SECONDS
+            every = ARRAY_PERSIST_SECONDS if pace.index_on_array(self.cfg.config_dir, self.cfg.mnt) else PERSIST_SECONDS
             while not stop.wait(every):
                 conn.execute("UPDATE jobs SET progress = ? WHERE id = ?",
                              (json.dumps(self.status.snapshot()), job_id))

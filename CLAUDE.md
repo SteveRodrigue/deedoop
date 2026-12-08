@@ -4,6 +4,32 @@ deedoop is a duplicate finder for Unraid (Python 3.14 in the image, code kept 3.
 SQLite). It can move and delete files on someone's array, so security rules
 are not optional.
 
+## Safe first: never endanger the host or the data (Steve, 2026-12-08)
+
+deedoop shares a home server with everything else on it. Being safe and secure
+comes before feeling fast. Found live: 0.42's "Index in RAM" copied the index into
+the container's /tmp at startup and brought a 12 GB Unraid server down.
+
+- Bounded resources. RAM, CPU, disk I/O and disk space each have a fixed,
+  stated limit that does not grow with the size of the index or the library.
+  Never put the index, a copy of it or a temporary file the size of the index in
+  RAM (`/tmp` is a tmpfs on Unraid).
+- Nothing heavy at startup. Starting the container opens the index and
+  serves pages. Upgrades are the one exception: batched, resumable, and with
+  their cost stated in the PR.
+- Background work is fine when it is bounded, paced (`pace.py`), stoppable, and
+  stays out of the way of other containers.
+- No tricks to make deedoop look faster: no copies of the index, no full-index
+  rewrites to reorder pages, and no new modes the user has to configure by hand.
+  Speed comes from queries that read less, and from totals saved by jobs.
+- Don't replace or copy what Unraid already does (Steve, 2026-12-08): its
+  dashboard, file manager, Docker logs, scheduler, notifications, disk health and
+  reverse proxies. Use them or link to them. deedoop does duplicates and what
+  only an index of file contents can do.
+- Every PR that adds work says its worst-case cost (memory, CPU, I/O, disk
+  space, time) on Steve's setup: about 2M files, a 1 GB index on an array disk,
+  12 GB RAM, no cache pool.
+
 ## Always
 
 - Follow the secure coding rules in [docs/secure-coding.md](docs/secure-coding.md)
@@ -35,6 +61,9 @@ are not optional.
 
 ## Never
 
+- Rebuild a feature Unraid already has (link to it instead).
+- Keep the index, a copy of it, or temporary files the size of the index in RAM,
+  or run heavy work when the container starts (see "Safe first" above).
 - Weaken, skip or delete a security test, or add `# noqa` to a security rule
   without a reason on the same line, to make a build pass.
 - Add a dependency without `make lock` and a reason in the PR.
