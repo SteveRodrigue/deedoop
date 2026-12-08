@@ -90,6 +90,9 @@ FILL_MEDIA = """
 """
 
 
-def fill(conn: sqlite3.Connection, table: str) -> None:
-    """Work out the sort keys after the pairs were rebuilt (inside the same transaction)."""
-    conn.execute(FILL_SIMILAR if table == "similar_pairs" else FILL_MEDIA)
+def fill(conn: sqlite3.Connection, table: str, new_only: bool = False) -> None:
+    """Work out the sort keys after the pairs were rebuilt (inside the same
+    transaction). ``new_only``: only pairs that have none yet (just added), so
+    the pairs already there are not written again."""
+    sql = FILL_SIMILAR if table == "similar_pairs" else FILL_MEDIA
+    conn.execute(sql + (f" AND {table}.sort_size IS NULL" if new_only else ""))

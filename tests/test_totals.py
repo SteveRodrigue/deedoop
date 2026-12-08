@@ -206,14 +206,17 @@ def test_the_changes_page_shows_review_choices_from_the_saved_count(unraid, conn
         assert "being worked out" not in text
 
 
-def test_another_closeness_queues_a_recount(unraid, conn, photos):  # noqa: F811
+def test_another_closeness_queues_a_similar_regroup(unraid, conn, photos):  # noqa: F811
+    """The new closeness is applied by a job that rebuilds only the similar
+    groups, the coverage and the Review counts, never inside the request."""
     _run(unraid, "scan")
     with make_client(unraid) as client:
         client.post("/review/threshold", data={"threshold": "3"})
-        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE type = 'recount'").fetchone()[0] == 1
+        q = "SELECT COUNT(*) FROM jobs WHERE type = 'regroup' AND params LIKE '%similar%'"
+        assert conn.execute(q).fetchone()[0] == 1
         client.post("/review/threshold", data={"threshold": "4"})  # one is enough while it waits
-        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE type = 'recount' AND state = 'queued'"
-                            ).fetchone()[0] <= 1
+        assert conn.execute(q + " AND state = 'queued'").fetchone()[0] <= 1
+        assert not conn.execute("SELECT 1 FROM jobs WHERE type = 'recount'").fetchone()
 
 
 def test_the_marked_total_reads_only_the_marks(unraid, conn):
@@ -236,3 +239,49 @@ def test_the_marked_total_reads_only_the_marks(unraid, conn):
     fill = next(m for m in db.MIGRATIONS if isinstance(m, str) and "SET size = COALESCE" in m)
     conn.execute(fill.strip().splitlines()[-1])
     assert changes.marks_summary(conn)["bytes"] == 200_000
+
+
+def test_the_similar_regroup_job_moves_only_its_totals(unraid, conn, photos):  # noqa: F811
+    _run(unraid, "scan")
+    exact = conn.execute("SELECT id FROM groups WHERE method = 'exact' ORDER BY id").fetchall()
+    db.set_settings(conn, {"similar_threshold": 0})
+    _run(unraid, "regroup", {"similar": True})
+    assert conn.execute("SELECT id FROM groups WHERE method = 'exact' ORDER BY id").fetchall() == exact
+    assert totals.read(conn, "review").value["t"] == 0
+    n = conn.execute("SELECT COUNT(*) FROM groups WHERE method = 'similar' AND wasted > 0").fetchone()[0]
+    assert totals.read(conn, "method_counts").value["similar"][0] == n
+
+
+def _scanner_form(conn, **over) -> dict:
+    """The Setup form as it stands, with ``over`` changed."""
+    s = db.get_settings(conn)
+    sc = s["scanners"]
+    form = {f"scan_{k}": "1" if sc.get(k) else "" for k in ("photo", "video", "audio", "archive")}
+    form.update({k: "1" if s[k] else "" for k in ("image_matching", "metadata", "similar_matching", "similar_media")})
+    form.update({"similar_threshold": str(s["similar_threshold"]), "min_size": str(s["min_size"]),
+                 "archive_scope": ("every" if s["archives_everywhere"] else "takeout") if sc.get("archive") else "off"})
+    form.update(over)
+    return form
+
+
+def test_turning_a_method_off_drops_only_its_groups(unraid, conn, photos):  # noqa: F811
+    _run(unraid, "scan")
+    assert conn.execute("SELECT 1 FROM groups WHERE method = 'similar'").fetchone()
+    exact = conn.execute("SELECT id FROM groups WHERE method = 'exact' ORDER BY id").fetchall()
+    with make_client(unraid) as client:
+        client.post("/setup/settings", data=_scanner_form(conn, similar_matching=""))
+    job = conn.execute("SELECT id, params FROM jobs WHERE type = 'regroup' ORDER BY id DESC").fetchone()
+    assert job is not None and '"drop"' in job["params"] and "similar" in job["params"]
+    import json
+    _run(unraid, "regroup", json.loads(job["params"]))
+    assert not conn.execute("SELECT 1 FROM groups WHERE method = 'similar'").fetchone()
+    assert conn.execute("SELECT id FROM groups WHERE method = 'exact' ORDER BY id").fetchall() == exact
+    assert totals.read(conn, "method_counts").value["similar"] == [0, 0]
+
+
+def test_turning_a_method_on_queues_nothing(unraid, conn, photos):  # noqa: F811
+    _run(unraid, "scan")
+    db.set_settings(conn, {"similar_matching": False})
+    with make_client(unraid) as client:
+        client.post("/setup/settings", data=_scanner_form(conn, similar_matching="1"))
+    assert not conn.execute("SELECT 1 FROM jobs WHERE type = 'regroup'").fetchone()

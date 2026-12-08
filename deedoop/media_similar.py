@@ -429,10 +429,8 @@ def rebuild_pairs(conn: sqlite3.Connection, kinds: list[str], progress: Callable
         say(step=f"comparing {len(items):,} {noun}")
         found = audio_pairs(items) if kind == "audio" else video_pairs(items)
         rows += [(min(a, b), max(a, b), kind, s, o) for a, b, s, o in found]
-    with db.Tx(conn):
-        conn.execute("DELETE FROM media_pairs")
-        conn.executemany("INSERT OR IGNORE INTO media_pairs(a, b, kind, score, offset) VALUES (?, ?, ?, ?, ?)", rows)
-        review_sort.fill(conn, "media_pairs")
+    with db.Tx(conn):  # only the pairs that came or went are written (db.write_pairs)
+        db.write_pairs(conn, "media_pairs", rows, ("a", "b", "kind", "score", "offset"))
     return len(rows)
 
 
@@ -509,13 +507,21 @@ def rebuild_around(conn: sqlite3.Connection, a: int, b: int) -> dict:
     applies to every copy of either; the groups those copies were in, and what
     they link to now, are rebuilt. Rebuilding every group read every pair and
     its files: 460 s from a busy array disk on a 2M-file index (2026-12-07)."""
-    from .similar import _ids
 
     key = pair_key(conn, a, b)
     seeds = {a, b}
     if key:
         seeds |= {r[0] for r in conn.execute(
             "SELECT file_id FROM hashes WHERE kind = 'mkey' AND value IN (?, ?)", key)}
+    return rebuild_for_files(conn, seeds)
+
+
+def rebuild_for_files(conn: sqlite3.Connection, seeds: set[int]) -> dict:
+    """Rebuild only the re-encoded groups that hold one of ``seeds`` or link
+    to them now: after a Review decision (above) or a change of those files."""
+    from .similar import _ids
+
+    seeds = set(seeds)
     seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
                             "AND g.method = 'media_similar' CROSS JOIN group_members gm2 ON gm2.group_id = g.id "
                             "WHERE gm.file_id IN ({0})", seeds))

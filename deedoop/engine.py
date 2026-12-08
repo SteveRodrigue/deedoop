@@ -548,6 +548,23 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
     return summary
 
 
+def drop_methods(conn: sqlite3.Connection, settings: dict, off: set[str]) -> dict:
+    """Setup turned these methods off: drop their groups, pairs and marks and
+    nothing else. The groups that stay are already right (the frugal rule in
+    CLAUDE.md); a full :func:`regroup` used to rebuild every group from 2M
+    hashes. Turning a method on rebuilds nothing here: the next scan's settings
+    differ from the last one, so it looks at every file."""
+    with db.Tx(conn):
+        for m in sorted(off):
+            conn.execute("DELETE FROM groups WHERE method = ?", (m,))
+            conn.execute("DELETE FROM marks WHERE method = ?", (m,))
+        if "similar" in off and not scanners.active(settings, "photo"):
+            conn.execute("DELETE FROM similar_pairs")  # the photo scanner is off: its pairs go too
+        if "media_similar" in off:
+            conn.execute("DELETE FROM media_pairs")
+    return {"dropped": sorted(off)}
+
+
 def method_totals(conn: sqlite3.Connection, method: str) -> dict:
     """Groups and wasted space of a method after a partial rebuild, for the
     scan's summary: one pass over the groups_wasted index, never the files."""

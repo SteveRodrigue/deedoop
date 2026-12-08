@@ -1284,9 +1284,12 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
     min_size = max(1, int(s["min_size"]))
     photo = scanners.active(s, "photo")
     imgs = set(_values(conn, ids, "img_exact")) if photo and s["image_matching"] else set()
-    media = bool(scanners.media_kinds(s) and _ids(
-        conn, "SELECT gm.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
-              "WHERE g.method IN ('media', 'media_similar') AND gm.file_id IN ({0})", ids))
+    # songs and videos: the groups of their stream hashes, and the re-encoded
+    # groups of the pairs they are in (a put-back file rejoins its groups too)
+    kinds = bool(scanners.media_kinds(s))
+    media = set(_values(conn, ids, "stream")) if kinds else set()  # the media groups' keys
+    in_media = set(_ids(conn, "SELECT a FROM media_pairs WHERE a IN ({0}) UNION "
+                              "SELECT b FROM media_pairs WHERE b IN ({0})", ids)) if kinds else set()
     if track is not None:
         say(step="reading the groups before")
         track.groups_before(conn, blake, imgs, media)
@@ -1296,19 +1299,21 @@ def _refresh_groups(conn, file_ids: set[int], say: Callable[..., None] | None = 
     if imgs:
         say(step="same photo, other metadata")
         rebuild_image_groups(conn, min_size, members=members, only=imgs)
-    if photo and s["similar_matching"] and _ids(
-            conn, "SELECT a FROM similar_pairs WHERE a IN ({0}) UNION SELECT b FROM similar_pairs WHERE b IN ({0})", ids):
-        from .similar import rebuild_similar_groups
+    if photo and s["similar_matching"] and (paired := _ids(
+            conn, "SELECT a FROM similar_pairs WHERE a IN ({0}) UNION SELECT b FROM similar_pairs WHERE b IN ({0})", ids)):
+        from .similar import rebuild_similar_for_files
 
         say(step="similar photos")
-        rebuild_similar_groups(conn, _threshold(s) or 0)
-    if media:
+        rebuild_similar_for_files(conn, _threshold(s) or 0, set(paired))  # only the groups around them
+    if media or in_media:
         from . import media_similar
         from .media_index import rebuild_media_groups
 
         say(step="songs and videos")
-        rebuild_media_groups(conn, scanners.media_exts(s), min_size)
-        media_similar.rebuild_groups(conn)
+        if media:
+            rebuild_media_groups(conn, scanners.media_exts(s), min_size, only=media)
+        if in_media:
+            media_similar.rebuild_for_files(conn, in_media)
     # A removed copy can be the one an archive counted on: its coverage is
     # worked out again, so the Archives tab never shows a stale 100%.
     say(step="archives sharing content")

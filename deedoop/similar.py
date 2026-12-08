@@ -233,10 +233,8 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
             continue
         a, b = (ids[i], ids[j]) if ids[i] < ids[j] else (ids[j], ids[i])
         out.append((a, b, d, (dh[i] ^ dh[j]).bit_count()))
-    with db.Tx(conn):
-        conn.execute("DELETE FROM similar_pairs")
-        conn.executemany("INSERT OR IGNORE INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, ?)", out)
-        review_sort.fill(conn, "similar_pairs")
+    with db.Tx(conn):  # only the pairs that came or went are written (db.write_pairs)
+        db.write_pairs(conn, "similar_pairs", out, ("a", "b", "pdist", "ddist"))
     return len(out)
 
 
@@ -373,6 +371,15 @@ def rebuild_similar_around(conn: sqlite3.Connection, threshold: int, a: int, b: 
         seeds |= {r[0] for r in conn.execute(
             "SELECT h.file_id FROM hashes h JOIN files f ON f.id = h.file_id "
             "WHERE h.kind IN ('img_exact', 'blake3') AND h.value IN (?, ?) AND f.container_id = 0", key)}
+    return rebuild_similar_for_files(conn, threshold, seeds)
+
+
+def rebuild_similar_for_files(conn: sqlite3.Connection, threshold: int, seeds: set[int]) -> dict:
+    """Rebuild only the similar groups that hold one of ``seeds`` or link to
+    them now: after a Review decision (above) or a change of those files
+    (changes.regroup_after_change). Rebuilding every similar group read every
+    pair and its files (frugal rule, 2026-12-08)."""
+    seeds = set(seeds)
     seeds |= set(_ids(conn, "SELECT gm2.file_id FROM group_members gm CROSS JOIN groups g ON g.id = gm.group_id "
                             "AND g.method = 'similar' CROSS JOIN group_members gm2 ON gm2.group_id = g.id "
                             "WHERE gm.file_id IN ({0})", seeds))

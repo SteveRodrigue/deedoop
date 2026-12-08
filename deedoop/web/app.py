@@ -49,7 +49,7 @@ from .. import (
     totals,
 )
 from .. import summaries as summaries_mod
-from ..archive_index import LEVELS, level_of, refresh_coverage
+from ..archive_index import LEVELS, level_of
 from ..archives import read_member_bytes
 from ..buildinfo import REPO_URL, build_info, build_label
 from ..categories import CATEGORIES
@@ -764,12 +764,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "similar_media": bool(similar_media),
             })
             after = db.get_settings(c)
-            # A scanner or method turned off: drop its groups and marks now, without
-            # waiting for the next scan. One turned on needs a scan to read files.
-            regroup = (scanners.methods(before) != scanners.methods(after)
-                       or scanners.active(before, "archive") != scanners.active(after, "archive"))
-            if regroup and db.active_job(c) is None and c.execute("SELECT 1 FROM groups LIMIT 1").fetchone():
-                db.enqueue_job(c, "regroup")
+            # A method turned off: drop its groups and marks now, without waiting
+            # for the next scan, and nothing else. One turned on needs a scan to
+            # read files (its settings differ, so the scan looks at every file).
+            # Only the archive scanner changes the exact groups themselves
+            # (archive members count or not): that one is rebuilt whole.
+            off = set(scanners.methods(before)) - set(scanners.methods(after))
+            arch_off = scanners.active(before, "archive") and not scanners.active(after, "archive")
+            if (off or arch_off) and db.active_job(c) is None and c.execute("SELECT 1 FROM groups LIMIT 1").fetchone():
+                db.enqueue_job(c, "regroup", None if arch_off else {"drop": sorted(off)})
         finally:
             c.close()
         worker.wake()
@@ -1194,18 +1197,18 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         try:
             t = max(0, min(threshold, similar.MAX_DISTANCE))
             db.set_settings(c, {"similar_threshold": t})
-            similar.rebuild_similar_groups(c, t)
-            refresh_coverage(c, t)
-            totals.after_review(c, "similar")
-            # Other pairs are in or out at this closeness: the Review counts are
-            # worked out again by a job, not by this page (totals.py).
-            if not c.execute("SELECT 1 FROM jobs WHERE type = 'recount' AND state = 'queued'").fetchone():
-                db.enqueue_job(c, "recount")
+            # Other pairs are in or out at this closeness: the similar groups, the
+            # archives' coverage and the Review counts are worked out by a job,
+            # never in this request (minutes cold on a big index), and only those.
+            if not c.execute("SELECT 1 FROM jobs WHERE type = 'regroup' AND state = 'queued' "
+                             "AND params LIKE '%\"similar\"%'").fetchone():
+                db.enqueue_job(c, "regroup", {"similar": True})
         finally:
             c.close()
         worker.wake()
         return RedirectResponse(_with_msg(f"/review?view={'decided' if view == 'decided' else 'queue'}",
-                                          f"Match closeness set to {t}"), status_code=303)
+                                          f"Match closeness set to {t}. The groups are being rebuilt in the background."),
+                                status_code=303)
 
     @app.get("/archives", response_class=HTMLResponse)
     def archives_page(request: Request):

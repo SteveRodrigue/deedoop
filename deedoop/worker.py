@@ -20,13 +20,14 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, heartbeat, pace, parity, prune, restarts, totals
+from . import changes, db, heartbeat, pace, parity, prune, restarts, scanners, similar, totals
+from .archive_index import refresh_coverage
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
 from .control import Control, JobProblem, Status, Stopped, fmt_seconds
 from .discovery import list_disks
-from .engine import ScanContext, regroup, run_scan
+from .engine import ScanContext, drop_methods, regroup, run_scan, similar_threshold
 
 log = logging.getLogger("deedoop.worker")
 
@@ -145,6 +146,7 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
     try:
         state, error, result = "done", None, {}
         change_ctx = None
+        recount: list[str] | None = None  # the totals this job can have moved (None: all)
         try:
             if job["type"] == "scan":
                 result = run_scan(ScanContext(cfg.db_path, cfg.mnt, job["id"], control, status))
@@ -155,10 +157,30 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                              (bench["created_at"], json.dumps(bench)))
                 result = {"benchmark": True}
             elif job["type"] == "regroup":
-                # A scanner was turned on or off in Setup: rebuild the groups
-                # from the index without reading any file.
                 status.set(phase="group")
-                result = regroup(conn, db.get_settings(conn), status=status)
+                s = db.get_settings(conn)
+                if params.get("similar"):
+                    # The match closeness changed in Review: only the similar
+                    # groups, the archives' coverage and the Review counts.
+                    on = bool(s["similar_matching"]) and scanners.active(s, "photo")
+                    t = similar_threshold(s) if on else None
+                    status.set(step="similar photos")
+                    if t is not None:
+                        similar.rebuild_similar_groups(conn, t)
+                    status.set(step="archive coverage")
+                    refresh_coverage(conn, t)
+                    totals.after_review(conn, "similar")
+                    recount = ["review"]
+                elif "drop" in params:
+                    # A method was turned off in Setup: drop what it found.
+                    result = drop_methods(conn, s, set(params["drop"]))
+                    for m in params["drop"]:
+                        totals.after_review(conn, m)
+                    recount = ["dashboard", "method_counts", "review"]  # files and checks did not move
+                else:
+                    # The archive scanner was turned off: archive members stop
+                    # counting in the exact groups, rebuilt from the index.
+                    result = regroup(conn, s, status=status)
             elif job["type"] == "recount":
                 pass  # "Recount totals" in Setup: only the totals, below
             elif job["type"] in ("action", "undo", "purge"):
@@ -185,7 +207,7 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
             try:
                 # A change already moved them by what it touched (totals.ChangeTotals):
                 # only the Review counts are worked out again, from the review pairs.
-                keys = totals.AFTER_CHANGE_RECOUNT if change_ctx is not None and change_ctx.totals_patched else None
+                keys = totals.AFTER_CHANGE_RECOUNT if change_ctx is not None and change_ctx.totals_patched else recount
                 took = totals.refresh(conn, job["type"], job["id"], keys=keys,
                                       on_step=lambda key: status.set(step=totals.STEP_NAMES.get(key, key)))
                 spent = sum(took.values())

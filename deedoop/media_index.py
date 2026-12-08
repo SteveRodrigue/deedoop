@@ -268,15 +268,24 @@ def media_rank(m) -> tuple:
     return (m["tag_count"] or 0, m["size"])
 
 
-def rebuild_media_groups(conn: sqlite3.Connection, exts: list[str], min_size: int = 1) -> dict:
-    """Recompute the ``media`` groups: same stream hash, different bytes."""
+def rebuild_media_groups(conn: sqlite3.Connection, exts: list[str], min_size: int = 1,
+                         only: set[bytes] | None = None) -> dict:
+    """Recompute the ``media`` groups: same stream hash, different bytes.
+    ``only``: just the groups of these stream hashes (after a change touched a
+    few files), read through the hash index instead of every recording."""
     if not exts:
         conn.execute("DELETE FROM groups WHERE method = 'media'")
         return {"groups": 0, "wasted": 0, "files": 0}
+    if only is not None:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _only_stream (v BLOB PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("DELETE FROM _only_stream")
+        conn.executemany("INSERT OR IGNORE INTO _only_stream(v) VALUES (?)", [(v,) for v in only])
+    src = ("_only_stream o CROSS JOIN hashes s ON s.kind = 'stream' AND s.value = o.v CROSS JOIN files f "
+           "ON f.id = s.file_id JOIN roots r ON r.id = f.root_id" if only is not None else
+           "files f JOIN roots r ON r.id = f.root_id JOIN hashes s ON s.file_id = f.id AND s.kind = 'stream'")
     rows = conn.execute(
         f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, s.value AS sh, b.value AS full, a.tags AS tag_count
-            FROM files f JOIN roots r ON r.id = f.root_id
-            JOIN hashes s ON s.file_id = f.id AND s.kind = 'stream'
+            FROM {src}
             JOIN av a ON a.file_id = f.id
             LEFT JOIN hashes b ON b.file_id = f.id AND b.kind = 'blake3'
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND f.size >= ?
@@ -287,7 +296,10 @@ def rebuild_media_groups(conn: sqlite3.Connection, exts: list[str], min_size: in
     now = time.time()
     groups = wasted = files = 0
     with db.Tx(conn):
-        conn.execute("DELETE FROM groups WHERE method = 'media'")
+        if only is None:
+            conn.execute("DELETE FROM groups WHERE method = 'media'")
+        else:
+            conn.executemany("DELETE FROM groups WHERE method = 'media' AND key = ?", [(v.hex(),) for v in only])
         for sh, members in itertools.groupby(rows, key=lambda r: r["sh"]):
             members = list(members)
             if len({_identity(m) for m in members}) < 2:

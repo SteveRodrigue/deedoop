@@ -1068,6 +1068,47 @@ def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
         conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
 
 
+def write_pairs(conn: sqlite3.Connection, table: str, rows: list[tuple], cols: tuple[str, ...]) -> tuple[int, int]:
+    """Make a pair table (similar_pairs, media_pairs) hold exactly ``rows``,
+    writing only the difference (frugal rule, 2026-12-08): pairs that are gone
+    are deleted, new ones inserted, changed ones updated, the rest left alone.
+    ``rows`` start with (a, b); ``cols`` names every column of a row. The
+    table is read in its own key order and merged with the sorted rows, so
+    neither is held twice. Returns (added, removed). Call inside a transaction."""
+    from . import review_sort
+
+    first: dict[tuple, tuple] = {}
+    for r in rows:  # a pair found twice keeps its first row, as INSERT OR IGNORE did
+        first.setdefault((r[0], r[1]), tuple(r))
+    want = sorted(first.values())
+    names = ", ".join(cols)
+    rest = list(cols[2:])
+    adds: list[tuple] = []
+    dels: list[tuple] = []
+    upds: list[tuple] = []
+    i = 0
+    for row in conn.execute(f"SELECT {names} FROM {table} ORDER BY a, b"):  # noqa: S608 - SC5: our own names
+        have = tuple(row)
+        while i < len(want) and tuple(want[i][:2]) < have[:2]:
+            adds.append(want[i])
+            i += 1
+        if i < len(want) and tuple(want[i][:2]) == have[:2]:
+            if tuple(want[i]) != have:
+                upds.append((*want[i][2:], *want[i][:2]))
+            i += 1
+        else:
+            dels.append(have[:2])
+    adds.extend(want[i:])
+    conn.executemany(f"DELETE FROM {table} WHERE a = ? AND b = ?", dels)  # noqa: S608 - SC5: our own names
+    if upds:
+        sets = ", ".join(f"{c} = ?" for c in rest)
+        conn.executemany(f"UPDATE {table} SET {sets} WHERE a = ? AND b = ?", upds)  # noqa: S608 - SC5
+    conn.executemany(f"INSERT OR IGNORE INTO {table}({names}) VALUES ({', '.join('?' * len(cols))})", adds)  # noqa: S608
+    if adds:
+        review_sort.fill(conn, table, new_only=True)
+    return len(adds), len(dels)
+
+
 def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: int = 100) -> bool:
     """Run one small write that can be skipped, waiting at most ``wait_ms`` for
     the write lock (a scan may hold it for a while). False when it was skipped."""
