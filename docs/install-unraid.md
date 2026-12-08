@@ -190,11 +190,7 @@ reading, which the next scan redoes. What you can do on top:
    **Compute** to see which disk holds it (say `disk1`), stop deedoop, and set
    **Appdata** to `/mnt/disk1/appdata/deedoop`. Same files, but deedoop's writes
    skip Unraid's share layer, which all containers go through.
-3. **Keep thumbnails in RAM.** Add a Variable `DEEDOOP_THUMBS` =
-   `/tmp/deedoop-thumbs` (the template has it under advanced settings). They
-   are rebuilt after a restart; `DEEDOOP_THUMB_CACHE_MB` caps them (default
-   1024).
-4. Keep **Gentle**. Its busy target slows a disk down while it also holds the
+3. Keep **Gentle**. Its busy target slows a disk down while it also holds the
    index and the index is being written.
 
 Keeping the whole index in RAM is not offered: a restart or update would lose

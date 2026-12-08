@@ -783,6 +783,23 @@ MIGRATIONS: list[str | Batched] = [
     DROP INDEX IF EXISTS av_artist;
     DELETE FROM summaries WHERE key IN ('facets', 'music');
     """,
+    # Frugal with the database (Steve, 2026-12-08). A scan writes only the files
+    # that changed and rebuilds only the groups they touch: scan_dirty holds the
+    # duplicate keys (BLAKE3, image data) and the flags ('flag', b'...') of what
+    # changed until the scan's groups are rebuilt, so a stopped scan's changes
+    # are not forgotten. files_seen finds the files a scan added or changed
+    # (last_seen_run is only written for those now) without reading every file.
+    # Cost once on a 2M-file index on an array disk: one pass over the files
+    # table to build a ~30 MB index, about a minute or two.
+    """
+    CREATE TABLE IF NOT EXISTS scan_dirty (
+        kind   TEXT NOT NULL,     -- blake3, img_exact, or flag
+        value  BLOB NOT NULL,
+        PRIMARY KEY (kind, value)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS files_seen ON files(last_seen_run);
+    CREATE INDEX IF NOT EXISTS files_error ON files(id) WHERE error IS NOT NULL;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).
@@ -1028,9 +1045,11 @@ DEFAULT_AUTOCHECKPOINT_PAGES = 1000
 AUTOCHECKPOINT_PAGES = DEFAULT_AUTOCHECKPOINT_PAGES
 
 
-def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
+def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200, truncate: bool = True) -> bool:
     """Copy the write-ahead log into the database and truncate it, if no reader
-    holds it right now. True when it was emptied.
+    holds it right now. True when it was emptied (``truncate=False``: when
+    every page was copied; SQLite then writes the log again from its start,
+    without cutting and regrowing the file every minute).
 
     The copy is made first without blocking anyone (PASSIVE). Only when every
     page is in the database is the log cut back (TRUNCATE), which then has
@@ -1043,12 +1062,55 @@ def shrink_wal(conn: sqlite3.Connection, wait_ms: int = 200) -> bool:
         busy, log, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         if busy or log < 0 or copied < log:
             return False  # a reader still needs the older pages: next time
+        if not truncate:
+            return True
         busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return busy == 0
     except sqlite3.OperationalError:
         return False
     finally:
         conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
+
+
+def write_pairs(conn: sqlite3.Connection, table: str, rows: list[tuple], cols: tuple[str, ...]) -> tuple[int, int]:
+    """Make a pair table (similar_pairs, media_pairs) hold exactly ``rows``,
+    writing only the difference (frugal rule, 2026-12-08): pairs that are gone
+    are deleted, new ones inserted, changed ones updated, the rest left alone.
+    ``rows`` start with (a, b); ``cols`` names every column of a row. The
+    table is read in its own key order and merged with the sorted rows, so
+    neither is held twice. Returns (added, removed). Call inside a transaction."""
+    from . import review_sort
+
+    first: dict[tuple, tuple] = {}
+    for r in rows:  # a pair found twice keeps its first row, as INSERT OR IGNORE did
+        first.setdefault((r[0], r[1]), tuple(r))
+    want = sorted(first.values())
+    names = ", ".join(cols)
+    rest = list(cols[2:])
+    adds: list[tuple] = []
+    dels: list[tuple] = []
+    upds: list[tuple] = []
+    i = 0
+    for row in conn.execute(f"SELECT {names} FROM {table} ORDER BY a, b"):  # noqa: S608 - SC5: our own names
+        have = tuple(row)
+        while i < len(want) and tuple(want[i][:2]) < have[:2]:
+            adds.append(want[i])
+            i += 1
+        if i < len(want) and tuple(want[i][:2]) == have[:2]:
+            if tuple(want[i]) != have:
+                upds.append((*want[i][2:], *want[i][:2]))
+            i += 1
+        else:
+            dels.append(have[:2])
+    adds.extend(want[i:])
+    conn.executemany(f"DELETE FROM {table} WHERE a = ? AND b = ?", dels)  # noqa: S608 - SC5: our own names
+    if upds:
+        sets = ", ".join(f"{c} = ?" for c in rest)
+        conn.executemany(f"UPDATE {table} SET {sets} WHERE a = ? AND b = ?", upds)  # noqa: S608 - SC5
+    conn.executemany(f"INSERT OR IGNORE INTO {table}({names}) VALUES ({', '.join('?' * len(cols))})", adds)  # noqa: S608
+    if adds:
+        review_sort.fill(conn, table, new_only=True)
+    return len(adds), len(dels)
 
 
 def try_write(conn: sqlite3.Connection, sql: str, params: tuple = (), wait_ms: int = 100) -> bool:

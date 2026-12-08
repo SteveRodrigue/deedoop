@@ -49,7 +49,7 @@ from .. import (
     totals,
 )
 from .. import summaries as summaries_mod
-from ..archive_index import LEVELS, level_of, refresh_coverage
+from ..archive_index import LEVELS, level_of
 from ..archives import read_member_bytes
 from ..buildinfo import REPO_URL, build_info, build_label
 from ..categories import CATEGORIES
@@ -114,34 +114,6 @@ def _lines(text: str) -> list[str]:
 
 
 
-# POSTs that change who is signed in, never what the pages count.
-ACCOUNT_POSTS = frozenset({"/login", "/first-run", "/logout", "/account/password", "/account/username",
-                           "/account/signout-all"})
-
-
-class ChangeCounter:
-    """Calls ``on_change`` after every POST (pure ASGI, no database): the web UI's
-    changes (marks, Review decisions, settings) outdate the page summaries.
-
-    Signing in is not a change: when a phone signed in during a scan, every
-    count was worked out again from a disk the scan kept busy, and the pages
-    of both browsers waited behind those reads."""
-
-    def __init__(self, app, on_change):
-        self.app, self.on_change = app, on_change
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("method") != "POST" or scope.get("path") in ACCOUNT_POSTS:
-            return await self.app(scope, receive, send)
-        # Before: the page after the redirect can never see the old numbers as
-        # fresh. After: a count that started during the change is outdated too.
-        self.on_change()
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            self.on_change()
-
-
 def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start_worker: bool = True,
                tls_info: TlsInfo | None = None) -> FastAPI:
     cfg = cfg or load_config()
@@ -186,11 +158,11 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         security.inline_script_hashes(HERE / "templates" / "base.html")))
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
-    # Heavy totals and checks show at once and refresh in the background
-    # (summaries.py). Any POST can change what they count.
-    sums = summaries_mod.Summaries(cfg.db_path, running_rev=lambda: worker.status.value("groups_built"))
+    # The Organize preview is built in the background (summaries.py). It shows
+    # files and their places, which only a scan or a change job moves: other
+    # POSTs (marks, Review, settings) and a job still running never rebuild it.
+    sums = summaries_mod.Summaries(cfg.db_path, running_every=None, job_types=("scan", "action", "undo", "purge"))
     app.state.summaries = sums
-    app.add_middleware(ChangeCounter, on_change=sums.changed)
 
     # The header's resource monitor reads /proc and the cgroup, never the index.
     app.state.monitor = resources.Monitor()
@@ -764,12 +736,15 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 "similar_media": bool(similar_media),
             })
             after = db.get_settings(c)
-            # A scanner or method turned off: drop its groups and marks now, without
-            # waiting for the next scan. One turned on needs a scan to read files.
-            regroup = (scanners.methods(before) != scanners.methods(after)
-                       or scanners.active(before, "archive") != scanners.active(after, "archive"))
-            if regroup and db.active_job(c) is None and c.execute("SELECT 1 FROM groups LIMIT 1").fetchone():
-                db.enqueue_job(c, "regroup")
+            # A method turned off: drop its groups and marks now, without waiting
+            # for the next scan, and nothing else. One turned on needs a scan to
+            # read files (its settings differ, so the scan looks at every file).
+            # Only the archive scanner changes the exact groups themselves
+            # (archive members count or not): that one is rebuilt whole.
+            off = set(scanners.methods(before)) - set(scanners.methods(after))
+            arch_off = scanners.active(before, "archive") and not scanners.active(after, "archive")
+            if (off or arch_off) and db.active_job(c) is None and c.execute("SELECT 1 FROM groups LIMIT 1").fetchone():
+                db.enqueue_job(c, "regroup", None if arch_off else {"drop": sorted(off)})
         finally:
             c.close()
         worker.wake()
@@ -1194,18 +1169,18 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         try:
             t = max(0, min(threshold, similar.MAX_DISTANCE))
             db.set_settings(c, {"similar_threshold": t})
-            similar.rebuild_similar_groups(c, t)
-            refresh_coverage(c, t)
-            totals.after_review(c, "similar")
-            # Other pairs are in or out at this closeness: the Review counts are
-            # worked out again by a job, not by this page (totals.py).
-            if not c.execute("SELECT 1 FROM jobs WHERE type = 'recount' AND state = 'queued'").fetchone():
-                db.enqueue_job(c, "recount")
+            # Other pairs are in or out at this closeness: the similar groups, the
+            # archives' coverage and the Review counts are worked out by a job,
+            # never in this request (minutes cold on a big index), and only those.
+            if not c.execute("SELECT 1 FROM jobs WHERE type = 'regroup' AND state = 'queued' "
+                             "AND params LIKE '%\"similar\"%'").fetchone():
+                db.enqueue_job(c, "regroup", {"similar": True})
         finally:
             c.close()
         worker.wake()
         return RedirectResponse(_with_msg(f"/review?view={'decided' if view == 'decided' else 'queue'}",
-                                          f"Match closeness set to {t}"), status_code=303)
+                                          f"Match closeness set to {t}. The groups are being rebuilt in the background."),
+                                status_code=303)
 
     @app.get("/archives", response_class=HTMLResponse)
     def archives_page(request: Request):
@@ -1660,23 +1635,33 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
 
     @app.get("/log", response_class=HTMLResponse)
     def scan_log(request: Request, job: Annotated[int, Query(ge=APP_LOG)] = 0,
-                 level: Annotated[str, Query(max_length=8)] = "all", partial: bool = False):
+                 level: Annotated[str, Query(max_length=8)] = "all", partial: bool = False,
+                 after: Annotated[int, Query(ge=0)] = 0):
         """The scan log of one job (milestone 7.5); the latest job by default.
-        ``job=-1``: what deedoop itself did outside any job (applog.py)."""
+        ``job=-1``: what deedoop itself did outside any job (applog.py).
+        ``after``: the poll of a running job's log; with no line newer than
+        that it answers 204 (htmx keeps the page) after one index lookup,
+        instead of reading up to 2,000 lines again (frugal rule, CLAUDE.md)."""
         c = conn()
         try:
             jobs = c.execute("SELECT id, type, state, started_at, finished_at FROM jobs "
                              "WHERE started_at IS NOT NULL ORDER BY id DESC LIMIT ?", (db.LOG_KEEP_JOBS,)).fetchall()
             level = level if level in db.LOG_LEVELS else "all"
+            last_id = 0
             if job == APP_LOG:
                 chosen: Any = {"id": APP_LOG, "app": True}
                 rows, skipped = applog.lines(db.LOG_LEVELS[level])[-LOG_PAGE_LINES:], 0
             else:
                 chosen = next((j for j in jobs if j["id"] == job), jobs[0] if jobs else None)
+                last_id = c.execute("SELECT MAX(id) FROM scan_log WHERE job_id = ?",
+                                    (chosen["id"],)).fetchone()[0] or 0 if chosen else 0
+                if (partial and after and chosen and chosen["state"] in ("queued", "running")
+                        and last_id <= after):
+                    return Response(status_code=204)  # nothing new: htmx keeps what it shows
                 rows, skipped = db.job_log_view(c, chosen["id"], level, LOG_PAGE_LINES) if chosen else ([], 0)
             running = bool(chosen and job != APP_LOG and chosen["state"] in ("queued", "running"))
             ctx = {"jobs": jobs, "job": chosen, "rows": rows, "level": level, "skipped": skipped,
-                   "head": db.LOG_HEAD, "running": running, "limit": LOG_PAGE_LINES}
+                   "head": db.LOG_HEAD, "running": running, "limit": LOG_PAGE_LINES, "last_id": last_id}
             if partial:
                 return templates.TemplateResponse(request, "_log.html", ctx)
             return render(request, "log.html", **ctx)

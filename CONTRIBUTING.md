@@ -36,6 +36,19 @@ speed:
 - A pull request that adds work states its worst-case memory, CPU, I/O, disk
   space and time on a big index (about 2M files) on an array disk.
 
+## Frugal with the database
+
+The index is a large SQLite file, often on a spinning array disk where every
+cold read is a seek and every write also updates parity:
+
+- Read only what the screen or job needs; never recount, regroup or rebuild
+  what did not change. Adjust saved totals by what a change touched.
+- Write only what changed, in batches; no per-click or per-poll writes.
+- Polls read nothing from the index unless the answer can have changed, and
+  stop when nothing runs or the tab is hidden.
+- A pull request that adds repeated work says how often it runs and roughly
+  how many rows it reads and writes each time.
+
 ## Security rules
 
 Read [docs/secure-coding.md](docs/secure-coding.md). In short:

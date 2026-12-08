@@ -80,12 +80,12 @@ def index_stats(conn: sqlite3.Connection, db_path: Path | None, with_total: bool
 
 
 _APPDATA_CACHE: dict[str, tuple[float, int]] = {}
-APPDATA_CACHE_SECONDS = 60.0
+APPDATA_CACHE_SECONDS = 600.0  # the walk reads every thumbnail's inode, on the array without a pool
 
 
 def appdata_bytes(config_dir: Path) -> int:
     """Everything deedoop keeps in its appdata folder: the index, the thumbnail
-    cache and the TLS files. Walked at most once a minute, since the dashboard
+    cache and the TLS files. Walked at most every 10 minutes, since the dashboard
     asks on every load and the thumbnail cache can hold many small files."""
     key, now = str(config_dir), time.monotonic()
     hit = _APPDATA_CACHE.get(key)

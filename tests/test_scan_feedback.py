@@ -116,7 +116,7 @@ def test_live_status_polls_every_second_and_shows_walk_speed_and_size(unraid):
     assert pv["walked_bytes"] == 3_000_000 and pv["rate_files"] == snap["rate_files"]
     st.paused(True)
     assert st.snapshot()["rate_files"] == 0.0
-    assert 'hx-trigger="every 1s"' in (Path(web.__file__).parent / "templates/_status.html").read_text()
+    assert 'hx-trigger="every 2s"' in (Path(web.__file__).parent / "templates/_status.html").read_text()
 
 
 def test_appdata_size_counts_thumbnails_too(unraid):

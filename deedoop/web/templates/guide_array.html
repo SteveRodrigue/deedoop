@@ -29,7 +29,7 @@
     <li>During a scan it keeps new files and hashes in memory and writes them <strong>about once a minute</strong> in
       one go, instead of every few seconds.</li>
     <li>It copies its log into the database about once a minute, instead of every 4 MB, and saves the scan's progress
-      every 15 seconds.</li>
+      once a minute.</li>
     <li>If the container stops suddenly, at most the last minute of reading is lost; the next scan reads those files
       again.</li>
   </ul>
@@ -59,8 +59,6 @@
       which disk holds it{% if place.array %} (here: {{ place.array | join(", ") }}){% endif %}, then set
       <strong>Appdata</strong> to <span class="mono">/mnt/{{ place.array[0] if place.array else "disk1" }}/appdata/deedoop</span>.
       Same files, but the writes skip the share layer.</li>
-    <li><strong>Keep thumbnails in RAM.</strong> Set the template's <strong>Thumbnail cache</strong> (advanced) to
-      <span class="mono">/tmp/deedoop-thumbs</span>. They are rebuilt after a restart.</li>
     <li><strong>Stay on Gentle.</strong> It keeps each disk about half busy, so the disk that holds the index slows its
       reading while the index is written. With a fixed MB/s cap instead, read one or two disks at once.</li>
     <li><strong>Scan at night.</strong> The <a href="/setup">Schedule</a> runs scans when your other containers are quiet;

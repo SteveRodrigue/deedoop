@@ -30,6 +30,23 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
   space, time) on Steve's setup: about 2M files, a 1 GB index on an array disk,
   12 GB RAM, no cache pool.
 
+## Frugal with the database (Steve, 2026-12-08)
+
+The index is about 1 GB of SQLite on a spinning array disk, with no SSD and no
+cache pool: every page SQLite reads cold costs a seek, and every write also
+updates parity. Each read and write must earn its keep.
+
+- Read only what the screen or the job needs. Never recount, regroup or rebuild
+  what did not change: work out the part a change touched, or adjust a saved
+  total by what moved.
+- Write only what changed, in batches. No rewriting rows that are already right,
+  no per-click or per-file commits where a batch will do, no saving a value on
+  every poll.
+- Polls and refreshes read nothing from the index unless the answer can have
+  changed since the last one, and stop when nothing runs or the tab is hidden.
+- Every PR that adds repeated work (per poll, per page, per click, per scan) says
+  how often it runs and roughly how many rows it reads and writes each time.
+
 ## Always
 
 - Follow the secure coding rules in [docs/secure-coding.md](docs/secure-coding.md)
@@ -64,6 +81,8 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
 - Rebuild a feature Unraid already has (link to it instead).
 - Keep the index, a copy of it, or temporary files the size of the index in RAM,
   or run heavy work when the container starts (see "Safe first" above).
+- Recount, regroup, rebuild or rewrite what did not change (see "Frugal with the
+  database" above).
 - Weaken, skip or delete a security test, or add `# noqa` to a security rule
   without a reason on the same line, to make a build pass.
 - Add a dependency without `make lock` and a reason in the PR.

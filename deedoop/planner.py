@@ -38,6 +38,7 @@ STATS: list[tuple[str, str | None, str]] = [
     ("actions", None, "500"),
     ("reviews", "reviews", "10000 1 1"),
     ("media_reviews", "media_reviews", "5000 1 1"),
+    ("scan_dirty", "scan_dirty", "10000 5000 1"),  # the keys a scan touched (dirty.py)
     # accounts, sessions, throttling, security log and settings: the web database (db.web)
 ]
 

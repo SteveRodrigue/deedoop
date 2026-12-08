@@ -40,8 +40,12 @@ log = logging.getLogger("deedoop.compact")
 IDLE_SECONDS = 10 * 60      # nothing changed for this long
 CHECK_SECONDS = 6 * 3600     # look again this often (and after every job)
 STEP_PAGES = 2048            # an incremental step: 8 MB with 4 KB pages
-MIN_FREE_BYTES = 64 << 20    # below this, compacting is not worth a write
-MIN_FREE_SHARE = 0.02
+# Free pages inside the index are reused by the next scan's writes: handing back
+# a little only for the file to grow again costs writes (and parity updates) for
+# nothing. Only a lasting surplus, a quarter of the file, is given back.
+MIN_FREE_BYTES = 256 << 20   # below this, compacting is not worth a write
+MIN_FREE_SHARE = 0.25
+CONVERT_RETRY_SECONDS = 7 * 24 * 3600  # an interrupted full compaction starts over from nothing: at most weekly
 SPACE_MARGIN = 256 << 20
 
 
@@ -80,6 +84,7 @@ class Compactor:
         self.last_activity = time.monotonic()
         self.last_check = 0.0
         self.last_result: dict | None = None
+        self.convert_after = 0.0  # monotonic: no full compaction before this (one was interrupted)
 
     # -- called by the worker and the web guard -----------------------------------------
 
@@ -142,6 +147,8 @@ class Compactor:
         try:
             st = stats(conn)
             what, why = plan(st, shutil.disk_usage(self.db_path.parent).free)
+            if what == "convert" and time.monotonic() < self.convert_after:
+                what, why = None, "the last full compaction was interrupted; it is tried again within a week"
             if what is None:
                 return {"done": None, "why": why, **st}
             started = time.monotonic()
@@ -153,6 +160,8 @@ class Compactor:
             with heartbeat.ticking(log, "Compacting the index", detail=self._written):
                 ok = self._convert(conn) if what == "convert" else self._reclaim(conn)
                 self._fold_wal(conn)
+            if what == "convert" and not ok:
+                self.convert_after = time.monotonic() + CONVERT_RETRY_SECONDS
             after = stats(conn)
             took = time.monotonic() - started
             if ok:

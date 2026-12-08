@@ -77,17 +77,23 @@ def test_status_polls_reuse_connections(unraid, monkeypatch):
     assert len(opened) == 0, f"{len(opened)} new connections for 40 polls"
 
 
-# -- signing in is not a change ---------------------------------------------------------
+# -- only a finished scan or change outdates the Organize preview --------------------
 
 
-def test_signing_in_does_not_outdate_the_counts(unraid):
+def test_the_organize_preview_waits_for_a_finished_scan_or_change(unraid):
     with make_client(unraid) as client:
         sums = client.app.state.summaries
-        before = sums._rev
-        client.post("/login", data={"username": "admin", "password": "correct horse battery staple"})
-        assert sums._rev == before
-        client.post("/marks/reviewed")  # a real change still does
-        assert sums._rev > before
+        c = db.connect(unraid.db_path)
+        try:
+            before = sums.signature(c)
+            client.post("/marks/reviewed")  # marks, Review, settings: not what the preview shows
+            jid = db.enqueue_job(c, "scan")
+            c.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+            assert sums.signature(c) == before  # a running scan does not rebuild it every few minutes
+            c.execute("UPDATE jobs SET state = 'done', finished_at = 1 WHERE id = ?", (jid,))
+            assert sums.signature(c) != before
+        finally:
+            c.close()
 
 
 def test_one_background_count_at_a_time():

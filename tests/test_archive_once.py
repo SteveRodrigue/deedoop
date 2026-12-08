@@ -226,6 +226,7 @@ def test_a_resumed_read_matches_a_read_in_one_go(unraid, conn, monkeypatch):
     resumed = _contents(conn, "a.zip")
     row = dict(_archive(conn, "a.zip"))
     conn.execute("DELETE FROM archives")
+    conn.execute("UPDATE jobs SET progress = '{}'")  # the next scan looks at every file (dirty.py)
     scan(unraid)
     assert _contents(conn, "a.zip") == resumed
     fresh = dict(_archive(conn, "a.zip"))

@@ -294,24 +294,27 @@ def _with_members(conn: sqlite3.Connection, ids: set[int]) -> set[int]:
     return out
 
 
-def changed_keys(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes]) -> set[bytes]:
+def changed_keys(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes],
+                 media_keys: set[bytes] = frozenset()) -> set[bytes]:
     """The exact groups' keys whose groups a change can rebuild, or whose
     files a rebuilt same-photo group holds: those stop or start counting on
     the Dashboard (queries.EFFECTIVE_GROUPS). Worked out once, before, so
     the same groups are read before and after."""
     out = set(exact_keys)
-    for chunk in _chunks(image_keys):
-        out.update(r[0] for r in conn.execute(
-            f"""SELECT hb.value FROM hashes hi CROSS JOIN hashes hb ON hb.file_id = hi.file_id AND hb.kind = 'blake3'
-                WHERE hi.kind = 'img_exact' AND hi.value IN ({','.join('?' * len(chunk))})""",  # noqa: S608 - SC5
-            chunk))
+    for kind, keys in (("img_exact", image_keys), ("stream", media_keys)):
+        for chunk in _chunks(keys):
+            out.update(r[0] for r in conn.execute(
+                f"""SELECT hb.value FROM hashes hi CROSS JOIN hashes hb ON hb.file_id = hi.file_id AND hb.kind = 'blake3'
+                    WHERE hi.kind = ? AND hi.value IN ({','.join('?' * len(chunk))})""",  # noqa: S608 - SC5
+                [kind, *chunk]))
     return out
 
 
-def changed_groups(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes]) -> set[int]:
-    """Ids of the exact and same-photo groups with these keys now."""
+def changed_groups(conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes],
+                   media_keys: set[bytes] = frozenset()) -> set[int]:
+    """Ids of the exact, same-photo and songs-and-videos groups with these keys now."""
     ids: set[int] = set()
-    for method, keys in (("exact", exact_keys), ("image", image_keys)):
+    for method, keys in (("exact", exact_keys), ("image", image_keys), ("media", media_keys)):
         for chunk in _chunks([k.hex() for k in keys]):
             ids.update(r[0] for r in conn.execute(
                 f"SELECT id FROM groups WHERE method = ? AND key IN ({','.join('?' * len(chunk))})",  # noqa: S608 - SC5
@@ -416,23 +419,19 @@ class ChangeTotals:
         self.media0 = _media_pairs_of(conn, self.ids)
         self.group_args: tuple | None = None
         self.groups0: list[tuple] = []
-        self.media = False
 
     def groups_before(self, conn: sqlite3.Connection, exact_keys: set[bytes], image_keys: set[bytes],
-                      media: bool) -> None:
-        """``media``: the songs and videos groups are rebuilt whole; the totals
-        that count groups are then worked out again (rare: a change of a
-        song or video that has another version)."""
-        self.media = media
-        if media:
-            return
-        self.group_args = (changed_keys(conn, exact_keys, image_keys), set(image_keys))
+                      media_keys: set[bytes] | None = None) -> None:
+        """The keys of the exact, same-photo and songs-and-videos groups the
+        change rebuilds: the same groups are read before and after."""
+        media_keys = set(media_keys or ())
+        self.group_args = (changed_keys(conn, exact_keys, image_keys, media_keys), set(image_keys), media_keys)
         self.groups0 = _group_rows(conn, changed_groups(conn, *self.group_args))
 
     def finish(self, conn: sqlite3.Connection, job_type: str, job_id: int | None) -> bool:
         """Move the saved totals; False when one of them was never saved (the
         caller then works them all out)."""
-        if self.media or not all(read(conn, k).ready for k in (*AFTER_CHANGE, "review")):
+        if not all(read(conn, k).ready for k in (*AFTER_CHANGE, "review")):
             return False
         from . import changes, media_similar
         from .engine import similar_threshold

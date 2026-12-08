@@ -11,7 +11,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable
 
-from . import db, pace
+from . import db, dirty, pace
 from .archives import (
     ARCHIVE_EXTS,
     JSON_LIMIT,
@@ -68,6 +68,14 @@ def in_takeout_folder(*paths: str) -> bool:
     return any(part.lower() == "takeout" for p in paths for part in p.split("/")[:-1])
 
 
+# Archives read partway, that failed in a way worth another try, or that an older
+# version read without counting left-out members are read again by every scan,
+# touched or not (dirty.narrow). A newer reader version (a.version)
+# changes the settings signature, so the scan is not narrowed then.
+_ARCHIVES_TO_RETRY = (" UNION SELECT file_id FROM archives WHERE resume_at IS NOT NULL OR error IS NOT NULL"
+                      " OR (unstored IS NULL AND kind != 'zip')")
+
+
 def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | None = None) -> list[sqlite3.Row]:
     exts = sorted(ARCHIVE_EXTS)
     rows = conn.execute(
@@ -77,7 +85,7 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
                    (SELECT a.resume_at FROM archives a WHERE a.file_id = f.id) AS resume_at
             FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0
-              AND f.ext IN ({",".join("?" * len(exts))})
+              AND f.ext IN ({",".join("?" * len(exts))}){dirty.narrow(conn, extra=_ARCHIVES_TO_RETRY)}
               AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.file_id = f.id AND a.version >= ?
                               AND (a.error IS NULL OR a.error NOT LIKE ?)
                               -- a tar or 7z indexed before left-out members were counted is
@@ -126,7 +134,7 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
         f"""SELECT f.id, f.size, f.mtime_ns, f.dir, f.name, r.disk, r.path AS root_path, r.user_path
             FROM files f NOT INDEXED JOIN roots r ON r.id = f.root_id
             WHERE f.state = 'present' AND r.enabled = 1 AND f.container_id = 0 AND f.ext = 'json'
-              AND f.size <= {JSON_LIMIT}
+              AND f.size <= {JSON_LIMIT}{dirty.narrow(conn)}
               AND NOT EXISTS (SELECT 1 FROM sidecar_json s WHERE s.file_id = f.id)
               AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = 'json_none')
               {"AND r.disk = ?" if disk is not None else ""}""",  # SC5: placeholders only
@@ -897,6 +905,25 @@ def archives_sharing(conn: sqlite3.Connection, file_ids: set[int],
                     FROM similar_pairs sp CROSS JOIN files m ON m.id = sp.{y}
                     WHERE sp.{x} IN ({marks}) AND m.container_id != 0""",  # noqa: S608 - SC5: fixed names, placeholders
                     chunk):
+                out.add(r[0])
+    return out
+
+
+def archives_with_keys(conn: sqlite3.Connection, keys: dict[str, set[bytes]]) -> set[int]:
+    """Top-level archives with a member whose BLAKE3 or image data is one of
+    ``keys`` (dirty.py): the ones whose coverage a scan's changes can move.
+    Through the hash index, a lookup per key, never every member."""
+    out: set[int] = set()
+    for kind, values in keys.items():
+        vals = list(values)
+        for i in range(0, len(vals), 500):
+            chunk = vals[i:i + 500]
+            for r in conn.execute(
+                f"""SELECT DISTINCT COALESCE((SELECT p.container_id FROM files p WHERE p.id = m.container_id
+                                              AND p.container_id != 0), m.container_id)
+                    FROM hashes hm CROSS JOIN files m ON m.id = hm.file_id
+                    WHERE hm.kind = ? AND hm.value IN ({",".join("?" * len(chunk))}) AND m.container_id != 0""",  # noqa: S608 - SC5: placeholders only
+                    [kind, *chunk]):
                 out.add(r[0])
     return out
 
