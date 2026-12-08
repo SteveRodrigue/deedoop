@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.43.1] - 2026-12-08
+
+A **Files ↗** link in the menu opens Unraid's own file manager, where the Browse tab used to be. ([#131](https://github.com/SteveRodrigue/deedoop/pull/131))
+
+### Added
+
+- **Files ↗** in the menu opens Unraid's file manager (Shares, `/mnt/user`) in a new tab. It uses the server you opened deedoop on, with http on port 80. If your Unraid web UI uses https or another port, set `DEEDOOP_UNRAID_URL` ("Unraid web UI" in the template's advanced settings).
+
 ## [0.43.0] - 2026-12-08
 
 The Browse tab is gone: Unraid's own file manager lists your folders. deedoop keeps what only its index can do. ([#130](https://github.com/SteveRodrigue/deedoop/pull/130))
