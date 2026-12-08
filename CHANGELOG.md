@@ -11,6 +11,19 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.42.2] - 2026-12-08
+
+Index in RAM is removed: on a 12 GB Unraid server it used most of the memory at startup and brought the server down. ([#129](https://github.com/SteveRodrigue/deedoop/pull/129))
+
+### Removed
+
+- The `DEEDOOP_INDEX_RAM` setting ("Index in RAM") and `--stop-timeout 120` in the Unraid template. The index is read from appdata again. A container that still sets the variable ignores it.
+- The idle "defragment" that rewrote the whole index to put its pages back in order. It was a full rewrite of the index on the array disk, done only to make reads faster. Giving free space back a little at a time is unchanged.
+
+### Fixed
+
+- A file `deedoop.db.saving` left by a save from RAM that was cut short is removed at start. The index itself was never replaced by a half-written copy.
+
 ## [0.42.1] - 2026-12-08
 
 Browse's music view, artist pages and date, camera, GPS and no-date filters answer in seconds on a big index read from an array disk. ([#128](https://github.com/SteveRodrigue/deedoop/pull/128))
