@@ -16,7 +16,6 @@ import threading
 import warnings
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -78,37 +77,6 @@ MinMb = Annotated[float, Query(ge=0, le=1e9)]
 Short = Annotated[str, Query(max_length=300)]  # SC7: names, filters
 
 
-@dataclass
-class BrowseQuery:
-    loc: str = ""
-    dir: str = ""
-    q: str = ""
-    kind: str = ""
-    year: str = ""
-    camera: str = ""
-    no_gps: str = ""
-    no_date: str = ""
-    dups: str = ""
-    view: str = "list"
-    artist: str = ""
-    album: str = ""
-    codec: str = ""
-    length: str = ""
-
-
-def browse_query(loc: Short = "", dir: Annotated[str, Query(max_length=4096)] = "", q: Short = "",
-                 kind: Short = "", year: Short = "", camera: Short = "", no_gps: Short = "", no_date: Short = "",
-                 dups: Short = "", view: Short = "list", artist: Short = "", album: Short = "",
-                 codec: Annotated[str, Query(max_length=40)] = "",
-                 length: Annotated[str, Query(max_length=10)] = "") -> BrowseQuery:
-    return BrowseQuery(loc, dir, q, kind, year, camera, no_gps, no_date, dups,
-                       view if view in ("list", "grid", "music") else "list", artist, album, codec, length)
-
-
-AfterDir = Annotated[str, Query(max_length=4096)]
-AfterName = Annotated[str, Query(max_length=1024)]
-AfterRoot = Annotated[int, Query(ge=0, le=2**62)]
-Skip = Annotated[int, Query(ge=0, le=10_000_000)]
 
 
 PREVIEW_MARKS = 5_000
@@ -920,89 +888,12 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         finally:
             c.close()
 
-    # Browse answers at once and fetches the rest as it is needed: the first
-    # page of files comes with the page, the next ones a page at a time ("Show
-    # more"), and a search's file count right after the page is shown (it can
-    # read much of a big index). The filter lists are saved by jobs (totals.py).
-
-    def browse_filter(c, bq: BrowseQuery) -> tuple[list[dict], str, queries.BrowseFilter]:
-        locs = queries.locations(c)
-        loc = bq.loc or (locs[0]["key"] if locs else "")
-        flt = queries.BrowseFilter(loc=loc, dir=bq.dir.strip("/"), q=bq.q, kind=bq.kind, year=bq.year,
-                                   camera=bq.camera, no_gps=bool(bq.no_gps), no_date=bool(bq.no_date),
-                                   dups=bool(bq.dups), artist="" if bq.view == "music" else bq.artist,
-                                   album=bq.album, codec=bq.codec, length=bq.length)
-        return locs, loc, flt
-
-    def browse_qs(bq: BrowseQuery, loc: str, flt: queries.BrowseFilter) -> tuple[str, str]:
-        """The filters as a query string, and the whole query of this listing."""
-        filters = _q_params(q=bq.q, kind=bq.kind, year=bq.year, camera=bq.camera, no_gps=bq.no_gps,
-                            no_date=bq.no_date, dups=bq.dups, artist=flt.artist, album=bq.album, codec=bq.codec,
-                            length=bq.length, view=bq.view if bq.view != "list" else "")
-        return filters, _q_params(loc=loc, dir=flt.dir) + ("&" + filters if filters else "")
-
-    def browse_cursor(after_dir: str, after_name: str, after_root: int, skip: int):
-        return (after_dir, after_name, after_root) if after_root else None, skip
-
-    @app.get("/browse", response_class=HTMLResponse)
-    def browse(request: Request, bq: Annotated[BrowseQuery, Depends(browse_query)], after_dir: AfterDir = "",
-               after_name: AfterName = "", after_root: AfterRoot = 0, skip: Skip = 0):
-        c = conn()
-        try:
-            locs, loc, flt = browse_filter(c, bq)
-            music_view = bq.view == "music"
-            after, skip = browse_cursor(after_dir, after_name, after_root, skip)
-            res = queries.browse(c, flt, after, skip) if not music_view else {
-                "subdirs": [], "files": [], "next": None, "base": queries.loc_roots(c, loc)[1]}
-            music = None
-            if music_view:
-                # A share's artists read every song: jobs save them (totals.py).
-                saved = totals.read(c, "music")
-                music = queries.music(c, queries.BrowseFilter(loc=loc, dir=flt.dir, artist=bq.artist),
-                                      saved.value if saved.ready else None)
-            crumbs, acc = [], []
-            for part in flt.dir.split("/") if flt.dir else []:
-                acc.append(part)
-                crumbs.append((part, "/".join(acc)))
-            filters, listing = browse_qs(bq, loc, flt)
-            # A folder's own count is one short range of the index; a search's comes later.
-            count = queries.browse_count(c, flt) if not flt.flat and not music_view else None
-            s = db.get_settings(c)
-            # The filter lists read whole tables: jobs save them (totals.py), the page only reads them.
-            facets = totals.read(c, "facets")
-            return render(request, "browse.html", locs=locs, flt=flt, res=res, crumbs=crumbs,
-                          categories=CATEGORIES, view=bq.view, filters=filters, listing=listing, loc=loc,
-                          music=music, artist=bq.artist, count=count, continued=bool(after or skip),
-                          facets=facets.value if facets.ready else None,
-                          media_on=bool(scanners.media_kinds(s)), audio_on=scanners.active(s, "audio"))
-        finally:
-            c.close()
-
-    @app.get("/browse/more", response_class=HTMLResponse)
-    def browse_more(request: Request, bq: Annotated[BrowseQuery, Depends(browse_query)], after_dir: AfterDir = "",
-                    after_name: AfterName = "", after_root: AfterRoot = 0, skip: Skip = 0):
-        """The next page of files, added under the ones shown."""
-        c = conn()
-        try:
-            _locs, loc, flt = browse_filter(c, bq)
-            res = queries.browse(c, flt, *browse_cursor(after_dir, after_name, after_root, skip))
-            _filters, listing = browse_qs(bq, loc, flt)
-            return templates.TemplateResponse(request, "_browse_more.html", {
-                "res": res, "flt": flt, "view": bq.view, "listing": listing})
-        finally:
-            c.close()
-
-    @app.get("/browse/count", response_class=HTMLResponse)
-    def browse_count(request: Request, bq: Annotated[BrowseQuery, Depends(browse_query)]):
-        c = conn()
-        try:
-            _locs, loc, flt = browse_filter(c, bq)
-            n, more = queries.browse_count(c, flt)
-            _filters, listing = browse_qs(bq, loc, flt)
-            return templates.TemplateResponse(request, "_browse_count.html", {
-                "count": (n, more), "flt": flt, "listing": listing})
-        finally:
-            c.close()
+    # Browse was removed in 0.43 (Steve, 2026-12-08): Unraid's file manager lists
+    # folders; deedoop keeps what only its index can do (Duplicates, Review,
+    # Organize). Old /browse links go to Organize.
+    @app.get("/browse")
+    def browse_gone():
+        return RedirectResponse("/reorganize", status_code=301)
 
     @app.get("/file/{file_id}", response_class=HTMLResponse)
     def file_page(request: Request, file_id: int):
@@ -1479,7 +1370,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                       summ=summ, shown=shown[(page - 1) * per_page:page * per_page], total_shown=len(shown),
                       status=status, page=page, pages=pages, capped=capped, limit=PLAN_LIMIT, base=base,
                       statuses=plans.STATUS, presets=plans.PRESETS, tokens=plans.TOKENS,
-                      fallbacks=plans.FALLBACKS, conflict_opts=plans.CONFLICTS, src_qs=src_qs, rule_qs=rule_qs)
+                      fallbacks=plans.FALLBACKS, conflict_opts=plans.CONFLICTS, src_qs=src_qs, rule_qs=rule_qs,
+                      categories=CATEGORIES)
 
     @app.post("/reorganize/save")
     def reorganize_save(loc: str = Form(""), dir: str = Form(""), q: str = Form(""), kind: str = Form(""),

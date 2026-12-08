@@ -12,8 +12,7 @@ import sqlite3
 import threading
 import time
 
-from deedoop import av, db, queries, summaries
-from tests.test_summaries import _file, _root
+from deedoop import av, db, summaries
 from tests.test_web import make_client
 
 # -- connections are kept and reused --------------------------------------------------
@@ -125,29 +124,3 @@ def test_the_app_asks_for_the_media_tools_when_it_starts(unraid, monkeypatch):
 
 
 # -- Browse remembers a folder's subfolders -------------------------------------------
-
-
-def test_browse_lists_a_folder_once_until_a_job_changes_the_files(unraid, conn, monkeypatch):
-    rid = _root(conn)
-    for i in range(3):
-        _file(conn, rid, f"{i}.jpg", d=f"2014/{i:02}")
-    walks = []
-    real = queries._child_dirs
-    monkeypatch.setattr(queries, "_child_dirs", lambda c, r, p: walks.append(p) or real(c, r, p))
-    assert queries.child_dirs(conn, rid, "2014/") == {"00", "01", "02"}
-    assert queries.child_dirs(conn, rid, "2014/") == {"00", "01", "02"}
-    assert len(walks) == 1  # the second visit, or a second browser, reads nothing
-
-    _file(conn, rid, "x.jpg", d="2014/03")
-    job = db.enqueue_job(conn, "scan")  # only jobs add, move or remove files
-    assert queries.child_dirs(conn, rid, "2014/") == {"00", "01", "02", "03"}
-    assert len(walks) == 2
-
-    conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job,))
-    queries.child_dirs(conn, rid, "2014/")
-    assert len(walks) == 2
-    monkeypatch.setattr(queries, "CHILD_DIRS_SECONDS", 0.0)
-    queries.child_dirs(conn, rid, "2014/")  # while it runs, read again every few minutes
-    assert len(walks) == 3
-
-

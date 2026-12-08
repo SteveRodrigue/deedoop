@@ -158,7 +158,7 @@ def test_header_meters_and_poll(unraid, monkeypatch, tmp_path):
     proc_tree(proc)
     with make_client(unraid) as client:
         client.app.state.monitor = Monitor(cg, proc, cpus=4, sleep=lambda s: None)
-        page = client.get("/browse").text
+        page = client.get("/setup").text
         assert 'id="res"' in page and 'hx-get="/partials/resources"' in page
         # The poll never reads the index: the page context (job bar, notices) is not built for it.
         monkeypatch.setattr(db, "active_job", lambda c: (_ for _ in ()).throw(AssertionError("read the index")))

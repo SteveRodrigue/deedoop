@@ -86,10 +86,9 @@ def review(c: sqlite3.Connection) -> dict:
 
 # In the order they are worked out (the Dashboard's first).
 COMPUTES = {"dashboard": dashboard, "disks": disks, "method_counts": method_counts, "checks": checks,
-            "review": review, "facets": queries.facets, "music": queries.music_totals}
+            "review": review}
 STEP_NAMES = {"dashboard": "dashboard numbers", "disks": "files per disk", "method_counts": "duplicate tabs",
-              "checks": "checks", "review": "Review counts", "facets": "Browse filter lists",
-              "music": "Browse artists"}
+              "checks": "checks", "review": "Review counts"}
 
 
 @dataclass(frozen=True)
@@ -252,12 +251,11 @@ def after_review(conn: sqlite3.Connection, method: str) -> None:
 # job spent 7 minutes on the Dashboard numbers and over 8 on the files per
 # disk, counting the whole index again for a few hundred moved files. Now the
 # job reads the touched files and groups before and after, and moves the saved
-# totals by the difference. Browse's filter lists are left as they are: the
-# copy that stays has the same dates, cameras and artists.
+# totals by the difference.
 
-# Totals a change moves by the difference ("review" and "music" too); "facets" does not change.
+# Totals a change moves by the difference ("review" too).
 AFTER_CHANGE = ("dashboard", "disks", "method_counts", "checks")
-AFTER_CHANGE_RECOUNT: list[str] = []  # nothing: Browse's lists do not change either
+AFTER_CHANGE_RECOUNT: list[str] = []  # nothing else to count
 DIFF_METHODS = ("exact", "image", "media")  # rebuilt around the touched files; similar ones are recounted
 
 
@@ -407,56 +405,6 @@ def _media_pairs_of(conn: sqlite3.Connection, ids: set[int]) -> dict[tuple[int, 
     return out
 
 
-def _group_mates(conn: sqlite3.Connection, ids: set[int]) -> set[int]:
-    """The files that share a group with one of ``ids``, and ``ids``."""
-    out = set(ids)
-    for chunk in _chunks(ids):
-        out.update(r[0] for r in conn.execute(
-            f"""SELECT m2.file_id FROM group_members m CROSS JOIN group_members m2 ON m2.group_id = m.group_id
-                WHERE m.file_id IN ({','.join('?' * len(chunk))})""", chunk))  # noqa: S608 - SC5: placeholders only
-    return out
-
-
-def _members(conn: sqlite3.Connection, gids) -> set[int]:
-    out: set[int] = set()
-    for chunk in _chunks(gids):
-        out.update(r[0] for r in conn.execute(
-            f"SELECT file_id FROM group_members WHERE group_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - SC5
-            chunk))
-    return out
-
-
-def _songs(conn: sqlite3.Connection, ids: set[int]) -> dict[int, tuple]:
-    """What the music view counts of each song among ``ids``: (root id,
-    artist, album, size, seconds, in a group), for loose present songs only."""
-    out: dict[int, tuple] = {}
-    for chunk in _chunks(ids):
-        for r in conn.execute(
-            f"""SELECT f.id, f.root_id, {queries.ARTIST}, av.album, f.size, av.duration,
-                       EXISTS (SELECT 1 FROM group_members gm WHERE gm.file_id = f.id)
-                FROM av CROSS JOIN files f ON f.id = av.file_id
-                WHERE av.file_id IN ({','.join('?' * len(chunk))}) AND {queries.SONG}
-                  AND f.state = 'present' AND f.container_id = 0""", chunk):  # noqa: S608 - SC5: placeholders only
-            out[r[0]] = (r[1], r[2], r[3], r[4] or 0, r[5] or 0, int(r[6]))
-    return out
-
-
-def _move_music(v: dict, songs: dict[int, tuple], sign: int) -> None:
-    """Add (sign 1) or take away (-1) these songs in saved music totals."""
-    for rid, artist, album, size, seconds, dup in songs.values():
-        a = v.setdefault(str(rid), {}).setdefault(artist, [0, 0, 0, 0, {}])
-        a[0] += sign
-        a[1] += sign * size
-        a[2] += sign * seconds
-        a[3] += sign * dup
-        if album:
-            a[4][album] = a[4].get(album, 0) + sign
-            if a[4][album] <= 0:
-                del a[4][album]
-        if a[0] <= 0:
-            del v[str(rid)][artist]
-
-
 class ChangeTotals:
     """Follows one change job: ``ChangeTotals(conn, ids)`` before its files are
     touched, :meth:`groups_before` before its groups are rebuilt, and
@@ -466,10 +414,6 @@ class ChangeTotals:
         self.ids = _with_members(conn, set(file_ids))
         self.files0 = _snapshot(conn, self.ids)
         self.media0 = _media_pairs_of(conn, self.ids)
-        # Music view: the touched songs, and the songs whose duplicate flag
-        # can change with them (in a group with a touched file).
-        self.song_ids = _group_mates(conn, self.ids)
-        self.songs0 = _songs(conn, self.song_ids)
         self.group_args: tuple | None = None
         self.groups0: list[tuple] = []
         self.media = False
@@ -484,9 +428,6 @@ class ChangeTotals:
             return
         self.group_args = (changed_keys(conn, exact_keys, image_keys), set(image_keys))
         self.groups0 = _group_rows(conn, changed_groups(conn, *self.group_args))
-        more = _members(conn, {g[0] for g in self.groups0}) - self.song_ids
-        self.song_ids |= more
-        self.songs0.update(_songs(conn, more))
 
     def finish(self, conn: sqlite3.Connection, job_type: str, job_id: int | None) -> bool:
         """Move the saved totals; False when one of them was never saved (the
@@ -583,20 +524,8 @@ class ChangeTotals:
                 c["decided"] = max(0, c["pairs"] - c["open"])
             v["removals"] = removals
 
-        gids1 = changed_groups(conn, *self.group_args) if self.group_args else set()
-        song_ids1 = self.song_ids | _group_mates(conn, self.ids) | _members(conn, gids1)
-        songs1 = _songs(conn, song_ids1)
-        # A song seen only now (a copy back from the quarantine made it a
-        # duplicate again) counted before as it does now, without the group.
-        songs0 = dict(self.songs0)
-        songs0.update({i: (*s[:5], 0) for i, s in songs1.items() if i not in self.song_ids})
-
-        def music_(v: dict) -> None:
-            _move_music(v, songs0, -1)
-            _move_music(v, songs1, 1)
-
         for key, change in (("dashboard", dashboard_), ("disks", disks_), ("method_counts", method_counts_),
-                            ("checks", checks_), ("review", review_), ("music", music_)):
+                            ("checks", checks_), ("review", review_)):
             _patch(conn, key, change, sig=sig)
         for m in ("similar", "media_similar"):  # rebuilt whole when touched; only their groups are read
             after_review(conn, m)

@@ -28,7 +28,7 @@ deedoop finds the duplicates other tools miss on your Unraid server: identical f
 - **The same song or video with other tags**, and **re-encoded copies** (FLAC to MP3, a video shrunk by a phone), which you review.
 - **What's already on disk** from zip, tar and 7z archives and Google Takeout, read in place and never extracted.
 
-It also lets you browse your shares with their metadata and organize files into new folders, with a preview first. Every feature is described in **[docs/features.md](docs/features.md)**.
+It also organizes files into new folders by their metadata (date taken, camera), with a preview first. Every feature is described in **[docs/features.md](docs/features.md)**.
 
 ## Safe by default
 

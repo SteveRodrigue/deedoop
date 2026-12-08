@@ -3,7 +3,7 @@ index itself (found live in 0.40.1: Setup was slow to respond on ~1.9M files
 on an array disk, because it counted the Takeout downloads on every load)."""
 
 from deedoop import queries, totals
-from tests.test_browse_speed import _file, _root
+from tests.test_thumbs_and_filters import _file, _root
 from tests.test_web import make_client
 
 

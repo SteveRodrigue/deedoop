@@ -190,11 +190,11 @@ def test_a_job_process_that_dies_is_recorded_as_failed(unraid):
 
 def test_status_bar_on_other_pages_while_a_job_runs(unraid):
     client = idle_client(unraid)
-    assert 'class="jobbar idle"' in client.get("/browse").text
+    assert 'class="jobbar idle"' in client.get("/setup").text
     c = db.connect(unraid.db_path)
     c.execute("INSERT INTO jobs(type, params, state, created_at) VALUES ('scan', '{}', 'running', 0)")
     c.close()
-    page = client.get("/browse").text
+    page = client.get("/setup").text
     assert 'hx-get="/partials/jobbar"' in page and "Scan #1" in page
     assert 'id="jobbar"' not in client.get("/").text  # the dashboard's scan card shows it already
     assert "Scan #1" in client.get("/partials/jobbar").text
@@ -223,41 +223,6 @@ def test_live_paths_keep_the_file_name():
 
     assert tail_path("/mnt/disk1/backup/Steve/DESKTOP/Data/photo.jpg") == "…/Data/photo.jpg"
     assert tail_path("/mnt/disk1") == "/mnt/disk1" and tail_path(None) == ""
-
-
-def test_browse_lists_child_folders_without_reading_every_file(unraid):
-    import random
-
-    from deedoop import queries
-
-    c = db.connect(unraid.db_path)
-    c.execute("INSERT INTO roots(path, disk, share, user_path, created_at) VALUES ('/r', 'disk1', 'S', '/u', 0)")
-    rnd = random.Random(1)
-    names = ["a", "a b", "a-b", "a0", "ab", "b", "B", "é", "x y", "a.b", "z!", "a!"]
-    dirs = {""} | {"/".join(rnd.choice(names) for _ in range(rnd.randint(1, 4))) for _ in range(500)}
-    for i, d in enumerate(sorted(dirs)):
-        state = "gone" if rnd.random() < 0.15 else "present"
-        c.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
-                  "VALUES (1, ?, ?, 1, 0, 1, ?, 1, 'x', 1, ?)", (d, f"n{i}", i, state))
-    present = [r[0] for r in c.execute("SELECT dir FROM files WHERE state = 'present'")]
-
-    def expected(prefix):
-        return {d[len(prefix):].split("/")[0] for d in present if d.startswith(prefix) and len(d) > len(prefix)}
-
-    for prefix in [""] + [d + "/" for d in sorted(dirs) if d]:
-        assert queries._child_dirs(c, 1, prefix) == expected(prefix), prefix
-    # it uses the index: a handful of lookups per child folder, not a pass over the files
-    plan = " ".join(r[3] for r in c.execute(
-        "EXPLAIN QUERY PLAN SELECT dir FROM files WHERE root_id = 1 AND dir > 'a' AND dir < 'b' "
-        "AND state = 'present' AND container_id = 0 ORDER BY dir LIMIT 1"))
-    assert "USING INDEX" in plan and "SCAN files" not in plan
-    totals = " ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM roots r CROSS JOIN files f "
-                                              "INDEXED BY files_root_state ON f.root_id = r.id"))
-    assert "files_root_state" in totals
-    c.close()
-
-
-# -- appdata stays small: the write-ahead log and the thumbnail cache --------------------
 
 
 def test_write_ahead_log_is_capped_and_shrunk(unraid):

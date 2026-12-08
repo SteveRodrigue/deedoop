@@ -74,7 +74,6 @@ KNOWN_SLOW: dict[str, str] = {
     # was 260 s looking up every copy of every group).
     "GET /duplicates?q=album%2012": "reads every file once, in order, for its path",
     "GET /duplicates?disk=disk3": "reads the disk's files once",
-    "GET /browse/count?loc=share:Photos&q=file_00": "counts every match of a search",
 }
 
 
@@ -85,8 +84,6 @@ def _requests(ids: dict) -> list[tuple[str, str, dict | None]]:
         "/", "/setup", "/duplicates", "/duplicates?page=5", "/duplicates?method=image",
         "/duplicates?category=photo", "/duplicates?q=album%2012", "/duplicates?disk=disk3",
         "/duplicates?min_mb=40", "/duplicates?archives=1", f"/duplicates?group={g}",
-        "/browse", "/browse?loc=share:Photos", "/browse?loc=share:Photos&dir=2012/05",
-        "/browse?loc=share:Photos&q=file_00", "/browse?loc=share:Photos&dups=1", "/browse/count?loc=share:Photos&q=file_00",
         f"/file/{ids['file']}", "/review", "/review?kind=media",
         "/review?view=done", "/archives", f"/archives/{ids['archive']}", "/archives/remove", "/archives/remove?level=exact",
         "/archives/remove?level=similar",

@@ -144,7 +144,7 @@ def test_schedule_window():
     assert not in_window(at(12), "22:00", "06:00")
 
 
-def test_photos_browse_file_page_and_thumbnails(unraid):
+def test_photos_file_page_and_thumbnails(unraid):
     from tests.test_images import jpeg, photo
 
     m = unraid.mnt
@@ -161,14 +161,9 @@ def test_photos_browse_file_page_and_thumbnails(unraid):
         assert "a-edited.jpg" in r.text and "differs" in r.text
         assert "Same photo, other metadata" in client.get("/").text
 
-        r = client.get("/browse")
-        assert "2020" in r.text and "backup" in r.text and "notes.txt" in r.text
-        r = client.get("/browse", params={"loc": "share:Photos", "dir": "2020/summer"})
-        assert "a.jpg" in r.text and "notes.txt" not in r.text
-        r = client.get("/browse", params={"loc": "share:Photos", "kind": "image"})
-        assert "a.jpg" in r.text and "a-edited.jpg" in r.text and "notes.txt" not in r.text
-        r = client.get("/browse", params={"loc": "share:Photos", "dups": "1", "view": "grid"})
-        assert "a-edited.jpg" in r.text and "notes.txt" not in r.text
+        r = client.get("/browse", follow_redirects=False)  # Browse is gone: Unraid's file manager lists folders
+        assert r.status_code == 301 and r.headers["location"] == "/reorganize"
+        assert ">Browse<" not in client.get("/").text
 
         c = db.connect(unraid.db_path)
         fid = c.execute("SELECT id FROM files WHERE name = 'a.jpg'").fetchone()[0]
@@ -189,7 +184,7 @@ def test_photos_browse_file_page_and_thumbnails(unraid):
 
 def test_theme_toggle_is_on_every_page(unraid):
     with make_client(unraid) as client:
-        for path in ("/", "/duplicates", "/browse", "/setup", "/same-path"):
+        for path in ("/", "/duplicates", "/reorganize", "/setup", "/same-path"):
             r = client.get(path)
             assert 'data-theme-choice="dark"' in r.text and "deedoop-theme" in r.text, path
         css = client.get("/static/style.css").text
