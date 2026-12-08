@@ -46,6 +46,7 @@
     <a href="/changes" class="{{ 'on' if nav in ('changes', 'change') }}">Changes</a>
     <a href="/same-path" class="{{ 'on' if nav == 'same_path' }}">Checks</a>
     <a href="/setup" class="{{ 'on' if nav == 'setup' }}">Setup</a>
+    {% set files_url = unraid_files(request) %}{% if files_url %}<a href="{{ files_url }}" target="_blank" rel="noopener noreferrer" title="Unraid's file manager, in a new tab">Files ↗</a>{% endif %}
   </nav>
   {% endif %}
   {% if gate and gate.open %}<a class="ro on" href="/changes" title="Changes are allowed. Nothing is changed until you confirm it on the Changes screen.">changes allowed</a>

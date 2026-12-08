@@ -75,6 +75,7 @@ APP_LOG = -1           # the Log page's "deedoop itself" entry (applog.py)
 Page = Annotated[int, Query(ge=1, le=1_000_000)]
 MinMb = Annotated[float, Query(ge=0, le=1e9)]
 Short = Annotated[str, Query(max_length=300)]  # SC7: names, filters
+UNRAID_FILES = "/Shares/Browse?dir=/mnt/user"  # Unraid's Shares tab, file manager at the top of the user shares
 
 
 
@@ -239,6 +240,20 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     templates.env.globals["phase_names"] = PHASE_NAMES
     templates.env.globals["job_names"] = worker_job_names
     templates.env.globals["lengths"] = queries.LENGTHS
+
+    def unraid_files(request: Request) -> str:
+        """Unraid's own file manager (deedoop has no file browser: CLAUDE.md, don't
+        copy Unraid). Unraid's web UI is on the same server, on its own port: http
+        on port 80 unless DEEDOOP_UNRAID_URL says otherwise."""
+        base = cfg.unraid_url
+        if not base:
+            host = request.url.hostname or ""
+            if not host:
+                return ""
+            base = f"http://[{host}]" if ":" in host else f"http://{host}"
+        return base + UNRAID_FILES
+
+    templates.env.globals["unraid_files"] = unraid_files
     templates.env.filters["seconds"] = fmt_seconds
     templates.env.filters["clock"] = lambda ts: dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
 
