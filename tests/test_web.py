@@ -252,3 +252,18 @@ def test_first_run_form_says_where_the_setup_code_is(unraid):
     assert "docker logs deedoop" in step
     assert 'name="password"' not in page
     assert page.index("Create the admin account</h2>") < page.index("<h2>Status</h2>")
+
+
+def test_files_link_opens_unraids_file_manager(unraid, monkeypatch):
+    """Browse is gone (0.43): the menu links to Unraid's own file manager instead."""
+    with make_client(unraid) as client:
+        page = client.get("/").text
+        assert 'href="http://testserver/Shares/Browse?dir=/mnt/user" target="_blank" rel="noopener noreferrer"' in page
+
+
+def test_unraid_url_setting_is_checked(monkeypatch):
+    from deedoop.config import _web_url
+
+    assert _web_url("https://tower.local:4443/") == "https://tower.local:4443"
+    for bad in ("javascript:alert(1)", "https://u:p@tower", "http://tower/x", "ftp://tower", "http://tower:99999", ""):
+        assert _web_url(bad) == "", bad

@@ -37,6 +37,9 @@ class AppConfig:
     tls_key: Path = Path("/config/tls/key.pem")
     tls_names: tuple[str, ...] = ()
     """Extra host names and addresses for the self-signed certificate (``DEEDOOP_TLS_NAMES``)."""
+    unraid_url: str = ""
+    """Unraid's web UI (``DEEDOOP_UNRAID_URL``, such as ``https://tower.local:4443``) for the
+    Files link to Unraid's file manager; empty: the server deedoop is opened on, plain http."""
 
     thumbs: Path | None = None
     """Thumbnail and poster cache (``DEEDOOP_THUMBS``); default ``/config/thumbs``.
@@ -115,4 +118,21 @@ def load() -> AppConfig:
         thumbs=Path(env("THUMBS")) if env("THUMBS") else None,
         thumb_cache_mb=_int(env("THUMB_CACHE_MB"), 1024),
         tls_names=tuple(n.strip() for n in (env("TLS_NAMES") or "").split(",") if n.strip()),
+        unraid_url=_web_url(env("UNRAID_URL") or ""),
     )
+
+
+def _web_url(value: str) -> str:
+    """An http(s) address with no path, query or user name (SC7), else empty."""
+    from urllib.parse import urlsplit
+
+    value = value.strip().rstrip("/")
+    try:
+        u = urlsplit(value)
+        u.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        return ""
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.path \
+            or u.query or u.fragment:
+        return ""
+    return value
