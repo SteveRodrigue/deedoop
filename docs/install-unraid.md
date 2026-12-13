@@ -147,7 +147,11 @@ deedoop scans:
    target alone shared the disk's time half and half, and each of deedoop's
    seeks between the player's reads made the player wait. deedoop tells the
    two apart from the kernel's counters (the bytes each disk read and the
-   bytes deedoop read); the scan log says when it steps aside.
+   bytes deedoop read). Writes to the disk don't count (Unraid reads a block
+   before it rewrites it and its parity), nor do deedoop's own pages reading
+   the index. Every 10 minutes the scan log says, for each disk, how much it
+   read and how long it waited for other apps, for the busy target, and how
+   long it worked: if a scan is slow, that line says why.
 3. **Give deedoop a lower CPU share.** Docker gives every container the same
    share of the CPU, whatever priority the programs inside run at, so
    deedoop's ffmpeg and ExifTool compete with a Jellyfin transcode as equals.
