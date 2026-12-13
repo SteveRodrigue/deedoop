@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import sqlite3
 import time
 from collections import defaultdict
@@ -26,6 +27,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import db, queries
+
+log = logging.getLogger(__name__)
 
 # Jobs whose end changes what the totals count. A benchmark reads the disks,
 # not the index; emptying the quarantine deletes files already gone from it.
@@ -84,11 +87,72 @@ def review(c: sqlite3.Connection) -> dict:
                          "media_similar": len(media_similar.removals(c))}}
 
 
+# A file is in the quarantine while its journal row is 'done' and names a
+# place there (changes._action_row counts one change's the same way).
+_IN_QUARANTINE = ("i.status = 'done' AND (i.quarantine != '' OR (a.kind = 'remove' AND i.dst_path != ''))")
+
+
+def quarantine(c: sqlite3.Connection) -> dict:
+    """The Dashboard's "In quarantine": files waiting to be deleted for good,
+    and their size. Reads the changes' journal only, never the index of files.
+    Each change, Undo and emptying moves it by what it touched
+    (:func:`quarantine_change`), so this full count runs only when it was
+    never saved and on "Recount totals"."""
+    r = c.execute(f"SELECT COUNT(*), COALESCE(SUM(i.size), 0) FROM actions a CROSS JOIN action_items i "  # noqa: S608 - SC5
+                  f"ON i.action_id = a.id WHERE {_IN_QUARANTINE}").fetchone()
+    return {"files": r[0], "bytes": r[1]}
+
+
+def _quarantine_of(c: sqlite3.Connection, action_id: int) -> tuple[int, int]:
+    """One change's files in the quarantine (its own journal rows, by index)."""
+    r = c.execute(f"SELECT COUNT(*), COALESCE(SUM(i.size), 0) FROM actions a CROSS JOIN action_items i "  # noqa: S608 - SC5
+                  f"ON i.action_id = a.id WHERE a.id = ? AND {_IN_QUARANTINE}", (action_id,)).fetchone()
+    return r[0], r[1]
+
+
+@contextlib.contextmanager
+def quarantine_change(conn: sqlite3.Connection, action_id: int, job_type: str, job_id: int | None):
+    """Around a change, Undo or emptying job: moves the saved quarantine total
+    by what that change's files did, however the job ends (a stopped job has
+    moved some of them too). Before the first save it is counted whole, from
+    the journal."""
+    before = _quarantine_of(conn, action_id)
+    try:
+        yield
+    finally:
+        try:
+            after = _quarantine_of(conn, action_id)
+            if not read(conn, "quarantine").ready:
+                refresh(conn, job_type, job_id, keys=["quarantine"])
+            elif after != before:
+                def move(v: dict) -> None:
+                    v["files"] = max(0, int(v.get("files") or 0) + after[0] - before[0])
+                    v["bytes"] = max(0, int(v.get("bytes") or 0) + after[1] - before[1])
+                _patch(conn, "quarantine", move, sig=_sig(job_type, job_id))
+        except Exception:  # noqa: BLE001 - the job's own outcome stands; Recount totals fixes this one
+            log.exception("could not update the quarantine total")
+
+
+def save_quarantine_if_missing(conn: sqlite3.Connection) -> bool:
+    """Once, after an upgrade from a version that did not save it: count the
+    quarantine from the journal (the hourly housekeeping calls this; a page
+    never does). An empty quarantine is not written: a page shows no total as
+    0, and nothing is written to the index while it was not used. True when it
+    was saved now."""
+    if read(conn, "quarantine").ready or not quarantine(conn)["files"]:
+        return False
+    refresh(conn, "recount", None, keys=["quarantine"])
+    return True
+
+
 # In the order they are worked out (the Dashboard's first).
 COMPUTES = {"dashboard": dashboard, "disks": disks, "method_counts": method_counts, "checks": checks,
-            "review": review}
+            "review": review, "quarantine": quarantine}
 STEP_NAMES = {"dashboard": "dashboard numbers", "disks": "files per disk", "method_counts": "duplicate tabs",
-              "checks": "checks", "review": "Review counts"}
+              "checks": "checks", "review": "Review counts", "quarantine": "files in quarantine"}
+# Moved by the jobs that move files in or out of it (quarantine_change), never
+# counted again by a scan or a regroup, which do not touch it.
+ONLY_ON_RECOUNT = frozenset({"quarantine"})
 
 
 @dataclass(frozen=True)
@@ -134,7 +198,9 @@ def refresh(conn: sqlite3.Connection, job_type: str, job_id: int | None, keys: l
     """Work out the totals (all, or ``keys``) and save them, each in its own
     short write. Runs inside the job, after its work. Returns seconds per total."""
     took: dict[str, float] = {}
-    for key in list(COMPUTES) if keys is None else keys:
+    if keys is None:
+        keys = [k for k in COMPUTES if job_type == "recount" or k not in ONLY_ON_RECOUNT]
+    for key in keys:
         if on_step is not None:
             on_step(key)
         t0 = time.monotonic()

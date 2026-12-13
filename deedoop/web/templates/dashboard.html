@@ -70,6 +70,9 @@
   {% if stats.archives %}<div class="tile"><a href="/archives" class="label">Archives</a><div class="value">{{ "{:,}".format(stats.archives) }}</div>
     <div class="muted small">{{ "{:,}".format(stats.archive_members) }} files inside, {{ "{:,}".format(stats.archive_new) }} not on disk yet</div></div>{% endif %}
   {% endif %}
+  {% set q = quarantine.value or {} %}
+  {% if q.files or gate.open %}<div class="tile" id="quarantine-tile"><a href="/changes#history" class="label">In quarantine</a><div class="value">{{ "{:,}".format(q.files or 0) }}</div>
+    <div class="muted small">{% if q.files %}files, {{ q.bytes | bytes }}; {% if settings.quarantine_days %}deleted for good after {{ settings.quarantine_days }} days{% else %}kept until you empty it{% endif %}{% else %}nothing waiting to be deleted{% endif %}</div></div>{% endif %}
   <div class="tile"><div class="label">Index size</div><div class="value">{{ stats.index_bytes | bytes }}</div>
     <div class="muted small">{% if numbers.ready %}{{ "{:,}".format(stats.full_hashed) }} files fully hashed{% else %}{{ counting(numbers) }}{% endif %}</div>
     <div class="muted small" title="The index database plus the thumbnail cache and TLS files in /config">All appdata: {{ stats.appdata_bytes | bytes }}</div></div>

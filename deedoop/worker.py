@@ -195,7 +195,8 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                        "purge": changes.run_purge}[job["type"]]
                 change_ctx = changes.RunContext(cfg.db_path, cfg.mnt, params["action_id"], control, status,
                                                 job_id=job["id"])
-                result = run(change_ctx)
+                with totals.quarantine_change(conn, params["action_id"], job["type"], job["id"]):
+                    result = run(change_ctx)
             else:
                 raise ValueError(f"unknown job type {job['type']}")
         except Stopped as e:
@@ -497,6 +498,9 @@ class Worker:
             if self.compactor.running():
                 self._last_purge_check = 0.0  # it writes: once the compaction is done
                 return
+            # Once after an upgrade: the Dashboard's quarantine total, counted
+            # from the changes' journal (a few rows per change, not the index).
+            totals.save_quarantine_if_missing(conn)
             if changes.gate(conn, self.cfg.mnt)["open"]:
                 changes.enqueue_due_purges(conn, int(db.get_settings(conn)["quarantine_days"] or 0))
         finally:
