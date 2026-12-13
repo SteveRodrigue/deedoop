@@ -76,7 +76,9 @@ def test_a_moving_disk_gets_a_progress_line_after_a_minute_then_every_five(clock
     assert len(_lines(st, "progress")) == 2
 
 
-def test_a_quiet_disk_gets_heartbeats_that_back_off(clock):
+def test_a_quiet_disk_gets_a_heartbeat_at_2_and_5_minutes_then_every_5(clock):
+    """Steve, 2026-12-13: the log said "15 min so far" and then nothing for
+    10 minutes (the next heartbeat was due at 30), so the scan looked frozen."""
     st = Status()
     _disk_scan(st)
     w = Watcher(st, "normal", clock=clock)
@@ -85,10 +87,17 @@ def test_a_quiet_disk_gets_heartbeats_that_back_off(clock):
     _run(w, clock, 2)
     (beat,) = _lines(st, "progress")
     assert beat == "disk1: Full hashing likely duplicates: still working, no progress for 2 min"
-    _run(w, clock, 900)  # 5, 10 and 15 minutes
-    assert len(_lines(st, "progress")) == 4
-    _run(w, clock, 600)  # then every 15 minutes: none yet at 25 min
-    assert len(_lines(st, "progress")) == 4
+    _run(w, clock, 180)  # 5 minutes
+    assert len(_lines(st, "progress")) == 2
+    _run(w, clock, 3600)  # then every 5 minutes, however long it stays quiet: 10, 15, ... 65 min
+    assert len(_lines(st, "progress")) == 2 + 12
+    assert _lines(st, "progress")[-1].endswith("no progress for 1 h 05 min")
+
+
+@pytest.mark.parametrize("detail, every", [("quiet", 900), ("normal", 300), ("detailed", 60)])
+def test_a_quiet_step_is_never_silent_longer_than_the_progress_rhythm(detail, every):
+    c = heartbeat.CADENCES[detail]
+    assert c.beat_every <= c.every == every
 
 
 @pytest.mark.parametrize("set_up, says", [

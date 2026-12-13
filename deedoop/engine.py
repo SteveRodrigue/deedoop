@@ -750,17 +750,37 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
             ORDER BY live.disk, live.dev, live.inode
         """
     else:
-        live = _LIVE.format(
+        # Read only what can need a full hash, smallest set first, each list in
+        # file id order so the index and the files table are read front to back.
+        # Steve, 2026-12-13: the old search sat 20+ minutes in "finding files to
+        # read" on his 2M-file index on an array disk. Despite NOT INDEXED, it
+        # walked every quick hash in hash order and fetched each file by id:
+        # one disk seek per file of the index, twice (for the groups, then for
+        # the result), in every rescan, however few files were new. Now:
+        #   dupv  quick hashes shared by two files, from the (kind, value) index
+        #         alone, already in order (no sort);
+        #   ids   their files; need: those of them without a full hash yet
+        #         (in a rescan a few, the only ones the result can hold);
+        #   grp   every file sharing a quick hash with a needed one: the only
+        #         files whose size and copy the check below must read.
+        live = _LIVE.replace("FROM files f NOT INDEXED", "FROM files f").format(
             extra=", p.value AS pv",
             join="JOIN hashes p ON p.file_id = f.id AND p.kind = 'partial'",
-        )
+        ) + " AND f.id IN grp"
         sql = f"""
-            WITH live AS ({live}),
+            WITH dupv AS (SELECT value FROM hashes WHERE kind = 'partial' GROUP BY value HAVING COUNT(*) > 1),
+            ids AS MATERIALIZED (SELECT file_id FROM hashes WHERE kind = 'partial' AND value IN dupv
+                                 ORDER BY file_id),
+            need AS MATERIALIZED (SELECT file_id FROM ids WHERE NOT EXISTS (
+                                      SELECT 1 FROM hashes b WHERE b.file_id = ids.file_id AND b.kind = 'blake3')),
+            grp AS MATERIALIZED (SELECT file_id FROM hashes WHERE kind = 'partial' AND value IN (
+                                     SELECT p.value FROM need JOIN hashes p
+                                     ON p.file_id = need.file_id AND p.kind = 'partial')),
+            live AS ({live}),
             keys AS (SELECT size, pv FROM live GROUP BY size, pv
                      HAVING COUNT(DISTINCT phys) > 1)
             SELECT live.* FROM live JOIN keys USING (size, pv)
-            WHERE live.container_id = 0 {on_disk}
-              AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = live.id AND h.kind = 'blake3')
+            WHERE live.container_id = 0 {on_disk} AND live.id IN need
             ORDER BY live.disk, live.dev, live.inode
         """
     return conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
