@@ -571,6 +571,18 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("log-itself-light.png", "/log?job=-1", "light")
             snap("log-itself-dark.png", "/log?job=-1", "dark")
             snap("log-itself-phone.png", "/log?job=-1", "light", PHONE, scale=2, mobile=True)
+            # The Dashboard's "In quarantine" tile after a change moved two groups' copies there.
+            client.post("/setup/changes", data={"allow_changes": "1", "quarantine_days": "30"})
+            for gid, keep in dbc.execute(
+                    "SELECT g.id, MIN(gm.file_id) FROM groups g JOIN group_members gm ON gm.group_id = g.id "
+                    "JOIN files f ON f.id = gm.file_id WHERE g.method = 'exact' AND f.container_id = 0 "
+                    "GROUP BY g.id ORDER BY g.wasted DESC LIMIT 2").fetchall():
+                client.post("/marks/group", data={"group_id": gid, "keep": keep, "back": "/duplicates"})
+            client.post("/changes/remove", data={"mode": "quarantine"})
+            wait_idle(client)
+            snap("quarantine-tile-light.png", "/", "light", scroll_to="#dash-tiles")
+            snap("quarantine-tile-dark.png", "/", "dark", scroll_to="#dash-tiles")
+            snap("quarantine-tile-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="#quarantine-tile")
         browser.close()
 
 

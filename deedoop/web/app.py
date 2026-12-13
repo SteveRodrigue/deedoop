@@ -541,6 +541,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             return render(request, "dashboard.html", stats=stats, roots=roots, benchmarked=benchmarked,
                           numbers=snap, by_cat=(snap.value or {}).get("by_cat", []), disk_snap=dsnap,
                           disks=(dsnap.value or {}).get("disks", []),
+                          # saved, moved by each change, Undo and emptying (totals.quarantine_change)
+                          quarantine=totals.read(c, "quarantine"),
                           settings=(s := db.get_settings(c)), methods_on=scanners.methods(s),
                           raw_only=scanners.raw_only(s), notice=DASHBOARD_NOTICES.get(notice),
                           index_on_array=pace.index_on_array(cfg.config_dir, cfg.mnt), **job_view(c))
