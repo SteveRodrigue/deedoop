@@ -36,7 +36,17 @@ appdata. Reading four array disks flat out made other containers stall
   The busy target alone shared the drive's time half and half, and every
   seek deedoop made between a player's reads made the player wait. While
   deedoop's own ExifTool or ffmpeg reads (their reads are not the thread's),
-  the drive is not judged.
+  the drive is not judged. Three things are not another program (2026-12-13,
+  Steve: archives "would literally take weeks"): the reads Unraid makes to
+  update parity when anyone writes to the drive (read/modify/write reads as
+  much as it writes, so the drive's own writes are taken off), deedoop's web
+  process reading the index, and deedoop's own reads that the kernel counted
+  for the thread in one second and for the drive in the next (or a few
+  percent more or less, ``OWN_SLACK``).
+* Where the time goes: every ``REPORT_SECONDS`` each disk's reader writes one
+  line to the scan log saying how much it read and how long it waited for
+  other programs, for the busy target, and how long it worked
+  (:func:`describe_window`).
 * The CPU (gentle only): ffmpeg decodes with one thread. The job's process
   runs at a lower CPU priority, but Docker gives each container an equal
   share of the CPU whatever its processes' priority, so Setup suggests a lower
@@ -60,6 +70,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+
+from .control import fmt_bytes, fmt_seconds
 
 log = logging.getLogger("deedoop.pace")
 
@@ -102,8 +114,15 @@ FILE_COST = 256 * 1024
 # deedoop step aside on it. Below it: a container's database touching a page,
 # Unraid reading a disk's SMART data, rounding between the two counters.
 OTHERS_BPS = 256 * 1024
+# The two counters drift apart by a little of what deedoop itself reads
+# (readahead, reads in flight at a look; up to 1 MB in a second at 100 MB/s on
+# a real kernel once the one-look lag is taken off, 2026-12-13): that much is
+# not another program. Small enough that a film read at 1 MB/s still shows
+# while deedoop reads 40 MB/s.
+OWN_SLACK = 0.01
 ASIDE_SECONDS = 15.0       # how long the drive must be free of other readers before deedoop speeds up again
 ASIDE_LOG_SECONDS = 600.0  # the scan log says so at most this often per disk
+REPORT_SECONDS = 600.0     # each disk's "where the time went" line in the scan log
 
 # ioprio_set(2): which, class and level.
 IOPRIO_WHO_PROCESS = 1
@@ -226,13 +245,15 @@ class Governor(Bucket):
     aside: ``spend`` waits, reading nothing, until ``ASIDE_SECONDS`` pass
     without other readers, calling ``checkpoint()`` (the job's pause and stop)
     about once a second. The learned rate is kept for when it ends.
-    ``on_aside(bps)`` is called when a step aside begins."""
+    ``on_aside(bps)`` is called when a step aside begins; ``on_report(window)``
+    every ``REPORT_SECONDS`` with where the time went (:func:`describe_window`)."""
 
     def __init__(self, busy_ms: Callable[[], dict[str, int] | None], target: int, rate: int = START_RATE,
                  file_cost: int = FILE_COST, clock=time.monotonic, sleep=time.sleep,
                  others: Callable[[], int | None] | None = None,
                  on_aside: Callable[[float], None] | None = None,
-                 checkpoint: Callable[[], None] | None = None):
+                 checkpoint: Callable[[], None] | None = None,
+                 on_report: Callable[[dict], None] | None = None):
         super().__init__(rate, clock=clock, sleep=sleep)
         self.busy_ms, self.target, self.file_cost = busy_ms, target, file_cost
         self.others, self.on_aside, self.checkpoint = others, on_aside, checkpoint
@@ -245,6 +266,14 @@ class Governor(Bucket):
         self.aside_until = 0.0
         self.busy: float | None = None  # the last busy share seen, for the status line
         self.other_bps: float | None = None  # what other programs read in the last look, bytes a second
+        # The kernel counts a read for the thread when it is asked for and for the
+        # drive when it is done: a read asked for just before a look shows on the
+        # drive in the next one. What deedoop was ahead by in the last look is
+        # taken off the next, so its own reads are never another program.
+        self.ahead = 0
+        self.asked = 0              # bytes this thread read since the last look
+        self.on_report = on_report
+        self.window = _Window(clock())
 
     @property
     def aside(self) -> bool:
@@ -252,14 +281,31 @@ class Governor(Bucket):
 
     def spend(self, n: int, files: int = 0) -> None:
         self._adjust()
-        while self.aside:  # another program is reading this drive: wait for it to finish
-            if self.checkpoint:
-                self.checkpoint()
-            self.sleep(max(0.01, min(GOVERN_SECONDS, self.aside_until - self.clock())))
-            self._adjust()
+        w = self.window
+        if self.aside:
+            began = self.clock()
+            while self.aside:  # another program is reading this drive: wait for it to finish
+                if self.checkpoint:
+                    self.checkpoint()
+                self.sleep(max(0.01, min(GOVERN_SECONDS, self.aside_until - self.clock())))
+                self._adjust()
+            w.aside += self.clock() - began
         cost = n + files * self.file_cost
         self.spent += cost
+        began = self.clock()
         super().spend(cost)
+        w.held += self.clock() - began
+        w.read += n
+        w.files += files
+        self.asked += n
+
+    def _report(self, now: float) -> None:
+        w = self.window
+        if now - w.start < REPORT_SECONDS:
+            return
+        if self.on_report:
+            self.on_report(w.as_dict(now, self.rate))
+        self.window = _Window(now)
 
     def _adjust(self) -> None:
         now = self.clock()
@@ -269,27 +315,72 @@ class Governor(Bucket):
         ticks = self.busy_ms()
         seen = self.others() if self.others else None
         if seen is not None and self.seen is not None and not self.helper_seen and not self.helpers:
-            self.other_bps = max(0, seen - self.seen) / window
+            moved = seen - self.seen - self.ahead - OWN_SLACK * self.asked
+            self.ahead = max(0, self.seen - seen)
+            self.other_bps = max(0, moved) / window
+            self.window.others += max(0, int(moved))
             if self.other_bps >= OTHERS_BPS:
                 if now >= self.aside_until and self.on_aside:
                     self.on_aside(self.other_bps)
                 self.aside_until = now + ASIDE_SECONDS
+        else:
+            self.ahead = 0
         if ticks and self.ticks and ticks.keys() == self.ticks.keys() \
                 and all(ticks[d] >= self.ticks[d] for d in ticks):
             busy = min(100.0, 100.0 * max(ticks[d] - self.ticks[d] for d in ticks) / (window * 1000))
             used = self.spent / (window * self.rate)
             self.busy = busy
+            self.window.busy_sum += busy * window
+            self.window.busy_time += window
             if now < self.aside_until:
                 factor = 1.0  # the reader waits for the other program: keep what was learned
-            elif busy > self.target + BUSY_DEADBAND:
+            elif busy > self.target + BUSY_DEADBAND and used >= 0.5:
+                # only while deedoop reads what it may: lowering a rate it does not
+                # use (it is hashing, or another program keeps the drive busy) only
+                # leaves it at the floor, 1 MB/s, when it reads again
                 factor = max(STEP_DOWN, self.target / busy)
             elif busy < self.target - BUSY_DEADBAND and used >= 0.8:
                 factor = min(STEP_UP, self.target / max(busy, 1.0))
             else:
                 factor = 1.0
             self.rate = int(max(MIN_RATE, min(self.rate * factor, MAX_RATE)))
-        self.ticks, self.since, self.spent, self.seen = ticks, now, 0, seen
+        self.ticks, self.since, self.spent, self.seen, self.asked = ticks, now, 0, seen, 0
         self.helper_seen = self.helpers > 0
+        self._report(now)
+
+
+class _Window:
+    """Where one disk's reader spent its time since ``start`` (for the scan log)."""
+
+    def __init__(self, start: float):
+        self.start, self.aside, self.held, self.read, self.files = start, 0.0, 0.0, 0, 0
+        self.busy_sum = self.busy_time = self.others = 0.0
+
+    def as_dict(self, now: float, rate: int) -> dict:
+        return {"seconds": now - self.start, "aside": self.aside, "held": self.held, "read": self.read,
+                "files": self.files, "busy": self.busy_sum / self.busy_time if self.busy_time else None,
+                "others": self.others, "rate": rate}
+
+
+def describe_window(w: dict) -> str:
+    """One scan-log line: 'last 10 min: read 1.2 GB (2.0 MB/s); waited 8 min (87%) for other
+    programs reading this disk (310.0 MB read by them); 50 s (8%) for the busy target (drive 63%
+    busy, allowed 1.0 MB/s); worked 30 s (5%) (reading, hashing, saving)'."""
+    total = max(w["seconds"], 1e-9)
+    worked = max(0.0, total - w["aside"] - w["held"])
+
+    def part(s: float) -> str:
+        return f"{fmt_seconds(s)} ({100 * s / total:.0f}%)"
+    bits = [f"last {fmt_seconds(total)}: read {fmt_bytes(w['read'])} ({fmt_bytes(int(w['read'] / total))}/s)"]
+    waits = []
+    if w["aside"] >= 1:
+        waits.append(f"waited {part(w['aside'])} for other programs reading this disk "
+                     f"({fmt_bytes(int(w['others']))} read by them)")
+    if w["held"] >= 1:
+        busy = f"drive {w['busy']:.0f}% busy, " if w["busy"] is not None else ""
+        waits.append(f"{'waited ' if not waits else ''}{part(w['held'])} for the busy target "
+                     f"({busy}allowed {fmt_bytes(w['rate'])}/s)")
+    return "; ".join(bits + waits + [f"worked {part(worked)} (reading, hashing, saving)"])
 
 
 _local = threading.local()
@@ -315,7 +406,8 @@ def limited(rate: int) -> contextlib.AbstractContextManager[Bucket | None]:
 def for_disk(settings: dict, folder: str | Path | None, proc: str | Path = "/proc",
              sys_block: str | Path = "/sys/dev/block",
              on_aside: Callable[[float], None] | None = None,
-             checkpoint: Callable[[], None] | None = None) -> contextlib.AbstractContextManager[Bucket | None]:
+             checkpoint: Callable[[], None] | None = None,
+             on_report: Callable[[dict], None] | None = None) -> contextlib.AbstractContextManager[Bucket | None]:
     """The limit for one disk's reader thread: the busy target when the
     drive holding ``folder`` can be found, else the fixed cap (or none at
     full speed). ``on_aside(bps)`` is told when the reader steps aside for
@@ -327,10 +419,14 @@ def for_disk(settings: dict, folder: str | Path | None, proc: str | Path = "/pro
             others = None
             if step_aside(settings):
                 def others() -> int | None:
-                    drive, own = drive_reads(devices, proc), own_reads(proc)
-                    return None if drive is None or own is None else drive - own
+                    io, own = drive_io(devices, proc), own_reads(proc)
+                    if io is None or own is None:
+                        return None
+                    # Unraid reads the old block before it writes the new one and its
+                    # parity (read/modify/write): as many bytes read as written.
+                    return io[0] - own - io[1]
             return _governed(Governor(lambda: busy_ms(devices, proc), target, others=others, on_aside=on_aside,
-                                      checkpoint=checkpoint))
+                                      checkpoint=checkpoint, on_report=on_report))
     return limited(limit_bytes(settings))
 
 
@@ -466,20 +562,28 @@ def busy_ms(devices: list[str], proc: str | Path = "/proc") -> dict[str, int] | 
     return ticks if len(ticks) == len(devices) else None
 
 
-def drive_reads(devices: list[str], proc: str | Path = "/proc") -> int | None:
-    """Bytes read from these drives so far (sectors read, field 6 of
-    /proc/diskstats, are 512 bytes whatever the drive's sector size). None
-    when a drive is missing."""
+def drive_io(devices: list[str], proc: str | Path = "/proc") -> tuple[int, int] | None:
+    """(bytes read, bytes written) to these drives so far (sectors read and
+    written, fields 6 and 10 of /proc/diskstats, are 512 bytes whatever the
+    drive's sector size). None when a drive is missing."""
     text = _read(Path(proc) / "diskstats")
     if text is None:
         return None
-    total, found = 0, set()
+    read = written = 0
+    found = set()
     for line in text.splitlines():
         f = line.split()
-        if len(f) >= 13 and f[2] in devices and f[5].isdigit():
-            total += int(f[5]) * 512
+        if len(f) >= 13 and f[2] in devices and f[5].isdigit() and f[9].isdigit():
+            read += int(f[5]) * 512
+            written += int(f[9]) * 512
             found.add(f[2])
-    return total if len(found) == len(devices) else None
+    return (read, written) if len(found) == len(devices) else None
+
+
+def drive_reads(devices: list[str], proc: str | Path = "/proc") -> int | None:
+    """Bytes read from these drives so far. None when a drive is missing."""
+    io = drive_io(devices, proc)
+    return None if io is None else io[0]
 
 
 def _io_read_bytes(path: Path) -> int | None:
@@ -490,12 +594,14 @@ def _io_read_bytes(path: Path) -> int | None:
 def own_reads(proc: str | Path = "/proc") -> int | None:
     """Bytes deedoop's job process has had read from storage so far, less what
     its other disk threads read: this thread's reads plus the index's, the
-    finished ExifTool and ffmpeg runs' and other threads'. Needs the kernel's
-    per-task I/O accounting; None without it."""
+    finished ExifTool and ffmpeg runs' and other threads'; and what the
+    process that started the job (deedoop's web pages, reading the same
+    index) read. Needs the kernel's per-task I/O accounting; None without it."""
     proc = Path(proc)
     total = _io_read_bytes(proc / "self" / "io")
     if total is None:
         return None
+    total += _io_read_bytes(proc / str(os.getppid()) / "io") or 0
     me = threading.get_native_id()
     with _disk_threads_lock:
         others = [t for t in _disk_threads if t != me]

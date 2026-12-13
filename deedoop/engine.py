@@ -264,8 +264,11 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
             st.aside(disk)
             ctx.control.checkpoint()
 
+        def report(window: dict, disk: str = disk) -> None:  # every 10 min: where this disk's time went
+            st.log("info", f"{disk}: {pace.describe_window(window)}")
+
         with pace.for_disk(settings, folders.get(disk), on_aside=aside_log[disk],
-                           checkpoint=waiting_aside) as limit:  # gentle: see pace.py
+                           checkpoint=waiting_aside, on_report=report) as limit:  # gentle: see pace.py
             if disk not in told and pace.busy_target(settings):
                 told.add(disk)
                 st.log("info", f"{disk}: kept about {pace.busy_target(settings)}% busy" if isinstance(limit, pace.Governor)
