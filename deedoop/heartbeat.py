@@ -10,8 +10,8 @@ the job's progress about once a second, in the web process, and writes:
   run a minute, then every few minutes, only when something moved: how far,
   how fast, the time left (the elapsed-time rule of ``control._eta``) and
   the current file;
-* a **heartbeat** when nothing moved for a while (2, 5, 10, 15 minutes, then
-  every 15), saying why when deedoop knows: one big file, a database query
+* a **heartbeat** when nothing moved for a while (2 and 5 minutes, then
+  every 5), saying why when deedoop knows: one big file, a database query
   still running, a wait for the index write lock, a disk left to another
   program, the search for the files to read;
 * a **warning** once when a step runs three times as long as the last time
@@ -47,9 +47,13 @@ class Cadence:
 
 
 CADENCES = {
-    "quiet": Cadence(first=900, every=900, beats=(300, 900), beat_every=1800),
-    "normal": Cadence(first=60, every=300, beats=(120, 300, 600, 900), beat_every=900),
-    "detailed": Cadence(first=60, every=60, beats=(60, 120, 300, 600, 900), beat_every=900),
+    # Steve, 2026-12-13: a heartbeat every 15 minutes left the log silent long
+    # enough to wonder whether deedoop had frozen, so a quiet step is mentioned
+    # again on the progress lines' own rhythm, for as long as it stays quiet.
+    # One short line per disk; it costs nothing to read and one row to keep.
+    "quiet": Cadence(first=900, every=900, beats=(300, 900), beat_every=900),
+    "normal": Cadence(first=60, every=300, beats=(120, 300), beat_every=300),
+    "detailed": Cadence(first=60, every=60, beats=(60,), beat_every=60),
 }
 LOG_DETAILS = tuple(CADENCES)
 DEFAULT_DETAIL = "normal"
@@ -306,8 +310,8 @@ TICK_EVERY = CADENCES[DEFAULT_DETAIL].beat_every
 
 class ticking:  # noqa: N801 - used as a context manager, like contextlib's
     """``with ticking(log, "Compacting the index", detail=fn):`` logs
-    "Compacting the index: still working (5 min so far, <detail>)" after 2,
-    5, 10 and 15 minutes, then every 15, until the block ends. ``detail()``
+    "Compacting the index: still working (5 min so far, <detail>)" after 2
+    and 5 minutes, then every 5, until the block ends. ``detail()``
     adds what can be told about the work (bytes written so far, say)."""
 
     def __init__(self, log, what: str, detail: Callable[[], str] | None = None,
