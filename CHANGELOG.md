@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.45.0] - 2026-12-13
+
+The Dashboard now shows how many files sit in the quarantine and how much space they hold. ([#135](https://github.com/SteveRodrigue/deedoop/pull/135))
+
+### Added
+
+- **In quarantine** tile on the Dashboard: the files your changes moved to the quarantine, their size and when they are deleted for good, linked to the Changes history. Each change, Undo and emptying of the quarantine moves it by the files it touched; it never counts your files, and Recount totals in Setup counts it again from the changes' journal.
+
 ## [0.44.1] - 2026-12-13
 
 Gentle scans no longer stop a disk for things that are not another app, so archives (Google Takeout) and big files read much faster, and the scan log says where each disk's time goes. ([#134](https://github.com/SteveRodrigue/deedoop/pull/134))
