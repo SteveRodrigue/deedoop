@@ -15,8 +15,9 @@ Pairs whose pHash differ in at most ``MAX_DISTANCE`` bits are stored; the
 threshold set in the app (default 8) decides which of them are shown. Pairs
 are found with multi-index hashing: the 64 bits are split into four 16-bit
 parts, and two hashes within distance 10 must agree on at least one part up
-to 2 bits, so only those buckets are compared (roughly one to two minutes per
-million photos).
+to 2 bits, so only those buckets are compared. The search runs in steps of a
+fixed size and its pairs are written a range of photos at a time, so its
+memory does not grow with the number of pairs (PairFinder, rebuild_pairs).
 
 Similar matches are suggestions. They go to the review queue, and nothing
 is counted as reclaimable until a person has looked at them. A decision is
@@ -30,8 +31,9 @@ import io
 import itertools
 import sqlite3
 import time
+from array import array
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import numpy as np
 
@@ -135,58 +137,213 @@ def _masks16(radius: int) -> list[int]:
     return out
 
 
+# Comparisons worked out in one numpy step. Each costs about 80 bytes of
+# temporary arrays, so a step stays near 20 MB whatever the number of photos.
+# Steve's scan #29 (2026-12-13) was killed for memory here: one step built
+# arrays as long as every photo times its bucket (1.4 GB on 1.3M random
+# hashes, several GB on real photos, whose hashes crowd some buckets).
+CHUNK = 1 << 18
+# Pairs held before they are written: the photos compared in one pass are cut
+# short when their pairs pass this, and the rest wait for the next pass.
+PASS_PAIRS = 1 << 20
+
+
+class PairFinder:
+    """Multi-index search for near pHashes, in bounded steps.
+
+    The 64 bits are split into four 16-bit parts; two hashes within
+    ``max_distance`` agree on at least one part up to ``max_distance // 4``
+    bits, so for each part and each mask of up to that many bits a photo is
+    compared with the photos whose part equals its own part XOR the mask.
+
+    A pair ``i < j`` is found from ``i``'s side only, and only in the first
+    part that finds it, so it comes out once without a set of pairs seen.
+    ``run(lo, hi)`` compares the photos ``lo .. hi - 1`` with every later one.
+
+    Memory: the hashes, and per part a 16-bit value and a 32-bit position per
+    photo (~32 bytes per photo in all), 64 KiB buckets, plus one step
+    (``CHUNK``)."""
+
+    def __init__(self, hashes: np.ndarray, max_distance: int = MAX_DISTANCE):
+        self.hashes = np.ascontiguousarray(hashes, dtype=np.uint64)
+        self.n = n = len(self.hashes)
+        self.max_distance = max_distance
+        self.radius = max_distance // _PARTS
+        self.masks = np.array(_masks16(self.radius), dtype=np.uint16)
+        self.seg, self.order, self.start, self.count, self.open = [], [], [], [], []
+        for part in range(_PARTS):
+            seg = ((self.hashes >> np.uint64(16 * part)) & np.uint64(0xFFFF)).astype(np.uint16)
+            order = np.argsort(seg, kind="stable").astype(np.int32 if n < 2**31 else np.int64)
+            count = np.bincount(seg, minlength=1 << 16).astype(np.int64)
+            start = np.cumsum(count) - count
+            full = count > _MAX_BUCKET  # a degenerate hash shared by many unrelated images
+            count[full] = 0
+            self.seg.append(seg)
+            self.order.append(order)
+            self.start.append(start)
+            self.count.append(count)
+            self.open.append(~full)
+        self.rounds = _PARTS * len(self.masks)
+
+    def _first_part(self, part: int, qi: np.ndarray, qj: np.ndarray) -> np.ndarray:
+        """True where no earlier part already found the pair (i, j)."""
+        keep = np.ones(len(qi), dtype=bool)
+        for q in range(part):
+            sj = self.seg[q][qj]
+            close = _popcount64((self.seg[q][qi] ^ sj).astype(np.uint64)) <= self.radius
+            keep &= ~(close & self.open[q][sj])
+        return keep
+
+    def run(self, lo: int, hi: int, accept: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+            budget: int | None = None, on_round: Callable[[int, int], None] | None = None
+            ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+        """Pairs ``i < j`` with ``lo <= i < hi`` within the distance, that
+        ``accept(i, j)`` (a boolean mask) keeps. When more than ``budget``
+        pairs turn up, ``hi`` is lowered to keep about half of them, and the
+        photos from the new ``hi`` on are left for the next run.
+        Returns (hi, i, j, distance), sorted by (i, j)."""
+        found_i: list[np.ndarray] = []
+        found_j: list[np.ndarray] = []
+        held, done = 0, 0
+        h = self.hashes
+        for part in range(_PARTS):
+            seg, order, start, count = self.seg[part], self.order[part], self.start[part], self.count[part]
+            for m in self.masks:
+                done += 1
+                if on_round:
+                    on_round(done, self.rounds)
+                if hi <= lo:
+                    continue
+                keys = seg[lo:hi] ^ m
+                counts = count[keys]
+                ends = np.cumsum(counts)
+                if ends[-1] == 0:
+                    continue
+                a = 0
+                while a < hi - lo:
+                    base = ends[a - 1] if a else 0
+                    b = max(a + 1, int(np.searchsorted(ends, base + CHUNK, side="right")))
+                    b = min(b, hi - lo)
+                    c = counts[a:b]
+                    total = int(ends[b - 1] - base)
+                    if total:
+                        qi = np.repeat(np.arange(lo + a, lo + b), c)
+                        offs = np.arange(total) - np.repeat(ends[a:b] - c - base, c)
+                        qj = order[np.repeat(start[keys[a:b]], c) + offs].astype(np.int64)
+                        del offs
+                        ok = qi < qj
+                        qi, qj = qi[ok], qj[ok]
+                        ok = _popcount64(h[qi] ^ h[qj]) <= self.max_distance
+                        qi, qj = qi[ok], qj[ok]
+                        if part and len(qi):
+                            ok = self._first_part(part, qi, qj)
+                            qi, qj = qi[ok], qj[ok]
+                        if accept is not None and len(qi):
+                            ok = accept(qi, qj)
+                            qi, qj = qi[ok], qj[ok]
+                        if len(qi):
+                            found_i.append(qi)
+                            found_j.append(qj)
+                            held += len(qi)
+                    a = b
+                    if budget is not None and held > budget:
+                        hi = self._shrink(found_i, found_j, lo, hi)
+                        held = sum(len(x) for x in found_i)
+                        if b >= hi - lo:
+                            break
+        if found_i:
+            pi, pj = np.concatenate(found_i), np.concatenate(found_j)
+        else:
+            pi = pj = np.empty(0, dtype=np.int64)
+        srt = np.lexsort((pj, pi))
+        pi, pj = pi[srt], pj[srt]
+        return hi, pi, pj, _popcount64(h[pi] ^ h[pj])
+
+    @staticmethod
+    def _shrink(found_i: list, found_j: list, lo: int, hi: int) -> int:
+        """Keep the pairs of the first photos, about half of those held."""
+        allq = np.concatenate(found_i)
+        cut = int(np.partition(allq, len(allq) // 2)[len(allq) // 2])
+        cut = max(cut, lo + 1)  # one photo's pairs always fit: a pass never stalls
+        if cut >= hi:
+            return hi
+        for k in range(len(found_i)):
+            ok = found_i[k] < cut
+            found_i[k], found_j[k] = found_i[k][ok], found_j[k][ok]
+        return cut
+
+
 def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE,
                on_round: Callable[[int, int], None] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """All index pairs ``i < j`` with Hamming distance at most ``max_distance``.
 
-    ``hashes`` is a uint64 array. Returns (i, j, distance).
-    """
-    n = len(hashes)
-    if n < 2:
+    ``hashes`` is a uint64 array. Returns (i, j, distance). For tests and small
+    sets: it holds every pair; rebuild_pairs writes them a pass at a time."""
+    if len(hashes) < 2:
         empty = np.empty(0, dtype=np.int64)
         return empty, empty, empty
-    radius = max_distance // _PARTS
-    masks = _masks16(radius)
-    found_i, found_j = [], []
-    rounds, done = _PARTS * len(masks), 0
-    for part in range(_PARTS):
-        seg = ((hashes >> np.uint64(16 * part)) & np.uint64(0xFFFF)).astype(np.int64)
-        order = np.argsort(seg, kind="stable")
-        # 16-bit buckets: where each value starts in ``order`` and how many share it
-        bucket_n = np.bincount(seg, minlength=1 << 16)
-        bucket_start = np.cumsum(bucket_n) - bucket_n
-        bucket_n[bucket_n > _MAX_BUCKET] = 0
-        for m in masks:
-            done += 1
-            if on_round:
-                on_round(done, rounds)
-            keys = seg ^ m
-            left = bucket_start[keys]
-            counts = bucket_n[keys]
-            total = int(counts.sum())
-            if total == 0:
+    finder = PairFinder(hashes, max_distance)
+    _, pi, pj, pd = finder.run(0, finder.n, on_round=on_round)
+    return pi, pj, pd
+
+
+_LOAD_BATCH = 10_000
+_WRITE_BATCH = 10_000
+
+
+def _load(conn: sqlite3.Connection) -> dict[str, np.ndarray]:
+    """The photos' fingerprints as flat arrays sorted by file id, read in
+    batches: ~50 bytes per photo (65 MB for 1.3M photos), never one Python
+    object per row. ``ident`` keeps the first 8 bytes of the image-data (or
+    content) hash, enough to tell two copies of the same data apart from two
+    different photos; 0 means none."""
+    cols = {k: array("q") for k in ("id", "dev", "ino", "loose", "ident")}
+    ph, dh = array("Q"), array("Q")
+    cur = conn.execute(
+        """SELECT f.id, f.container_id, f.dev, f.inode, p.value AS ph, d.value AS dh,
+                  COALESCE(ie.value, b3.value) AS ident
+           FROM files f JOIN roots r ON r.id = f.root_id
+           JOIN hashes p ON p.file_id = f.id AND p.kind = 'phash'
+           JOIN hashes d ON d.file_id = f.id AND d.kind = 'dhash'
+           LEFT JOIN hashes ie ON ie.file_id = f.id AND ie.kind = 'img_exact'
+           LEFT JOIN hashes b3 ON b3.file_id = f.id AND b3.kind = 'blake3'
+           WHERE f.state = 'present' AND r.enabled = 1""")
+    while rows := cur.fetchmany(_LOAD_BATCH):
+        for fid, cont, dev, ino, p, d, ident in rows:
+            v = int.from_bytes(p, "big")
+            if not _MIN_BITS <= v.bit_count() <= _MAX_BITS:
                 continue
-            qi = np.repeat(np.arange(n), counts)
-            # position inside each run: 0..count-1
-            starts = np.repeat(left, counts)
-            offs = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
-            qj = order[starts + offs]
-            keep = qi < qj
-            qi, qj = qi[keep], qj[keep]
-            if len(qi) == 0:
-                continue
-            d = _popcount64(hashes[qi] ^ hashes[qj])
-            ok = d <= max_distance
-            found_i.append(qi[ok])
-            found_j.append(qj[ok])
-    if not found_i:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty, empty
-    pi = np.concatenate(found_i)
-    pj = np.concatenate(found_j)
-    uniq = np.unique(pi * n + pj)
-    pi, pj = uniq // n, uniq % n
-    return pi, pj, _popcount64(hashes[pi] ^ hashes[pj])
+            loose = cont == 0
+            cols["id"].append(fid)
+            cols["loose"].append(loose)
+            # the same file seen twice (a hard link) is one physical copy; a member is its own
+            cols["dev"].append(int(dev or 0) if loose else -1)
+            cols["ino"].append(int(ino or 0) if loose else fid)
+            cols["ident"].append(int.from_bytes(bytes(ident[:8]), "big", signed=True) if ident else 0)
+            ph.append(v)
+            dh.append(int.from_bytes(d, "big"))
+    out = {k: np.frombuffer(v, dtype=np.int64) for k, v in cols.items()}
+    out["ph"] = np.frombuffer(ph, dtype=np.uint64)
+    out["dh"] = np.frombuffer(dh, dtype=np.uint64)
+    if len(out["id"]) and np.any(np.diff(out["id"]) <= 0):
+        srt = np.argsort(out["id"], kind="stable")
+        out = {k: v[srt] for k, v in out.items()}
+    out["loose"] = out["loose"].astype(bool)
+    return out
+
+
+def _accept(p: dict[str, np.ndarray]) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """The pairs worth keeping: at least one loose photo (two archive members are
+    not actionable, and Takeouts repeat a lot), two physical files, and two
+    different images (copies with the same image data are already exact or
+    same-photo duplicates)."""
+    loose, dev, ino, ident = p["loose"], p["dev"], p["ino"], p["ident"]
+
+    def accept(i: np.ndarray, j: np.ndarray) -> np.ndarray:
+        same_file = (dev[i] == dev[j]) & (ino[i] == ino[j])
+        same_data = (ident[i] != 0) & (ident[i] == ident[j])
+        return (loose[i] | loose[j]) & ~same_file & ~same_data
+    return accept
 
 
 def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None = None) -> int:
@@ -197,45 +354,107 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
     Copies with the same image data are already exact or same-photo
     duplicates and are left out. ``progress(step=, done=, todo=, unit=)``
     hears how far it is, for the scan's status.
+
+    Memory stays bounded (safe-first rule): the fingerprints as flat arrays
+    (~80 bytes per photo with the search's own, ~105 MB for 1.3M photos), one
+    search step (``CHUNK``, ~80 MB) and at most ``PASS_PAIRS`` pairs (~40 MB)
+    before they are written. The photos are compared a range at a time, in file
+    id order; each range's pairs are merged with the stored ones for those ids
+    and only the difference is written, one transaction per range.
     """
     say = progress or (lambda **kw: None)
     say(step="loading the photos' fingerprints")
-    rows = conn.execute(
-        """SELECT f.id, f.container_id, f.dev, f.inode, p.value AS ph, d.value AS dh,
-                  COALESCE(ie.value, b3.value) AS ident
-           FROM files f JOIN roots r ON r.id = f.root_id
-           JOIN hashes p ON p.file_id = f.id AND p.kind = 'phash'
-           JOIN hashes d ON d.file_id = f.id AND d.kind = 'dhash'
-           LEFT JOIN hashes ie ON ie.file_id = f.id AND ie.kind = 'img_exact'
-           LEFT JOIN hashes b3 ON b3.file_id = f.id AND b3.kind = 'blake3'
-           WHERE f.state = 'present' AND r.enabled = 1"""
-    ).fetchall()
-    ids, loose, phys, ph, dh, ident = [], [], [], [], [], []
-    for r in rows:
-        v = int.from_bytes(r["ph"], "big")
-        if not _MIN_BITS <= v.bit_count() <= _MAX_BITS:
-            continue
-        ids.append(r["id"])
-        loose.append(r["container_id"] == 0)
-        phys.append((r["dev"], r["inode"]) if r["container_id"] == 0 else ("m", r["id"]))
-        ph.append(v)
-        dh.append(int.from_bytes(r["dh"], "big"))
-        ident.append(r["ident"])
-    hashes = np.array(ph, dtype=np.uint64)
-    say(step=f"comparing {len(ids):,} photos", unit="steps", done=0, todo=1)
-    pi, pj, pd = near_pairs(hashes, on_round=lambda done, todo: say(done=done, todo=todo))
-    say(step="saving the pairs to review", todo=0, done=0)
-    out = []
-    for i, j, d in zip(pi.tolist(), pj.tolist(), pd.tolist(), strict=True):
-        if not (loose[i] or loose[j]):
-            continue  # two archive members: not actionable, and Takeouts repeat a lot
-        if phys[i] == phys[j] or (ident[i] is not None and ident[i] == ident[j]):
-            continue
-        a, b = (ids[i], ids[j]) if ids[i] < ids[j] else (ids[j], ids[i])
-        out.append((a, b, d, (dh[i] ^ dh[j]).bit_count()))
-    with db.Tx(conn):  # only the pairs that came or went are written (db.write_pairs)
-        db.write_pairs(conn, "similar_pairs", out, ("a", "b", "pdist", "ddist"))
-    return len(out)
+    p = _load(conn)
+    n = len(p["id"])
+    say(step=f"comparing {n:,} photos", unit="photos", done=0, todo=n)
+    finder = PairFinder(p["ph"]) if n >= 2 else None
+    accept = _accept(p)
+    ids, dh = p["id"], p["dh"]
+    total, lo, step, first = 0, 0, n, True
+    while finder is not None and lo < n:
+        start = lo
+
+        def tick(done: int, todo: int, start: int = start, width: int = min(step, n - start)) -> None:
+            say(done=start + width * done // todo)
+        hi, pi, pj, pd = finder.run(lo, min(n, lo + step), accept, PASS_PAIRS, on_round=tick)
+        a_from = None if first else int(ids[lo])
+        a_to = None if hi >= n else int(ids[hi])
+        a, b = ids[pi], ids[pj]
+        dd = _popcount64(dh[pi] ^ dh[pj])
+        del pi, pj
+        with db.Tx(conn):  # this range's pairs that came or went, nothing else
+            _write_range(conn, a, b, pd, dd, a_from, a_to)
+        total += len(a)
+        if hi < min(n, lo + step):
+            step = hi - lo  # cut short: smaller ranges from here
+        elif len(a) < PASS_PAIRS // 4:
+            step *= 2
+        lo, first = hi, False
+        say(done=lo)
+    if finder is None:
+        with db.Tx(conn):
+            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 4, None, None)
+    with db.Tx(conn):
+        review_sort.fill(conn, "similar_pairs", new_only=True)
+    return total
+
+
+def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.ndarray, dd: np.ndarray,
+                 a_from: int | None, a_to: int | None) -> None:
+    """Make the stored pairs with ``a_from <= a < a_to`` (None: no bound) be
+    exactly these, sorted by (a, b), writing only the difference (frugal rule).
+    The stored rows are read a page at a time in key order; every write lands
+    behind the page just read, so the next page never sees it."""
+    def want():
+        for s in range(0, len(a), _WRITE_BATCH):
+            yield from zip(a[s:s + _WRITE_BATCH].tolist(), b[s:s + _WRITE_BATCH].tolist(),
+                           pd[s:s + _WRITE_BATCH].tolist(), dd[s:s + _WRITE_BATCH].tolist(), strict=True)
+    wants = want()
+    w = next(wants, None)
+    adds: list[tuple] = []
+    dels: list[tuple] = []
+    upds: list[tuple] = []
+
+    def flush() -> None:
+        if dels:
+            conn.executemany("DELETE FROM similar_pairs WHERE a = ? AND b = ?", dels)
+        if upds:
+            conn.executemany("UPDATE similar_pairs SET pdist = ?, ddist = ? WHERE a = ? AND b = ?", upds)
+        if adds:
+            conn.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, ?)", adds)
+        adds.clear(), dels.clear(), upds.clear()
+
+    upper = "" if a_to is None else " AND a < :to"
+    after = (-(2**63), -(2**63)) if a_from is None else (a_from, -(2**63))
+    while True:
+        page = conn.execute(
+            "SELECT a, b, pdist, ddist FROM similar_pairs WHERE (a, b) > (:a, :b)" + upper
+            + " ORDER BY a, b LIMIT :n",
+            {"a": after[0], "b": after[1], "to": a_to, "n": _WRITE_BATCH}).fetchall()
+        for row in page:
+            have = (row[0], row[1])
+            while w is not None and w[:2] < have:
+                adds.append(w)
+                if len(adds) >= _WRITE_BATCH:
+                    flush()  # these sort before ``have``: behind the next page too
+                w = next(wants, None)
+            if w is not None and w[:2] == have:
+                if w[2:] != (row[2], row[3]):
+                    upds.append((w[2], w[3], *have))
+                w = next(wants, None)
+            else:
+                dels.append(have)
+        if page:
+            after = (page[-1][0], page[-1][1])
+        flush()
+        if len(page) < _WRITE_BATCH:
+            break
+    while w is not None:
+        adds.append(w)
+        if len(adds) >= _WRITE_BATCH:
+            flush()
+        w = next(wants, None)
+    flush()
 
 
 # -- decisions and groups --------------------------------------------------------------
@@ -352,12 +571,16 @@ PAIRS_WITH_DECISION = f"""
 
 def rebuild_similar_groups(conn: sqlite3.Connection, threshold: int) -> dict:
     """Group loose photos joined by similar pairs within the threshold, leaving
-    out pairs marked "not the same photo" or "keep both"."""
-    edges = [r for r in conn.execute(PAIRS_WITH_DECISION, {"t": threshold})
-             if r["decision"] not in _UNLINKED]
+    out pairs marked "not the same photo" or "keep both".
+
+    The pairs are read one at a time, before the write lock is taken, and only
+    the photos' sets are kept (a few dict entries per photo in a pair), never
+    the list of pairs: millions of rows on a big index (safe-first rule)."""
+    comps = _components(r for r in conn.execute(PAIRS_WITH_DECISION, {"t": threshold})
+                        if r["decision"] not in _UNLINKED)
     with db.Tx(conn):
         conn.execute("DELETE FROM groups WHERE method = 'similar'")
-        return _write_groups(conn, edges)
+        return _insert_groups(conn, *comps)
 
 
 def rebuild_similar_around(conn: sqlite3.Connection, threshold: int, a: int, b: int) -> dict:
@@ -415,10 +638,14 @@ def _ids(conn: sqlite3.Connection, sql: str, ids) -> list[int]:
     return out
 
 
-def _write_groups(conn: sqlite3.Connection, edges: list) -> dict:
+def _write_groups(conn: sqlite3.Connection, edges: Iterable) -> dict:
     """Insert one similar group per connected set of ``edges`` (inside a Tx)."""
-    from .categories import group_category
+    return _insert_groups(conn, *_components(edges))
 
+
+def _components(edges: Iterable) -> tuple[dict[int, list[int]], dict[int, int], dict[int, int]]:
+    """The connected sets of ``edges`` (rows with a, b, decision, pdist), read
+    once: (members by set, open pairs by set, closest distance by set)."""
     parent: dict[int, int] = {}
 
     def find(x: int) -> int:
@@ -427,20 +654,34 @@ def _write_groups(conn: sqlite3.Connection, edges: list) -> dict:
             x = parent[x]
         return x
 
+    open_by_node: dict[int, int] = defaultdict(int)  # counted on each pair's ``a``, summed per set below
+    best_by_node: dict[int, int] = {}
     for e in edges:
-        ra, rb = find(e["a"]), find(e["b"])
+        a = e["a"]
+        ra, rb = find(a), find(e["b"])
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
+        if e["decision"] in (None, "later"):
+            open_by_node[a] += 1
+        best_by_node[a] = min(best_by_node.get(a, 99), e["pdist"])
     comps: dict[int, list[int]] = defaultdict(list)
     for x in list(parent):
         comps[find(x)].append(x)
     open_by_comp: dict[int, int] = defaultdict(int)
     best_by_comp: dict[int, int] = {}
-    for e in edges:
-        c = find(e["a"])
-        if e["decision"] in (None, "later"):
-            open_by_comp[c] += 1
-        best_by_comp[c] = min(best_by_comp.get(c, 99), e["pdist"])
+    for x, k in open_by_node.items():
+        open_by_comp[find(x)] += k
+    for x, d in best_by_node.items():
+        c = find(x)
+        best_by_comp[c] = min(best_by_comp.get(c, 99), d)
+    return comps, open_by_comp, best_by_comp
+
+
+def _insert_groups(conn: sqlite3.Connection, comps: dict[int, list[int]], open_by_comp: dict[int, int],
+                   best_by_comp: dict[int, int]) -> dict:
+    """One ``similar`` group per set of two photos or more (inside a Tx)."""
+    from .categories import group_category
+
     now = time.time()
     groups = wasted = files = 0
     for root, members in comps.items():
