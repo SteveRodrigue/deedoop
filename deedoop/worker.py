@@ -14,6 +14,7 @@ import logging
 import multiprocessing
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -37,6 +38,7 @@ PERSIST_SECONDS = 5.0
 # copy is for after a restart, so a minute of it is all a crash can lose.
 ARRAY_PERSIST_SECONDS = 60.0
 WAL_SHRINK_SECONDS = 60.0
+LOCKED_TELL_SECONDS = 600.0  # a busy index is said in the container log at most this often
 # With nothing to run, the worker looks at the schedule and the queue this often.
 # A job queued from the web wakes it at once (wake()); the tick only serves the
 # schedule and the hourly checks, so it reads the index 4x less than every 15 s.
@@ -632,22 +634,41 @@ class Worker:
             every = ARRAY_PERSIST_SECONDS if pace.index_on_array(self.cfg.config_dir, self.cfg.mnt) else PERSIST_SECONDS
             saved = ""
             wal = f"{self.cfg.db_path}-wal"
+            lines: list[tuple[float, str, str]] = []  # drained, not yet written
+            told = 0.0
             while not stop.wait(every):
-                now = json.dumps(self.status.snapshot())
-                if now != saved:  # a paused or quiet job writes nothing
-                    conn.execute("UPDATE jobs SET progress = ? WHERE id = ?", (now, job_id))
-                    saved = now
-                db.add_log(conn, job_id, self.status.drain_log())
-                # A long scan writes constantly while pages read: the automatic
-                # checkpoints rarely find the log free, so it kept growing. The
-                # log is copied every minute and cut back only when over its limit.
-                if time.monotonic() - last_shrink > WAL_SHRINK_SECONDS:
-                    last_shrink = time.monotonic()
-                    try:
-                        big = os.path.getsize(wal) > db.WAL_SIZE_LIMIT
-                    except OSError:
-                        big = False
-                    db.shrink_wal(conn, truncate=big)
+                # Steve, 2026-12-13: the job held the index write lock for longer
+                # than the busy timeout while it rebuilt the groups; the first
+                # "database is locked" ended this loop, so the job's progress and
+                # log lines were not saved again until it ended. A locked index
+                # now only means: try again next time, with nothing lost.
+                try:
+                    now = json.dumps(self.status.snapshot())
+                    if now != saved:  # a paused or quiet job writes nothing
+                        conn.execute("UPDATE jobs SET progress = ? WHERE id = ?", (now, job_id))
+                        saved = now
+                    lines += self.status.drain_log()
+                    db.add_log(conn, job_id, lines)
+                    lines = []
+                    # A long scan writes constantly while pages read: the automatic
+                    # checkpoints rarely find the log free, so it kept growing. The
+                    # log is copied every minute and cut back only when over its limit.
+                    if time.monotonic() - last_shrink > WAL_SHRINK_SECONDS:
+                        last_shrink = time.monotonic()
+                        try:
+                            big = os.path.getsize(wal) > db.WAL_SIZE_LIMIT
+                        except OSError:
+                            big = False
+                        db.shrink_wal(conn, truncate=big)
+                except sqlite3.OperationalError as e:
+                    if not db._busy_error(e):  # noqa: SLF001 - the one test of a busy index
+                        raise
+                    if time.monotonic() - told > LOCKED_TELL_SECONDS:
+                        told = time.monotonic()
+                        log.warning("job %s: the index is busy with the job's own writes; its progress and %d log "
+                                    "lines are saved when it is free", job_id, len(lines))
+            if lines:  # the job ended while the index was busy: the worker writes the rest after it
+                self.status.unflush(len(lines))
         except Exception:
             log.exception("progress persist failed")
         finally:

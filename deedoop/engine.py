@@ -960,6 +960,24 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
             conn.close()
 
 
+def _hash_files(kind: str, only: bool) -> str:  # ``kind``: a fixed name from this file, never input (SC5)
+    """The ids of the files a group rebuild must read: those whose ``kind``
+    hash another file shares (or, with ``only``, whose hash is in _only).
+
+    Steve, 2026-12-13: "Building duplicate groups › exact copies" ran a single
+    query for 40+ minutes on his 2M-file index on an array disk. The plan
+    walked the hash index in hash order and fetched each file by id in the
+    same loop, one disk seek per file, and did it twice (for the groups, then
+    for their members). The ids come from the hash index alone, and ``f.id IN
+    cand`` reads the files once (``live`` is materialized) in id order, front
+    to back. Temporary lists: file ids, plus one row per file to group
+    (size, ext, copy, hash), the same rows the rebuild fetches anyway."""
+    if only:  # _only and the hash index are both in hash order: one pass through each
+        return f"SELECT h.file_id FROM _only o CROSS JOIN hashes h ON h.kind = '{kind}' AND h.value = o.v"
+    return (f"SELECT file_id FROM hashes WHERE kind = '{kind}' AND value IN ("
+            f"SELECT value FROM hashes WHERE kind = '{kind}' GROUP BY value HAVING COUNT(*) > 1)")
+
+
 def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: bool = True,
                          only: set[bytes] | None = None) -> dict:
     """Recompute the ``exact`` duplicate groups from stored BLAKE3 hashes.
@@ -973,17 +991,18 @@ def rebuild_exact_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     touched a few files), reading them through the hash index instead of the
     whole index (issue #76).
     """
-    src = ("_only o CROSS JOIN hashes h ON h.kind = 'blake3' AND h.value = o.v CROSS JOIN files f ON f.id = h.file_id"
-           if only is not None else "files f JOIN hashes h ON h.file_id = f.id AND h.kind = 'blake3'")
     if only is not None:
         _fill_only(conn, only)
     rows = conn.execute(
         f"""
-        WITH live AS (
+        WITH cand AS MATERIALIZED ({_hash_files("blake3", only is not None)}),
+        live AS MATERIALIZED (
             SELECT f.id, f.size, f.ext, f.container_id, {PHYS} AS phys, h.value
-            FROM {src}
+            FROM files f
+            JOIN hashes h ON h.file_id = f.id AND h.kind = 'blake3'
             JOIN roots r ON r.id = f.root_id
-            WHERE f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
+            WHERE f.id IN cand
+              AND f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
         ),
         keys AS (
             SELECT size, value FROM live GROUP BY size, value
@@ -1042,18 +1061,19 @@ def rebuild_image_groups(conn: sqlite3.Connection, min_size: int = 1, members: b
     Reclaimable space counts each physical copy once and keeps the largest
     file, which usually carries the most metadata.
     """
-    src = ("_only o CROSS JOIN hashes i ON i.kind = 'img_exact' AND i.value = o.v CROSS JOIN files f ON f.id = i.file_id"
-           if only is not None else "files f JOIN hashes i ON i.file_id = f.id AND i.kind = 'img_exact'")
     if only is not None:
         _fill_only(conn, only)  # ``only``: these image-data hashes (issue #76)
     rows = conn.execute(
         f"""
-        WITH live AS (
+        WITH cand AS MATERIALIZED ({_hash_files("img_exact", only is not None)}),
+        live AS MATERIALIZED (
             SELECT f.id, f.size, f.ext, f.container_id, {PHYS} AS phys, i.value AS img, b.value AS full
-            FROM {src}
+            FROM files f
+            JOIN hashes i ON i.file_id = f.id AND i.kind = 'img_exact'
             JOIN roots r ON r.id = f.root_id
             JOIN hashes b ON b.file_id = f.id AND b.kind = 'blake3'
-            WHERE f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
+            WHERE f.id IN cand
+              AND f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND (:members OR f.container_id = 0)
         ),
         keys AS (SELECT img FROM live GROUP BY img HAVING COUNT(DISTINCT full) > 1)
         SELECT live.* FROM live JOIN keys USING (img) ORDER BY live.img, live.size DESC, live.id
