@@ -367,6 +367,11 @@ class Status:
             self._flushed = len(self._log)
             return out
 
+    def unflush(self, n: int) -> None:
+        """The last ``n`` drained lines were not written after all: drain them again."""
+        with self._lock:
+            self._flushed = max(0, self._flushed - n)
+
 
 def _rate(s: collections.deque, phase: str, files: int, size: int, now: float, paused: bool) -> tuple[float, float]:
     """Files and bytes per second over the last RATE_WINDOW seconds of samples."""
