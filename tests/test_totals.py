@@ -5,6 +5,7 @@ minutes of a job, 19 to 29 minutes each, and never looked finished)."""
 
 import os
 import sqlite3
+import time
 
 from deedoop import db, queries, totals
 from deedoop.benchmark import BenchConfig
@@ -26,6 +27,15 @@ def _run(cfg, job_type: str, params: dict | None = None) -> tuple[str, int]:
         c.close()
     state, error, _ = execute(cfg, BenchConfig(), job, params or {}, Control(), Status())
     assert state == "done", error
+    # Record the end as the worker does. Left queued, the job was run again by the
+    # worker of the next make_client, and a Setup save made while that rerun was
+    # going queued no regroup (it waits for no job): a failure only on slow runners.
+    c = db.connect(cfg.db_path)
+    try:
+        with db.Tx(c):
+            c.execute("UPDATE jobs SET state = ?, finished_at = ? WHERE id = ?", (state, time.time(), jid))
+    finally:
+        c.close()
     return state, jid
 
 
