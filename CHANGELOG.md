@@ -11,6 +11,19 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.45.2] - 2026-12-14
+
+The end of a scan, "Building duplicate groups", reads the index in order instead of one disk seek per file, and the job log keeps being saved while it runs. ([#137](https://github.com/SteveRodrigue/deedoop/pull/137))
+
+"Finding similar photos" no longer runs out of memory on a large photo library: it compares and saves in steps of a fixed size. ([#138](https://github.com/SteveRodrigue/deedoop/pull/138))
+
+### Fixed
+
+- "Building duplicate groups › exact copies" (and then "› photos") could run one database query for 45 minutes or more on a large index on an array disk: it fetched each file one disk seek at a time, in hash order, twice. It now reads only the files that share a hash, once, in order: about 10 times fewer seeks on a 2M-file test index, with the same groups.
+- When the index was busy for longer than a minute, "progress persist failed: database is locked" stopped saving the running job's progress and log lines until it ended. A busy index now only delays them to the next save.
+- "Finding similar photos › comparing" could use several GB of memory on a large library and get the scan killed (exit code -9, about 1.3 million photos on a 12 GB server). One comparison round held arrays as long as every photo times its bucket, and every photo and pair was then held at once as Python objects. The search now works in fixed steps, holds at most about a million pairs, and writes each range of photos' pairs before the next, writing only the pairs that came, went or changed. On a synthetic 1.3-million-photo index the peak fell from 2.3 GB to about 300-400 MB (6.2 GB to under 200 MB for the search alone on more clustered photos), with the same pairs and groups and a little faster.
+- Building the similar-photo groups reads the pairs one at a time instead of holding them all.
+
 ## [0.45.1] - 2026-12-13
 
 A long, quiet step of a scan now says it is still working every 5 minutes, and full hashing finds its files much faster in a rescan. ([#136](https://github.com/SteveRodrigue/deedoop/pull/136))
