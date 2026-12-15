@@ -11,6 +11,16 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.46.0] - 2026-12-15
+
+A much smaller index: on a 2M-file library with big Takeouts, about 5 GB less (12.7 GB to roughly 8 GB). The first start after this update rebuilds the similar-photo pairs once, which can take an hour or two on an array disk; the waiting page shows how far it is, and a restart carries on where it stopped. ([#141](https://github.com/SteveRodrigue/deedoop/pull/141))
+
+### Changed
+
+- Similar-photo pairs with a file inside an archive (they only feed the archive coverage) no longer carry Review's sort keys, and Review's sort orders index only the pairs it shows. These keys were 7.3 GB of a 12.7 GB index.
+- Files inside archives keep only their full hash. Their quick hash was never read.
+- The space the old pairs took is given back to the disk a little at a time while nothing runs.
+
 ## [0.45.3] - 2026-12-15
 
 "Finding similar photos" saves its pairs with fewer scattered writes, and its progress no longer shows 99.9% "finishing" while it is still saving. ([#140](https://github.com/SteveRodrigue/deedoop/pull/140))
