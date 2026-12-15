@@ -52,7 +52,7 @@
     {% elif pv.unit == "steps" %}
       {% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ pv.pct }}%{% if pv.elapsed %} · for {{ pv.elapsed }}{% endif %}
     {% else %}
-      {{ pv.pct }}% · {{ "{:,}".format(pv.done) }} of {{ "{:,}".format(pv.todo) }} files
+      {{ pv.pct }}% · {{ "{:,}".format(pv.done) }} of {{ "{:,}".format(pv.todo) }} {{ pv.unit or "files" }}
     {% endif %}
     {% if pv.unit == "bytes" and pv.rate_bytes >= 1024 %}· <span class="rate">{{ pv.rate_bytes | bytes }}/s</span>
     {% elif pv.rate_files >= 1 %}· <span class="rate">{{ "{:,}".format(pv.rate_files | round | int) }} files/s</span>{% endif %}
@@ -60,6 +60,7 @@
     {% elif pv.walk and not pv.todo %}<span class="muted">· first scan, so no total to count down from yet</span>{% endif %}
     {% if pv.last_took %}<span class="muted">· last scan: {{ pv.last_took }}</span>{% endif %}
     <span class="muted">this phase</span>
+    {% if live.current and pv.unit not in ("files", "bytes") %}<br><span class="muted">{{ live.current }}</span>{% endif %}
   </p>
   {% elif live.disks and pv.elapsed %}
   {# A phase with nothing to count, such as building the groups: a clock that moves, so it never looks stuck. #}

@@ -169,13 +169,30 @@ def test_rebuild_in_ranges_leaves_what_a_full_rebuild_would(tmp_path, monkeypatc
     monkeypatch.setattr(similar, "PASS_PAIRS", 300)
     monkeypatch.setattr(similar, "_WRITE_BATCH", 37)
     monkeypatch.setattr(similar, "_LOAD_BATCH", 50)
-    seen = []
-    n = similar.rebuild_pairs(c, progress=lambda **kw: seen.append(kw))
+    seen, lines = [], []
+    monkeypatch.setattr(similar, "RANGE_LOG_SECONDS", 0)
+    n = similar.rebuild_pairs(c, progress=lambda **kw: seen.append(kw), log=lambda lv, m: lines.append(m))
     want = _expected(c)
     assert len(want) > 1000 and _table(c) == want and n == len(want)
     todo = next(kw["todo"] for kw in seen if kw.get("unit") == "photos")
-    assert todo > 1000 and [kw["done"] for kw in seen if "done" in kw][-1] == todo  # counted in photos
+    dones = [kw["done"] for kw in seen if "done" in kw]
+    assert todo > 1000 and dones[-1] == todo  # counted in photos
+    assert dones.count(todo) == 1 and dones == sorted(dones)  # the end only once all is saved; never backwards
+    currents = [kw["current"] for kw in seen if kw.get("current")]
+    assert any(t.startswith("comparing photos 1 to") for t in currents)
+    assert any(t.startswith("saving the pairs of photos") and "pairs" in t.split(":")[-1] for t in currents)
     assert c.execute("SELECT COUNT(*) FROM similar_pairs WHERE sort_size IS NULL").fetchone()[0] == 0
+    assert len(lines) > 3 and "compared in" in lines[0] and "writing to disk" in lines[0]  # one per range
+    assert lines[-1].startswith(f"Finding similar photos: {n:,} pairs among") and f"{n:,} added, 0 removed" in lines[-1]
+
+    # the sort keys written with each pair are the ones the old second pass filled in
+    with_keys = {tuple(r) for r in c.execute("SELECT a, b, sort_size, sort_name, sort_folder, sort_date FROM similar_pairs")}
+    with db.Tx(c):
+        c.execute("UPDATE similar_pairs SET sort_size = NULL, sort_name = NULL, sort_folder = NULL, sort_date = NULL")
+        from deedoop import review_sort
+        review_sort.fill(c, "similar_pairs")
+    assert {tuple(r) for r in c.execute("SELECT a, b, sort_size, sort_name, sort_folder, sort_date "
+                                        "FROM similar_pairs")} == with_keys
 
     # stale rows anywhere (before the first id, between ranges, after the last) go;
     # photos that changed, went or came are reflected; rows already right are left alone
@@ -210,3 +227,37 @@ def test_the_range_read_walks_the_primary_key(tmp_path):
         "EXPLAIN QUERY PLAN SELECT a, b, pdist, ddist FROM similar_pairs WHERE (a, b) > (?, ?) AND a < ? "
         "ORDER BY a, b LIMIT 10", (0, 0, 9)))
     assert "SEARCH similar_pairs USING PRIMARY KEY" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_the_scan_page_counts_photos_and_says_what_the_range_is_doing(unraid):
+    """Scan #30 showed "1,263,678 of 1,263,678 files · finishing" for hours while
+    the pairs were still being saved: the count is in photos, and the line under
+    it says what is going on."""
+    from fastapi.testclient import TestClient
+
+    from deedoop.web.app import create_app
+    from deedoop.worker import Worker
+    from tests.conftest import ensure_admin, sign_in
+
+    ensure_admin(unraid)
+    w = Worker(unraid)
+    c = db.connect(unraid.db_path)
+    try:
+        jid = db.enqueue_job(c, "scan")
+        c.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (jid,))
+    finally:
+        c.close()
+    w.current_job = jid
+    w.status.reset(job=jid, type="scan", phase="starting")
+    w.status.set(plan=["walk", "similar"])
+    w.status.disk("disk1", state="finished")
+    w.status.set(phase="similar")
+    w.status.set(step="comparing 1,263,678 photos", unit="photos", done=738_532, todo=1_263_678,
+                 current="saving the pairs of photos 738,533 to 1,107,798: 120,000 of 183,997 pairs")
+    with TestClient(create_app(unraid, worker=w, start_worker=False)) as cl:
+        sign_in(cl, unraid)
+        html = cl.get("/").text
+    assert "738,532 of 1,263,678 photos" in html and "of 1,263,678 files" not in html
+    assert "saving the pairs of photos 738,533 to 1,107,798: 120,000 of 183,997 pairs" in html
+    w.status.set(phase="media_pairs")
+    assert w.status.snapshot()["current"] == ""  # a new phase starts without the last one's line
