@@ -97,6 +97,8 @@ def test_every_order_reads_an_index(conn, table, alias):
             continue
         index, by = chosen
         sql = mod.PAIRS_WITH_DECISION.replace(f"FROM {table} {alias}", f"FROM {table} {alias} INDEXED BY {index}")
+        if mod is similar:  # as similar.queue: its sort indexes hold the keyed pairs only
+            sql += f" AND {alias}.{review_sort.KEYED}"
         plan = " | ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql} AND rv.decision IS NULL ORDER BY {by} LIMIT 2",
                                                      {"t": 8} if mod is similar else ()))
         assert f"USING INDEX {index}" in plan and "TEMP B-TREE" not in plan, (sort, plan)

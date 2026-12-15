@@ -149,6 +149,101 @@ def _move_fingerprints(conn: sqlite3.Connection, log: logging.Logger) -> None:
         _report(log, upto - first, end - first, last)
 
 
+LEAN_PAIRS_TABLE = """
+    CREATE TABLE IF NOT EXISTS similar_pairs_lean (
+        a            INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        b            INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        pdist        INTEGER NOT NULL,          -- pHash Hamming distance
+        ddist        INTEGER NOT NULL,          -- dHash Hamming distance
+        sort_size    INTEGER,                   -- Review sort keys (review_sort.py):
+        sort_name    TEXT,                      -- only on pairs of two loose photos,
+        sort_folder  TEXT,                      -- the ones Review shows
+        sort_date    TEXT,
+        PRIMARY KEY (a, b)
+    ) WITHOUT ROWID
+"""
+LEAN_PAIRS_BATCH_IDS = 20000
+
+
+def _lean_pairs_setup(conn: sqlite3.Connection) -> None:
+    """The new table, unless a restart comes after the old one was replaced
+    (its index similar_pairs_b went with it)."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_b'").fetchone():
+        conn.execute(LEAN_PAIRS_TABLE)
+
+
+def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
+    """Copy the similar-photo pairs to a table where only the pairs Review shows
+    (two loose photos) keep their sort keys, then replace the old table and its
+    six indexes and build the indexes again, the sort ones over keyed pairs only.
+
+    The copy goes in key order, a range of ``a`` per transaction, so it reads
+    the old table front to back and appends to the new one; a restart carries
+    on after the last ``a`` copied. Which files are loose comes from a bitmap
+    of the archive members' ids (one byte per file id: 10 MB for 10M files),
+    read once from the members-only index. Foreign keys are off meanwhile: the
+    pairs are copied as they are, without looking up both files of each.
+    The indexes are sorted in temporary files next to the index (never in
+    memory, safe-first rule), as the one full compaction does (compact.py)."""
+    import numpy as np
+
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone():
+            top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM files").fetchone()[0]
+            member = np.zeros(top + 1, dtype=bool)
+            cur = conn.execute("SELECT id FROM files WHERE container_id != 0")
+            while rows := cur.fetchmany(100_000):
+                member[np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))] = True
+            conn.create_function("deedoop_loose", 1, lambda i: int(i is not None and (i > top or not member[i])),
+                                 deterministic=True)
+            start = conn.execute("SELECT COALESCE(MAX(a), -1) FROM similar_pairs_lean").fetchone()[0]
+            end = conn.execute("SELECT COALESCE(MAX(a), -1) FROM similar_pairs").fetchone()[0]
+            first = start
+            PROGRESS.unit = "photo ids"
+            copy = """INSERT INTO similar_pairs_lean(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date)
+                      SELECT a, b, pdist, ddist, CASE WHEN k THEN sort_size END, CASE WHEN k THEN sort_name END,
+                             CASE WHEN k THEN sort_folder END, CASE WHEN k THEN sort_date END
+                      FROM (SELECT *, deedoop_loose(a) AND deedoop_loose(b) AS k FROM similar_pairs
+                            WHERE a > ? AND a <= ? ORDER BY a, b)"""
+            last = [-1]
+            for after, upto in _batch_ranges(start, end, LEAN_PAIRS_BATCH_IDS):
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(copy, (after, upto))
+                conn.execute("COMMIT")
+                _report(log, upto - first, end - first, last)
+                shrink_wal(conn, wait_ms=0, truncate=False)
+            PROGRESS.done, PROGRESS.total = 0, 0
+            PROGRESS.label = "Giving the old pairs table's space back"
+            if PROGRESS.active:
+                log.warning("%s", PROGRESS.label)
+            with heartbeat.ticking(log, PROGRESS.label):
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP TABLE similar_pairs")  # with its six indexes
+                conn.execute("ALTER TABLE similar_pairs_lean RENAME TO similar_pairs")
+                conn.execute("COMMIT")
+            shrink_wal(conn, wait_ms=1000)
+        PROGRESS.label = "Building the pairs' indexes again"
+        if PROGRESS.active:
+            log.warning("%s", PROGRESS.label)
+        tmp = str(Path(_index_path(conn)).parent.resolve()).replace("'", "''")
+        conn.execute(f"PRAGMA temp_store_directory = '{tmp}'")  # SC5: our own path, quotes doubled
+        conn.execute("PRAGMA temp_store=FILE")
+        try:
+            stmts = _split("CREATE INDEX IF NOT EXISTS similar_pairs_b ON similar_pairs(b);\n"
+                           "CREATE INDEX IF NOT EXISTS similar_pairs_dist ON similar_pairs(pdist, ddist, a, b);\n"
+                           + review_sort.index_sql("similar_pairs", keyed_only=True))
+            for stmt in stmts:  # one index per transaction: a restart keeps those built
+                with heartbeat.ticking(log, PROGRESS.label):
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(stmt)
+                    conn.execute("COMMIT")
+        finally:
+            conn.execute("PRAGMA temp_store=MEMORY")
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def free_space_needed(path: Path | str) -> int:
     """Bytes the fingerprint move needs free next to the index: the rebuilt
     hashes_kind_value index (a fifth of the file at most, once the fingerprints
@@ -179,7 +274,7 @@ def _check_free_space(path: Path | str, log: logging.Logger) -> None:
 
 
 def _run_batched(conn: sqlite3.Connection, path: Path | str, m: Batched, version: int, log: logging.Logger) -> None:
-    if m.name == "fingerprints" and PROGRESS.active:
+    if m.name in ("fingerprints", "lean_pairs") and PROGRESS.active:
         _check_free_space(path, log)
     conn.execute("BEGIN IMMEDIATE")
     if isinstance(m.setup, str):
@@ -800,6 +895,17 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX IF NOT EXISTS files_seen ON files(last_seen_run);
     CREATE INDEX IF NOT EXISTS files_error ON files(id) WHERE error IS NOT NULL;
     """,
+    # A smaller index (Steve, 2026-12-15: 12.7 GB, 7.3 GB of it similar-photo
+    # pairs). Only the pairs Review shows, two loose photos, keep their sort
+    # keys; the ~80% with an archive member (kept for the archive coverage)
+    # lose them, and the sort indexes hold the shown pairs only. The pairs are
+    # copied to a new table in key order and the old one is dropped: the freed
+    # pages go back to the disk while nothing runs (compact.py). Cost once on
+    # Steve's index (18M pairs, array disk): read 2.7 GB and write ~1 GB to
+    # copy, read the 7.3 GB of the old table and indexes to free them, sort and
+    # write ~1 GB of indexes; RAM: the upgrade cache (256 MB) and a 10 MB
+    # bitmap; disk: ~2 GB more until the old table is gone. About 1 to 2 hours.
+    Batched("lean_pairs", "Making the similar-photo pairs smaller", _lean_pairs_setup, _lean_pairs, ""),
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).

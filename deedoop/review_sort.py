@@ -11,6 +11,12 @@ by the migration), with one index per order:
 - ``sort_date``: the left file's date taken (photos) or modified (all files).
 
 The keys describe the files as of the last scan, like the pairs themselves.
+
+Only pairs that Review can show carry keys. A similar-photo pair with a file
+inside an archive only feeds the archive coverage report: its keys stay NULL,
+and the photo pairs' sort indexes hold only keyed pairs (``KEYED``). Keys on
+every pair made the pairs 7.3 GB of Steve's 12.7 GB index (2026-12-15): about
+18M pairs, 3.75M of them shown, each with its name and folder three times.
 """
 
 from __future__ import annotations
@@ -58,16 +64,24 @@ def order(sort: str, table: str, alias: str) -> tuple[str, str] | None:
     return f"{table}_{suffix}", by.format(p=alias)
 
 
-def index_sql(table: str) -> str:
-    return (f"CREATE INDEX IF NOT EXISTS {table}_size ON {table}(sort_size DESC, a, b);\n"
-            f"CREATE INDEX IF NOT EXISTS {table}_name ON {table}(sort_name COLLATE NOCASE, a, b);\n"
+# The condition of the photo pairs' sort indexes. A query that reads one says it
+# too (``similar.queue``), or SQLite may not use the index.
+KEYED = "sort_size IS NOT NULL"
+
+
+def index_sql(table: str, keyed_only: bool = False) -> str:
+    """The sort indexes of a pair table; ``keyed_only``: of its keyed pairs only."""
+    where = f" WHERE {KEYED}" if keyed_only else ""
+    return (f"CREATE INDEX IF NOT EXISTS {table}_size ON {table}(sort_size DESC, a, b){where};\n"
+            f"CREATE INDEX IF NOT EXISTS {table}_name ON {table}(sort_name COLLATE NOCASE, a, b){where};\n"
             f"CREATE INDEX IF NOT EXISTS {table}_folder ON {table}"
-            f"(sort_folder COLLATE NOCASE, sort_name COLLATE NOCASE, a, b);\n"
-            f"CREATE INDEX IF NOT EXISTS {table}_date ON {table}(sort_date DESC, a, b);\n")
+            f"(sort_folder COLLATE NOCASE, sort_name COLLATE NOCASE, a, b){where};\n"
+            f"CREATE INDEX IF NOT EXISTS {table}_date ON {table}(sort_date DESC, a, b){where};\n")
 
 
 # One pass over the pairs, filling every key. Photos sort by date taken when
-# the camera recorded one, else by the file's date.
+# the camera recorded one, else by the file's date. Only pairs of two loose
+# photos, the ones Review shows (similar.PAIRS_WITH_DECISION).
 FILL_SIMILAR = """
     UPDATE similar_pairs SET
         sort_size = MAX(fa.size, fb.size),
@@ -76,7 +90,7 @@ FILL_SIMILAR = """
         sort_date = COALESCE(ma.taken_at, datetime(fa.mtime_ns / 1000000000, 'unixepoch'))
     FROM files fa JOIN roots r ON r.id = fa.root_id
     LEFT JOIN media ma ON ma.file_id = fa.id, files fb
-    WHERE fa.id = similar_pairs.a AND fb.id = similar_pairs.b
+    WHERE fa.id = similar_pairs.a AND fb.id = similar_pairs.b AND fa.container_id = 0 AND fb.container_id = 0
 """
 
 FILL_MEDIA = """

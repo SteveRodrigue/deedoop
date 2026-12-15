@@ -134,6 +134,18 @@ def test_archives_are_indexed_in_place(unraid, conn, takeout):
         "laptop.tar.gz", "takeout-20240301T101010Z-001.zip", "takeout-20240301T101010Z-002.zip"]
 
 
+def test_members_keep_their_full_hash_only(unraid, conn, takeout):
+    """A member is read whole, so its BLAKE3 is all that finds its copies: no
+    quick hash (partial) is kept for it (8M rows nothing read, on Steve's index)."""
+    scan(unraid)
+    kinds = {r[0] for r in conn.execute(
+        "SELECT DISTINCT h.kind FROM files f JOIN hashes h ON h.file_id = f.id WHERE f.container_id != 0")}
+    assert "blake3" in kinds and "partial" not in kinds
+    # files on disk still get one where they share a size with another copy
+    assert conn.execute("SELECT 1 FROM files f JOIN hashes h ON h.file_id = f.id AND h.kind = 'partial' "
+                        "WHERE f.container_id = 0 LIMIT 1").fetchone()
+
+
 def test_members_join_duplicate_groups_without_inflating_waste(unraid, conn, takeout):
     scan(unraid)
     rows = conn.execute(

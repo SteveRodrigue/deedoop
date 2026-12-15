@@ -171,9 +171,12 @@ def test_review_pages(unraid, conn, photos):
     from tests.test_web import make_client
 
     scan(unraid)
-    # the scan fills every pair's sort keys (review_sort.py)
-    assert not conn.execute("SELECT 1 FROM similar_pairs WHERE sort_size IS NULL OR sort_name IS NULL "
-                            "OR sort_folder IS NULL OR sort_date IS NULL").fetchone()
+    # the scan fills the sort keys of every pair Review shows (review_sort.py), and only theirs
+    assert not conn.execute("SELECT 1 FROM similar_pairs sp JOIN files fa ON fa.id = sp.a JOIN files fb ON fb.id = sp.b "
+                            "WHERE fa.container_id = 0 AND fb.container_id = 0 AND (sort_size IS NULL "
+                            "OR sort_name IS NULL OR sort_folder IS NULL OR sort_date IS NULL)").fetchone()
+    assert not conn.execute("SELECT 1 FROM similar_pairs sp JOIN files fa ON fa.id = sp.a JOIN files fb ON fb.id = sp.b "
+                            "WHERE (fa.container_id != 0 OR fb.container_id != 0) AND sort_size IS NOT NULL").fetchone()
     with make_client(unraid) as client:
         r = client.get("/review")
         assert r.status_code == 200 and "suggested keeper" in r.text and "Keep left" in r.text

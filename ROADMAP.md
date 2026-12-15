@@ -6,7 +6,19 @@ can change after testing on a real array. What has shipped is in
 
 ## Next
 
-- Nothing planned right now. Ideas from testing on a real array land here.
+- **A smaller index, part 2** (Steve's 12.7 GB index, December 2026; part 1
+  trimmed the similar-photo pairs). Left, by size on that index:
+  - Millions of similar-photo pairs: a group of look-alike shots pairs every
+    photo with every other (3.75M pairs to review). Keeping each photo's few
+    closest matches would cap both the queue and the space. Changes how Review
+    works: Steve's call.
+  - Folder names are stored twice per file (the files table and its path
+    index, ~2 GB): a table of folders would keep each once, but its upgrade
+    rewrites every file row.
+  - The quick hashes already saved for files inside archives (~0.5 GB, no
+    longer written) and the photos' pHash/dHash, which sit in the hash lookup
+    index that never reads them (~0.4 GB): removing either in place scatters
+    small writes over the array, so it needs a cheap way first.
 
 ## Later
 
