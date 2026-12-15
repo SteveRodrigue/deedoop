@@ -146,6 +146,8 @@ CHUNK = 1 << 18
 # Pairs held before they are written: the photos compared in one pass are cut
 # short when their pairs pass this, and the rest wait for the next pass.
 PASS_PAIRS = 1 << 20
+# A range of photos that took this long gets a line in the job log.
+RANGE_LOG_SECONDS = 60
 
 
 class PairFinder:
@@ -184,6 +186,7 @@ class PairFinder:
             self.count.append(count)
             self.open.append(~full)
         self.rounds = _PARTS * len(self.masks)
+        self.hi_now = 0  # the end of the range being compared (it can be cut short)
 
     def _first_part(self, part: int, qi: np.ndarray, qj: np.ndarray) -> np.ndarray:
         """True where no earlier part already found the pair (i, j)."""
@@ -205,6 +208,7 @@ class PairFinder:
         found_i: list[np.ndarray] = []
         found_j: list[np.ndarray] = []
         held, done = 0, 0
+        self.hi_now = hi
         h = self.hashes
         for part in range(_PARTS):
             seg, order, start, count = self.seg[part], self.order[part], self.start[part], self.count[part]
@@ -247,7 +251,7 @@ class PairFinder:
                             held += len(qi)
                     a = b
                     if budget is not None and held > budget:
-                        hi = self._shrink(found_i, found_j, lo, hi)
+                        hi = self.hi_now = self._shrink(found_i, found_j, lo, hi)
                         held = sum(len(x) for x in found_i)
                         if b >= hi - lo:
                             break
@@ -293,14 +297,14 @@ _WRITE_BATCH = 10_000
 
 def _load(conn: sqlite3.Connection) -> dict[str, np.ndarray]:
     """The photos' fingerprints as flat arrays sorted by file id, read in
-    batches: ~50 bytes per photo (65 MB for 1.3M photos), never one Python
+    batches: ~65 bytes per photo (80 MB for 1.3M photos), never one Python
     object per row. ``ident`` keeps the first 8 bytes of the image-data (or
     content) hash, enough to tell two copies of the same data apart from two
     different photos; 0 means none."""
-    cols = {k: array("q") for k in ("id", "dev", "ino", "loose", "ident")}
+    cols = {k: array("q") for k in ("id", "dev", "ino", "loose", "ident", "size")}
     ph, dh = array("Q"), array("Q")
     cur = conn.execute(
-        """SELECT f.id, f.container_id, f.dev, f.inode, p.value AS ph, d.value AS dh,
+        """SELECT f.id, f.container_id, f.dev, f.inode, f.size, p.value AS ph, d.value AS dh,
                   COALESCE(ie.value, b3.value) AS ident
            FROM files f JOIN roots r ON r.id = f.root_id
            JOIN hashes p ON p.file_id = f.id AND p.kind = 'phash'
@@ -309,7 +313,7 @@ def _load(conn: sqlite3.Connection) -> dict[str, np.ndarray]:
            LEFT JOIN hashes b3 ON b3.file_id = f.id AND b3.kind = 'blake3'
            WHERE f.state = 'present' AND r.enabled = 1""")
     while rows := cur.fetchmany(_LOAD_BATCH):
-        for fid, cont, dev, ino, p, d, ident in rows:
+        for fid, cont, dev, ino, size, p, d, ident in rows:
             v = int.from_bytes(p, "big")
             if not _MIN_BITS <= v.bit_count() <= _MAX_BITS:
                 continue
@@ -320,6 +324,7 @@ def _load(conn: sqlite3.Connection) -> dict[str, np.ndarray]:
             cols["dev"].append(int(dev or 0) if loose else -1)
             cols["ino"].append(int(ino or 0) if loose else fid)
             cols["ident"].append(int.from_bytes(bytes(ident[:8]), "big", signed=True) if ident else 0)
+            cols["size"].append(int(size or 0))
             ph.append(v)
             dh.append(int.from_bytes(d, "big"))
     out = {k: np.frombuffer(v, dtype=np.int64) for k, v in cols.items()}
@@ -346,7 +351,8 @@ def _accept(p: dict[str, np.ndarray]) -> Callable[[np.ndarray, np.ndarray], np.n
     return accept
 
 
-def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None = None) -> int:
+def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None = None,
+                  log: Callable[[str, str], None] | None = None) -> int:
     """Recompute ``similar_pairs`` from the stored perceptual hashes.
 
     Pairs between two loose photos go to the review queue; pairs between a
@@ -362,67 +368,124 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
     id order; each range's pairs are merged with the stored ones for those ids
     and only the difference is written, one transaction per range.
     """
+    from .control import fmt_seconds
+
     say = progress or (lambda **kw: None)
+    note = log or (lambda level, msg: None)
     say(step="loading the photos' fingerprints")
     p = _load(conn)
     n = len(p["id"])
-    say(step=f"comparing {n:,} photos", unit="photos", done=0, todo=n)
+    # ``done`` counts the photos whose pairs are compared and saved, so it only
+    # reaches the end when nothing is left (scan #30: it showed 99.9%,
+    # "finishing", for hours while the pairs were still being saved).
+    # ``current`` says what the range is doing, so it is never silent.
+    say(step=f"comparing {n:,} photos", unit="photos", done=0, todo=n, current="")
     finder = PairFinder(p["ph"]) if n >= 2 else None
     accept = _accept(p)
-    ids, dh = p["id"], p["dh"]
+    ids, dh, size = p["id"], p["dh"], p["size"]
     total, lo, step, first = 0, 0, n, True
+    began, written = time.monotonic(), [0, 0, 0]
     while finder is not None and lo < n:
-        start = lo
+        start, t0 = lo, time.monotonic()
 
-        def tick(done: int, todo: int, start: int = start, width: int = min(step, n - start)) -> None:
-            say(done=start + width * done // todo)
+        def tick(done: int, todo: int, start: int = start) -> None:
+            say(current=f"comparing photos {start + 1:,} to {finder.hi_now:,}: round {done} of {todo}")
         hi, pi, pj, pd = finder.run(lo, min(n, lo + step), accept, PASS_PAIRS, on_round=tick)
+        t1 = time.monotonic()
         a_from = None if first else int(ids[lo])
         a_to = None if hi >= n else int(ids[hi])
         a, b = ids[pi], ids[pj]
         dd = _popcount64(dh[pi] ^ dh[pj])
+        sz = np.maximum(size[pi], size[pj])
         del pi, pj
+        label = f"saving the pairs of photos {start + 1:,} to {hi:,}"
+        found = len(a)
+        say(current=label)
+
+        def saved(k: int, label: str = label, found: int = found) -> None:
+            say(current=f"{label}: {k:,} of {found:,} pairs")
         with db.Tx(conn):  # this range's pairs that came or went, nothing else
-            _write_range(conn, a, b, pd, dd, a_from, a_to)
+            t2 = time.monotonic()
+            adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, a_from, a_to, on_batch=saved)
+            t3 = time.monotonic()
+        t4 = time.monotonic()
+        written = [written[0] + adds, written[1] + dels, written[2] + upds]
+        if t4 - t0 >= RANGE_LOG_SECONDS or (first and hi >= n):
+            # where the time goes, for a slow disk (scan #30: hours with no way to tell)
+            note("info", f"Finding similar photos: photos {start + 1:,} to {hi:,} compared in {fmt_seconds(t1 - t0)}, "
+                         f"{found:,} pairs; saved in {fmt_seconds(t4 - t1)} ({fmt_seconds(t2 - t1)} waiting for the "
+                         f"index, {fmt_seconds(t4 - t3)} writing to disk): {adds:,} added, {dels:,} removed, "
+                         f"{upds:,} changed")
         total += len(a)
         if hi < min(n, lo + step):
             step = hi - lo  # cut short: smaller ranges from here
         elif len(a) < PASS_PAIRS // 4:
             step *= 2
         lo, first = hi, False
-        say(done=lo)
+        say(done=lo if lo < n else n - 1)  # the last one is counted once the work below is done too
     if finder is None:
         with db.Tx(conn):
-            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 4, None, None)
-    with db.Tx(conn):
+            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 5, None, None)
+    with db.Tx(conn):  # pairs saved before 2026-12-15 without their sort keys (the keys now come with each pair)
         review_sort.fill(conn, "similar_pairs", new_only=True)
+    say(done=n, current="")
+    if finder is not None:
+        note("info", f"Finding similar photos: {total:,} pairs among {n:,} photos in "
+                     f"{fmt_seconds(time.monotonic() - began)}; {written[0]:,} added, {written[1]:,} removed, "
+                     f"{written[2]:,} changed")
     return total
 
 
+# The Review queue's sort keys of a new pair (review_sort.FILL_SIMILAR), written
+# with the pair: filling them afterwards rewrote every new row and four indexes
+# a second time, scattered over an array disk (scan #30, 2026-12-15).
+_INSERT = """
+    INSERT INTO similar_pairs(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date)
+    SELECT :a, :b, :pd, :dd, :sz, fa.name, r.user_path || '/' || fa.dir,
+           COALESCE(ma.taken_at, datetime(fa.mtime_ns / 1000000000, 'unixepoch'))
+    FROM files fa JOIN roots r ON r.id = fa.root_id LEFT JOIN media ma ON ma.file_id = fa.id
+    WHERE fa.id = :a
+"""
+
+
 def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.ndarray, dd: np.ndarray,
-                 a_from: int | None, a_to: int | None) -> None:
+                 sz: np.ndarray, a_from: int | None, a_to: int | None,
+                 on_batch: Callable[[int], None] | None = None) -> tuple[int, int, int]:
     """Make the stored pairs with ``a_from <= a < a_to`` (None: no bound) be
     exactly these, sorted by (a, b), writing only the difference (frugal rule).
     The stored rows are read a page at a time in key order; every write lands
-    behind the page just read, so the next page never sees it."""
+    behind the page just read, so the next page never sees it. Returns the
+    rows (added, removed, changed)."""
+    used = 0  # pairs passed through so far, for on_batch
+
     def want():
+        nonlocal used
         for s in range(0, len(a), _WRITE_BATCH):
             yield from zip(a[s:s + _WRITE_BATCH].tolist(), b[s:s + _WRITE_BATCH].tolist(),
-                           pd[s:s + _WRITE_BATCH].tolist(), dd[s:s + _WRITE_BATCH].tolist(), strict=True)
+                           pd[s:s + _WRITE_BATCH].tolist(), dd[s:s + _WRITE_BATCH].tolist(),
+                           sz[s:s + _WRITE_BATCH].tolist(), strict=True)
+            used = min(len(a), s + _WRITE_BATCH)
     wants = want()
     w = next(wants, None)
     adds: list[tuple] = []
     dels: list[tuple] = []
     upds: list[tuple] = []
 
+    counts = [0, 0, 0]
+
     def flush() -> None:
+        counts[0] += len(adds)
+        counts[1] += len(dels)
+        counts[2] += len(upds)
         if dels:
             conn.executemany("DELETE FROM similar_pairs WHERE a = ? AND b = ?", dels)
         if upds:
             conn.executemany("UPDATE similar_pairs SET pdist = ?, ddist = ? WHERE a = ? AND b = ?", upds)
         if adds:
-            conn.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, ?, ?)", adds)
+            conn.executemany(_INSERT, [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3], "sz": r[4]} for r in adds])
         adds.clear(), dels.clear(), upds.clear()
+        if on_batch is not None:
+            on_batch(used)
 
     upper = "" if a_to is None else " AND a < :to"
     after = (-(2**63), -(2**63)) if a_from is None else (a_from, -(2**63))
@@ -439,7 +502,7 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
                     flush()  # these sort before ``have``: behind the next page too
                 w = next(wants, None)
             if w is not None and w[:2] == have:
-                if w[2:] != (row[2], row[3]):
+                if w[2:4] != (row[2], row[3]):
                     upds.append((w[2], w[3], *have))
                 w = next(wants, None)
             else:
@@ -455,6 +518,7 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
             flush()
         w = next(wants, None)
     flush()
+    return counts[0], counts[1], counts[2]
 
 
 # -- decisions and groups --------------------------------------------------------------

@@ -669,7 +669,7 @@ def photo_group(scan: Scan) -> dict:
         if scan.pairs:
             st = scan.ctx.status
             st.set(phase="similar")
-            summary["similar_pairs"] = rebuild_pairs(conn, progress=lambda **kw: st.set(**kw))
+            summary["similar_pairs"] = rebuild_pairs(conn, progress=lambda **kw: st.set(**kw), log=st.log)
         sim = rebuild_similar_groups(conn, similar_threshold(settings))
         summary.update({"similar_groups": sim["groups"], "similar_wasted": sim["wasted"]})
     else:

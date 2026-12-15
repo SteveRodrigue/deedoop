@@ -158,7 +158,7 @@ class Status:
                     for k in ("todo_files", "todo_bytes", "done_files", "done_bytes"):
                         d.pop(k, None)
                 # nor its step and count (a phase run for the whole scan, such as finding similar photos)
-                kw = {"step": "", "todo": 0, "done": 0, "unit": "", **kw}
+                kw = {"step": "", "todo": 0, "done": 0, "unit": "", "current": "", **kw}
             self._data.update(kw)
 
     def _step(self, now: float, new: str) -> None:
