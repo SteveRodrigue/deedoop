@@ -28,10 +28,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import blake3
-import xxhash
 
 from . import pace
-from .hashing import EDGE, SMALL, Expected, FileChanged, _drop_cache, _open
+from .hashing import Expected, FileChanged, _drop_cache, _open
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, image_hash_for
 from .limits import MAX_DEPTH, ArchiveTooLarge, Budget
 from .metadata import Media, camera_name, normalise_date
@@ -76,36 +75,18 @@ class Sink:
     def __init__(self, keep_limit: int = 0):
         self.b3 = blake3.blake3()
         self.n = 0
-        self.head = bytearray()
-        self.tail = b""
-        self.small = bytearray()
         self.keep_limit = keep_limit
         self.buf: bytearray | None = bytearray() if keep_limit else None
 
     def write(self, b: bytes) -> int:
         self.b3.update(b)
         self.n += len(b)
-        if len(self.head) < EDGE:
-            self.head += b[: EDGE - len(self.head)]
-        self.tail = b[-EDGE:] if len(b) >= EDGE else (self.tail + b)[-EDGE:]
-        if self.n <= SMALL:
-            self.small += b
         if self.buf is not None:
             if len(self.buf) + len(b) > self.keep_limit:
                 self.buf = None
             else:
                 self.buf += b
         return len(b)
-
-    def partial(self) -> bytes:
-        h = xxhash.xxh3_128()
-        h.update(self.n.to_bytes(8, "little"))
-        if self.n <= SMALL:
-            h.update(bytes(self.small))
-        else:
-            h.update(bytes(self.head))
-            h.update(self.tail)
-        return h.digest()
 
 
 @dataclass
@@ -162,8 +143,11 @@ def _keep_limit(name: str, size: int, depth: int) -> int:
 
 def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None = None) -> Member:
     m.size = sink.n
+    # Only the full BLAKE3: a member is read whole anyway, and the quick hash
+    # (partial) only picks the files on disk worth reading in full. Kept for
+    # every member it was 8M rows, stored twice, that nothing read (0.53 GB of
+    # Steve's 12.8 GB index, 2026-12-15).
     m.hashes["blake3"] = sink.b3.digest()
-    m.hashes["partial"] = sink.partial()
     data = bytes(sink.buf) if sink.buf is not None else None
     sink.buf = None  # one copy in memory, not two, while it is read (issue #86)
     ext = ext_of(m.name)
