@@ -397,6 +397,7 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
         a, b = ids[pi], ids[pj]
         dd = _popcount64(dh[pi] ^ dh[pj])
         sz = np.maximum(size[pi], size[pj])
+        shown = p["loose"][pi] & p["loose"][pj]  # pairs Review shows get sort keys
         del pi, pj
         label = f"saving the pairs of photos {start + 1:,} to {hi:,}"
         found = len(a)
@@ -406,7 +407,7 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
             say(current=f"{label}: {k:,} of {found:,} pairs")
         with db.Tx(conn):  # this range's pairs that came or went, nothing else
             t2 = time.monotonic()
-            adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, a_from, a_to, on_batch=saved)
+            adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, shown, a_from, a_to, on_batch=saved)
             t3 = time.monotonic()
         t4 = time.monotonic()
         written = [written[0] + adds, written[1] + dels, written[2] + upds]
@@ -425,9 +426,7 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
         say(done=lo if lo < n else n - 1)  # the last one is counted once the work below is done too
     if finder is None:
         with db.Tx(conn):
-            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 5, None, None)
-    with db.Tx(conn):  # pairs saved before 2026-12-15 without their sort keys (the keys now come with each pair)
-        review_sort.fill(conn, "similar_pairs", new_only=True)
+            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 5, np.empty(0, dtype=bool), None, None)
     say(done=n, current="")
     if finder is not None:
         note("info", f"Finding similar photos: {total:,} pairs among {n:,} photos in "
@@ -438,7 +437,10 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
 
 # The Review queue's sort keys of a new pair (review_sort.FILL_SIMILAR), written
 # with the pair: filling them afterwards rewrote every new row and four indexes
-# a second time, scattered over an array disk (scan #30, 2026-12-15).
+# a second time, scattered over an array disk (scan #30, 2026-12-15). Only a
+# pair of two loose photos has them: one with an archive member is not shown
+# in Review and is saved bare (_INSERT_BARE), without reading its file.
+_INSERT_BARE = "INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (:a, :b, :pd, :dd)"
 _INSERT = """
     INSERT INTO similar_pairs(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date)
     SELECT :a, :b, :pd, :dd, :sz, fa.name, r.user_path || '/' || fa.dir,
@@ -449,10 +451,11 @@ _INSERT = """
 
 
 def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.ndarray, dd: np.ndarray,
-                 sz: np.ndarray, a_from: int | None, a_to: int | None,
+                 sz: np.ndarray, shown: np.ndarray, a_from: int | None, a_to: int | None,
                  on_batch: Callable[[int], None] | None = None) -> tuple[int, int, int]:
     """Make the stored pairs with ``a_from <= a < a_to`` (None: no bound) be
     exactly these, sorted by (a, b), writing only the difference (frugal rule).
+    ``shown``: the pairs Review shows, saved with their sort keys.
     The stored rows are read a page at a time in key order; every write lands
     behind the page just read, so the next page never sees it. Returns the
     rows (added, removed, changed)."""
@@ -463,7 +466,7 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
         for s in range(0, len(a), _WRITE_BATCH):
             yield from zip(a[s:s + _WRITE_BATCH].tolist(), b[s:s + _WRITE_BATCH].tolist(),
                            pd[s:s + _WRITE_BATCH].tolist(), dd[s:s + _WRITE_BATCH].tolist(),
-                           sz[s:s + _WRITE_BATCH].tolist(), strict=True)
+                           sz[s:s + _WRITE_BATCH].tolist(), shown[s:s + _WRITE_BATCH].tolist(), strict=True)
             used = min(len(a), s + _WRITE_BATCH)
     wants = want()
     w = next(wants, None)
@@ -482,7 +485,12 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
         if upds:
             conn.executemany("UPDATE similar_pairs SET pdist = ?, ddist = ? WHERE a = ? AND b = ?", upds)
         if adds:
-            conn.executemany(_INSERT, [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3], "sz": r[4]} for r in adds])
+            keyed = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3], "sz": r[4]} for r in adds if r[5]]
+            bare = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3]} for r in adds if not r[5]]
+            if keyed:
+                conn.executemany(_INSERT, keyed)
+            if bare:
+                conn.executemany(_INSERT_BARE, bare)
         adds.clear(), dels.clear(), upds.clear()
         if on_batch is not None:
             on_batch(used)
@@ -797,7 +805,9 @@ def queue(conn: sqlite3.Connection, threshold: int, decided: bool = False, limit
     chosen = review_sort.order(sort, "similar_pairs", "sp")
     if chosen:
         index, order = chosen
-        base = base.replace("FROM similar_pairs sp", f"FROM similar_pairs sp INDEXED BY {index}")
+        # the sort indexes hold only the pairs Review shows (review_sort.KEYED)
+        base = base.replace("FROM similar_pairs sp", f"FROM similar_pairs sp INDEXED BY {index}") \
+            + f" AND sp.{review_sort.KEYED}"
     tail = f" ORDER BY {order} LIMIT :n"
     out = conn.execute(base + " AND rv.decision IS NULL" + tail, {"t": threshold, "n": limit}).fetchall()
     if len(out) < limit:

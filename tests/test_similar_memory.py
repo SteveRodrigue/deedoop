@@ -181,7 +181,11 @@ def test_rebuild_in_ranges_leaves_what_a_full_rebuild_would(tmp_path, monkeypatc
     currents = [kw["current"] for kw in seen if kw.get("current")]
     assert any(t.startswith("comparing photos 1 to") for t in currents)
     assert any(t.startswith("saving the pairs of photos") and "pairs" in t.split(":")[-1] for t in currents)
-    assert c.execute("SELECT COUNT(*) FROM similar_pairs WHERE sort_size IS NULL").fetchone()[0] == 0
+    # sort keys only on the pairs Review shows: two loose photos (the index's 7.3 GB, 2026-12-15)
+    keyed = """SELECT sp.sort_size IS NOT NULL AS k, fa.container_id = 0 AND fb.container_id = 0 AS shown, COUNT(*)
+               FROM similar_pairs sp JOIN files fa ON fa.id = sp.a JOIN files fb ON fb.id = sp.b GROUP BY 1, 2"""
+    got = {(r[0], r[1]): r[2] for r in c.execute(keyed)}
+    assert set(got) == {(1, 1), (0, 0)}, got  # both kinds are there, each keyed as it should be
     assert len(lines) > 3 and "compared in" in lines[0] and "writing to disk" in lines[0]  # one per range
     assert lines[-1].startswith(f"Finding similar photos: {n:,} pairs among") and f"{n:,} added, 0 removed" in lines[-1]
 

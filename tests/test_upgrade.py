@@ -203,3 +203,124 @@ def test_failed_page_shows_the_version_too():
     (20, 90, "less than a minute left"), (100, 100, "")])
 def test_eta(elapsed, pct, text):
     assert eta(elapsed, pct) == text
+
+
+LEAN = next(i for i, m in enumerate(db.MIGRATIONS) if getattr(m, "name", "") == "lean_pairs")
+
+
+def _before_lean_pairs(path, photos=60):
+    """An index from before 0.46: every similar pair carries its sort keys, the
+    sort indexes hold them all. Even ids are loose photos, odd ids archive members."""
+    db.init(path)
+    c = db.connect(path)
+    c.execute("DROP TABLE similar_pairs")
+    c.execute("""CREATE TABLE similar_pairs (
+        a INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        b INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        pdist INTEGER NOT NULL, ddist INTEGER NOT NULL, sort_size INTEGER, sort_name TEXT, sort_folder TEXT,
+        sort_date TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID""")
+    c.execute("CREATE INDEX similar_pairs_b ON similar_pairs(b)")
+    c.execute("CREATE INDEX similar_pairs_dist ON similar_pairs(pdist, ddist, a, b)")
+    for stmt in db._split(db.review_sort.index_sql("similar_pairs")):
+        c.execute(stmt)
+    c.execute(f"PRAGMA user_version={LEAN}")
+    c.execute("INSERT INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/mnt/disk1/P', 'disk1', '/mnt/user/P', 0)")
+    c.execute("INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+              "VALUES (1000, 1, '', 'takeout.zip', 1, 0, 1, 1000, 1, 'zip', 1)")
+    for i in range(1, photos + 1):
+        c.execute("INSERT INTO files(id, root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
+                  "last_seen_run) VALUES (?, 1, 'd', ?, ?, ?, 0, 1, ?, 1, 'jpg', 1)",
+                  (i, f"{i}.jpg", 0 if i % 2 == 0 else 1000, i, i))
+    pairs = [(a, b) for a in range(1, photos + 1) for b in (a + 1, a + 2) if b <= photos]
+    c.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date) "
+                  "VALUES (?, ?, 1, 2, ?, ?, '/mnt/user/P/d', '2020-01-01 00:00:00')",
+                  [(a, b, b, f"{a}.jpg") for a, b in pairs])
+    c.close()
+    return pairs
+
+
+def _check_lean(path, pairs):
+    c = db.connect(path)
+    assert c.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
+    rows = {(r[0], r[1]): tuple(r)[2:] for r in c.execute("SELECT * FROM similar_pairs")}
+    assert set(rows) == set(pairs)  # every pair is still there, once
+    for (a, b), (pd, dd, *keys) in rows.items():
+        assert (pd, dd) == (1, 2)
+        if a % 2 == 0 and b % 2 == 0:  # two loose photos: Review shows it, keys kept
+            assert keys == [b, f"{a}.jpg", "/mnt/user/P/d", "2020-01-01 00:00:00"]
+        else:  # with an archive member: only the coverage report reads it
+            assert keys == [None, None, None, None]
+    idx = {r[0]: r[1] for r in c.execute("SELECT name, sql FROM sqlite_master WHERE tbl_name = 'similar_pairs' "
+                                         "AND type = 'index' AND sql IS NOT NULL")}
+    assert set(idx) == {"similar_pairs_b", "similar_pairs_dist", "similar_pairs_size", "similar_pairs_name",
+                        "similar_pairs_folder", "similar_pairs_date"}
+    for k in ("size", "name", "folder", "date"):
+        assert "WHERE sort_size IS NOT NULL" in idx[f"similar_pairs_{k}"]
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone()
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    # the foreign keys still hold: a file that goes takes its pairs along
+    c.execute("DELETE FROM files WHERE id = 2")
+    assert not c.execute("SELECT 1 FROM similar_pairs WHERE a = 2 OR b = 2").fetchone()
+    c.close()
+
+
+def test_lean_pairs_keep_keys_only_where_review_shows_them(tmp_path):
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    db.init(path)
+    from deedoop import similar
+    c = db.connect(path)
+    for sort in db.review_sort.SORTS:  # every order still lists the shown pairs, and only them
+        got = {(r["a"], r["b"]) for r in similar.queue(c, 8, sort=sort, limit=1000)}
+        assert got == {p for p in pairs if p[0] % 2 == 0 and p[1] % 2 == 0}, sort
+    c.close()
+    _check_lean(path, pairs)
+
+
+def test_lean_pairs_resume_after_a_stop(tmp_path, monkeypatch):
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    monkeypatch.setattr(db, "LEAN_PAIRS_BATCH_IDS", 7)
+    real, calls = db._report, []
+
+    def crash(log, done, total, last):
+        calls.append(done)
+        if len(calls) == 3:
+            raise KeyboardInterrupt("the container was stopped")
+        real(log, done, total, last)
+
+    monkeypatch.setattr(db, "_report", crash)
+    with pytest.raises(KeyboardInterrupt):
+        db.init(path)
+    c = db.connect(path)
+    assert c.execute("PRAGMA user_version").fetchone()[0] == LEAN  # not done yet
+    assert c.execute("SELECT MAX(a) FROM similar_pairs_lean").fetchone()[0] == 20  # three batches of 7 ids
+    assert c.execute("SELECT COUNT(*) FROM similar_pairs").fetchone()[0] == len(pairs)  # the old table untouched
+    c.close()
+    monkeypatch.setattr(db, "_report", real)
+    db.init(path)
+    _check_lean(path, pairs)
+
+
+def test_lean_pairs_resume_after_the_old_table_went(tmp_path, monkeypatch):
+    """A stop while the indexes were built again: the copy is not started over."""
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    real_split, built = db._split, []
+
+    def stop_in_indexes(script):
+        out = real_split(script)
+        if "similar_pairs_dist" in script and not built:
+            built.append(1)
+            return out[:2] + ["SELECT stop_here()"]
+        return out
+    monkeypatch.setattr(db, "_split", stop_in_indexes)
+    with pytest.raises(Exception, match="stop_here"):
+        db.init(path)
+    monkeypatch.setattr(db, "_split", real_split)
+    c = db.connect(path)
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone()
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_folder'").fetchone()
+    c.close()
+    db.init(path)
+    _check_lean(path, pairs)
