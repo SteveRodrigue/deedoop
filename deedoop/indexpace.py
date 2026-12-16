@@ -44,6 +44,7 @@ read through their own connections, which are not paced.
 
 from __future__ import annotations
 
+import collections
 import logging
 import os
 import threading
@@ -65,6 +66,10 @@ _budget: pace.Bucket | None = None
 _target = pace.DEFAULT_BUSY_PCT
 _seen: dict[int, tuple[float, tuple[int, int, int, int]]] = {}  # native thread id -> (last look, its I/O so far)
 _strain_seen = -1e9                       # when the server's strain was last looked at
+_read = 0                                 # bytes paced work read and wrote, for the waiting page
+_written = 0
+_samples: collections.deque[tuple[float, int]] = collections.deque(maxlen=40)  # (time, read + written)
+_calm_wait: tuple[float, str] | None = None  # (since, why) while waiting for the server
 _slept = 0.0                             # seconds spent waiting, for the log and tests
 _warned = False
 log = logging.getLogger("deedoop.indexpace")
@@ -137,11 +142,14 @@ def _io_so_far(tid: int) -> tuple[int, int, int, int] | None:
     return None
 
 
+def _moved(before: tuple[int, int, int, int], now: tuple[int, int, int, int]) -> tuple[int, int]:
+    """(read, written) between two looks: the larger of the storage and the call counts."""
+    return max(now[0] - before[0], now[1] - before[1], 0), max(now[2] - before[2], now[3] - before[3], 0)
+
+
 def _cost(before: tuple[int, int, int, int], now: tuple[int, int, int, int]) -> int:
-    """What the I/O between two looks costs: the larger of the storage and the
-    call counts, reads and writes apart, a write counting ``WRITE_WEIGHT`` times."""
-    read = max(now[0] - before[0], now[1] - before[1], 0)
-    write = max(now[2] - before[2], now[3] - before[3], 0)
+    """What the I/O between two looks costs, a write counting ``WRITE_WEIGHT`` times."""
+    read, write = _moved(before, now)
     return read + WRITE_WEIGHT * write
 
 
@@ -166,6 +174,8 @@ def charge(db_path: Path | str, stop: Callable[[], bool] | None = None) -> None:
         return
     _seen[tid] = (now, io)
     cost = 0 if last is None else _cost(last[1], io)
+    if last is not None:
+        _note(*_moved(last[1], io), now)
     if cost > 0:
         with _lock:  # one budget for the process: two threads share the drive's share
             if _budget is None:
@@ -191,13 +201,18 @@ def wait_for_calm(stop: Callable[[], bool] | None = None, force: bool = False) -
     strain = pace.host_strain()
     if not pace.strained(strain):
         return
+    global _calm_wait
     log.warning("The server is struggling (%s): index work waits until it calms down", pace.describe_strain(strain))
     began = time.monotonic()
-    while pace.strained(strain, calm=True):
-        if stop is not None and stop():
-            break
-        time.sleep(STRAIN_WAIT_SECONDS)
-        strain = pace.host_strain()
+    try:
+        while pace.strained(strain, calm=True):
+            _calm_wait = (began, pace.describe_strain(strain))
+            if stop is not None and stop():
+                break
+            time.sleep(STRAIN_WAIT_SECONDS)
+            strain = pace.host_strain()
+    finally:
+        _calm_wait = None
     waited = time.monotonic() - began
     _slept += waited
     log.warning("The server is calm again after %s: index work goes on", pace.fmt_seconds(waited))
@@ -207,9 +222,47 @@ def slept() -> float:
     return _slept
 
 
+def _note(read: int, written: int, now: float) -> None:
+    global _read, _written
+    _read += read
+    _written += written
+    if not _samples or now - _samples[-1][0] >= 3:
+        _samples.append((now, _read + _written))
+
+
+def activity() -> dict:
+    """What paced work has done in this process, for the waiting page and the
+    log: bytes read and written, the rate over about the last minute, seconds
+    waited to stay gentle, and why it waits for the server right now, if it does."""
+    now = time.monotonic()
+    rate = None
+    recent = [s for s in _samples if now - s[0] <= 75]
+    if len(recent) >= 2 and recent[-1][0] > recent[0][0]:
+        rate = (recent[-1][1] - recent[0][1]) / (now - recent[0][0])
+    elif _samples and now - _samples[-1][0] > 75:
+        rate = 0.0
+    wait = _calm_wait
+    return {"read": _read, "written": _written, "rate": rate, "slept": _slept,
+            "calm_wait": None if wait is None else {"seconds": now - wait[0], "why": wait[1]}}
+
+
+def describe_activity() -> str:
+    """"read 1.2 GB, wrote 310.0 MB, 2.1 MB/s lately, waited 35 min to stay gentle"."""
+    a = activity()
+    bits = [f"read {pace.fmt_bytes(a['read'])}", f"wrote {pace.fmt_bytes(a['written'])}"]
+    if a["rate"] is not None:
+        bits.append(f"{pace.fmt_bytes(int(a['rate']))}/s lately")
+    if a["slept"] >= 1:
+        bits.append(f"waited {pace.fmt_seconds(a['slept'])} to stay gentle on the server")
+    if a["calm_wait"]:
+        bits.append(f"waiting for the server to calm down ({a['calm_wait']['why']})")
+    return ", ".join(bits)
+
+
 def reset() -> None:
     """Forget the budget and the threads seen (tests, a new target)."""
-    global _budget, _slept, _strain_seen
+    global _budget, _slept, _strain_seen, _read, _written, _calm_wait
     with _lock:
-        _budget, _slept, _strain_seen = None, 0.0, -1e9
+        _budget, _slept, _strain_seen, _read, _written, _calm_wait = None, 0.0, -1e9, 0, 0, None
         _seen.clear()
+        _samples.clear()
