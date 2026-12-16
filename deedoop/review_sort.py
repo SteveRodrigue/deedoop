@@ -61,7 +61,7 @@ def order(sort: str, table: str, alias: str) -> tuple[str, str] | None:
     if entry is None:
         return None
     suffix, by = entry
-    return f"{table}_{suffix}", by.format(p=alias)
+    return f"{prefix(table)}_{suffix}", by.format(p=alias)
 
 
 # The condition of the photo pairs' sort indexes. A query that reads one says it
@@ -69,14 +69,26 @@ def order(sort: str, table: str, alias: str) -> tuple[str, str] | None:
 KEYED = "sort_size IS NOT NULL"
 
 
-def index_sql(table: str, keyed_only: bool = False) -> str:
-    """The sort indexes of a pair table; ``keyed_only``: of its keyed pairs only."""
+# Index names of a pair table. The similar-photo pairs' indexes were renamed
+# when the lean table came in (db._lean_pairs): the old names stay with the
+# old table, set aside rather than dropped (a drop cannot be paced).
+_PREFIX = {"similar_pairs": "sp"}
+
+
+def prefix(table: str) -> str:
+    return _PREFIX.get(table, table)
+
+
+def index_sql(table: str, keyed_only: bool = False, name: str | None = None) -> str:
+    """The sort indexes of a pair table; ``keyed_only``: of its keyed pairs only.
+    ``name``: the names' prefix, when not the table's own (old upgrades)."""
     where = f" WHERE {KEYED}" if keyed_only else ""
-    return (f"CREATE INDEX IF NOT EXISTS {table}_size ON {table}(sort_size DESC, a, b){where};\n"
-            f"CREATE INDEX IF NOT EXISTS {table}_name ON {table}(sort_name COLLATE NOCASE, a, b){where};\n"
-            f"CREATE INDEX IF NOT EXISTS {table}_folder ON {table}"
+    n = name or prefix(table)
+    return (f"CREATE INDEX IF NOT EXISTS {n}_size ON {table}(sort_size DESC, a, b){where};\n"
+            f"CREATE INDEX IF NOT EXISTS {n}_name ON {table}(sort_name COLLATE NOCASE, a, b){where};\n"
+            f"CREATE INDEX IF NOT EXISTS {n}_folder ON {table}"
             f"(sort_folder COLLATE NOCASE, sort_name COLLATE NOCASE, a, b){where};\n"
-            f"CREATE INDEX IF NOT EXISTS {table}_date ON {table}(sort_date DESC, a, b){where};\n")
+            f"CREATE INDEX IF NOT EXISTS {n}_date ON {table}(sort_date DESC, a, b){where};\n")
 
 
 # One pass over the pairs, filling every key. Photos sort by date taken when

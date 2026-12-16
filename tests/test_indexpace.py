@@ -143,11 +143,11 @@ def test_a_stopping_job_does_not_wait_for_calm(unraid, monkeypatch):
 
 
 def test_unpausable_steps_wait_for_calm_first():
-    """Every DROP and one-transaction CREATE INDEX of an upgrade starts only
-    when the server is calm (db._lean_pairs)."""
+    """Every one-transaction CREATE INDEX of an upgrade starts only when the
+    server is calm (db._lean_pairs). It drops nothing big any more."""
     src = (ROOT / "db.py").read_text()
     body = src[src.index("def _lean_pairs(conn"):src.index("def ", src.index("def _lean_pairs(conn") + 10)]
-    for step in ('DROP INDEX IF EXISTS', 'DROP TABLE similar_pairs', 'conn.execute(stmt)'):
+    for step in ('conn.execute(stmt)',):
         before = body[:body.index(step)]
         assert before.rstrip().count("wait_for_calm(force=True)") >= 1, step
         assert before.rfind("wait_for_calm(force=True)") > before.rfind("COMMIT"), step

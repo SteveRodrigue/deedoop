@@ -47,6 +47,8 @@ server or mitigate in case it could happen (like our gentle scanning options)."
   counters stay at 0 (0.47.0 ran unpaced there). Index work also waits while the
   whole server is strained (`indexpace.wait_for_calm`, kernel PSI); call it before
   any step SQLite cannot pause. Test pacing as Steve runs it: /config via /mnt/user.
+- Never `DROP` a big table or index to free space: set it aside unused
+  (`db._set_old_pairs_aside`). The 0.46.0 pairs drop ran 12+ hours unpaced.
 - No big step SQLite cannot pause: a `DROP` of a big table or index, a full
   `VACUUM`, one-transaction `CREATE INDEX` over millions of rows, a huge WAL
   checkpoint. Split them and state the largest one.

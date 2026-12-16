@@ -113,7 +113,7 @@ def test_review_queue_is_undecided_first_then_later_each_closest_first(unraid, c
     plan = " ".join(row[3] for row in conn.execute(
         "EXPLAIN QUERY PLAN " + similar.PAIRS_WITH_DECISION + " AND rv.decision IS NULL "
         "ORDER BY sp.pdist, sp.ddist, sp.a, sp.b LIMIT 2", {"t": 10}))
-    assert "similar_pairs_dist" in plan and "TEMP B-TREE" not in plan  # read in order, stops early
+    assert "sp_dist" in plan and "TEMP B-TREE" not in plan  # read in order, stops early
 
 
 def test_media_review_queue_is_undecided_first_then_later_best_first(unraid, conn):

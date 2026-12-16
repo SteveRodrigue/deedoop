@@ -114,7 +114,7 @@ def test_migration_fills_keys_of_existing_pairs(unraid):
     c = db.connect(unraid.db_path)
     for t in ("similar_pairs", "media_pairs"):
         for suffix in ("size", "name", "folder", "date"):
-            c.execute(f"DROP INDEX {t}_{suffix}")
+            c.execute(f"DROP INDEX {db.review_sort.prefix(t)}_{suffix}")
         for col in ("sort_size", "sort_name", "sort_folder", "sort_date"):
             c.execute(f"ALTER TABLE {t} DROP COLUMN {col}")
     c.execute("ALTER TABLE archives DROP COLUMN unstored")  # later upgrades
@@ -135,7 +135,7 @@ def test_migration_fills_keys_of_existing_pairs(unraid):
     for t in ("similar_pairs", "media_pairs"):
         r = c.execute(f"SELECT sort_size, sort_name, sort_folder FROM {t}").fetchone()
         assert tuple(r) == (200, "1.jpg", "/mnt/user/P/x")
-        assert c.execute(f"SELECT 1 FROM sqlite_master WHERE name = '{t}_size'").fetchone()
+        assert c.execute(f"SELECT 1 FROM sqlite_master WHERE name = '{review_sort.prefix(t)}_size'").fetchone()
     c.close()
 
 

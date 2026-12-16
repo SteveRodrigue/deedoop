@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -165,16 +166,66 @@ LEAN_PAIRS_TABLE = """
 LEAN_PAIRS_BATCH_IDS = 20000
 
 
-# The old table's indexes, dropped one at a time before the table itself.
-OLD_PAIR_INDEXES = ("similar_pairs_folder", "similar_pairs_name", "similar_pairs_date", "similar_pairs_size",
-                    "similar_pairs_dist", "similar_pairs_b")
+# The similar-photo pairs' indexes since the lean pairs. Their names are new
+# (review_sort.prefix): the old ones stay with the table set aside.
+PAIR_INDEXES = ("CREATE INDEX IF NOT EXISTS sp_b ON similar_pairs(b);\n"
+                "CREATE INDEX IF NOT EXISTS sp_dist ON similar_pairs(pdist, ddist, a, b);\n"
+                + review_sort.index_sql("similar_pairs", keyed_only=True))
+OLD_PAIRS = "similar_pairs_old"
+_FILES_FK = re.compile(r"\s+REFERENCES\s+files\s*\(\s*id\s*\)\s+ON\s+DELETE\s+CASCADE", re.IGNORECASE)
+
+
+def _set_old_pairs_aside(conn: sqlite3.Connection) -> None:
+    """Swap in the lean table and set the old one aside, untouched, instead of
+    dropping it (Steve, 2026-12-16). SQLite throws a table or an index away in
+    one step it cannot pause, reading every page: the old pairs' 7 GB took over
+    12 hours through /mnt/user and the server stopped answering. Setting it
+    aside reads and writes only the schema, a few pages.
+
+    The old table keeps its six indexes and their names, so nothing changes in
+    its pages. Its links to ``files`` are taken out of its definition (SQLite's
+    documented way to remove a constraint, which leaves the stored rows as they
+    are): otherwise every file deleted would also delete its old pairs and
+    update all six old indexes. Renames run in legacy mode, so the triggers and
+    other tables that name ``similar_pairs`` keep naming the live table.
+    An old table with no rows at all (a new index) is dropped: that is instant."""
+    conn.execute("PRAGMA legacy_alter_table=ON")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'similar_pairs' "
+                                    "AND name LIKE 'sp\\_%' ESCAPE '\\'").fetchall():
+            # only an index made new and then rewound (tests) has these names on the old table
+            conn.execute(f"DROP INDEX {name}")  # SC5: a name from the schema, ours
+        conn.execute(f"ALTER TABLE similar_pairs RENAME TO {OLD_PAIRS}")
+        conn.execute("ALTER TABLE similar_pairs_lean RENAME TO similar_pairs")
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (OLD_PAIRS,)).fetchone()[0]
+        bare = _FILES_FK.sub("", sql)
+        if bare != sql:
+            version = conn.execute("PRAGMA schema_version").fetchone()[0]
+            conn.execute("PRAGMA writable_schema=ON")
+            try:
+                conn.execute("UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = ?", (bare, OLD_PAIRS))
+                conn.execute(f"PRAGMA schema_version={int(version) + 1}")  # SC5: an integer we read
+            finally:
+                conn.execute("PRAGMA writable_schema=OFF")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA legacy_alter_table=OFF")
+    if not conn.execute(f"SELECT 1 FROM {OLD_PAIRS} LIMIT 1").fetchone():  # SC5: our own name
+        conn.execute(f"DROP TABLE {OLD_PAIRS}")
 
 
 def _lean_pairs_setup(conn: sqlite3.Connection) -> None:
     """The new table, only before the copy starts: while the old table still
     has its folder index over every pair (no WHERE). A restart later on (the
     old indexes partly dropped, the table replaced, the new indexes partly
-    built, also by 0.46.0) never starts the copy again."""
+    built, also by 0.46.0) never starts the copy again. 0.46.0 and 0.47.0
+    stopped while dropping the old indexes leave the copy done and the old
+    table with some of them: the swap goes on from there."""
     old = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'similar_pairs_folder' "
                        "AND tbl_name = 'similar_pairs'").fetchone()
     if old and "WHERE" not in (old[0] or "").upper():
@@ -183,8 +234,9 @@ def _lean_pairs_setup(conn: sqlite3.Connection) -> None:
 
 def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
     """Copy the similar-photo pairs to a table where only the pairs Review shows
-    (two loose photos) keep their sort keys, then replace the old table and its
-    six indexes and build the indexes again, the sort ones over keyed pairs only.
+    (two loose photos) keep their sort keys, swap it in and set the old table
+    aside (:func:`_set_old_pairs_aside`, never dropped: that cannot be paced),
+    then build the new table's indexes, the sort ones over keyed pairs only.
 
     The copy goes in key order, a range of ``a`` per transaction, so it reads
     the old table front to back and appends to the new one; a restart carries
@@ -223,28 +275,8 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
                 _report(log, upto - first, end - first, last)
                 shrink_wal(conn, wait_ms=0, truncate=False)
             PROGRESS.done, PROGRESS.total = 0, 0
-            PROGRESS.label = "Giving the old pairs table's space back"
-            if PROGRESS.active:
-                log.warning("%s", PROGRESS.label)
-            path = _index_path(conn)
-            # SQLite frees a dropped table or index in one step it cannot pause:
-            # one tree at a time, each paid for (indexpace) before the next.
-            for name in OLD_PAIR_INDEXES:
-                indexpace.wait_for_calm(force=True)
-                with heartbeat.ticking(log, PROGRESS.label):
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(f"DROP INDEX IF EXISTS {name}")  # SC5: our own names
-                    conn.execute("COMMIT")
-                shrink_wal(conn, wait_ms=1000)
-                indexpace.charge(path)
-            indexpace.wait_for_calm(force=True)
-            with heartbeat.ticking(log, PROGRESS.label):
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DROP TABLE similar_pairs")
-                conn.execute("ALTER TABLE similar_pairs_lean RENAME TO similar_pairs")
-                conn.execute("COMMIT")
+            _set_old_pairs_aside(conn)
             shrink_wal(conn, wait_ms=1000)
-            indexpace.charge(path)
         PROGRESS.label = "Building the pairs' indexes again"
         if PROGRESS.active:
             log.warning("%s", PROGRESS.label)
@@ -252,9 +284,7 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
         conn.execute(f"PRAGMA temp_store_directory = '{tmp}'")  # SC5: our own path, quotes doubled
         conn.execute("PRAGMA temp_store=FILE")
         try:
-            stmts = _split("CREATE INDEX IF NOT EXISTS similar_pairs_b ON similar_pairs(b);\n"
-                           "CREATE INDEX IF NOT EXISTS similar_pairs_dist ON similar_pairs(pdist, ddist, a, b);\n"
-                           + review_sort.index_sql("similar_pairs", keyed_only=True))
+            stmts = _split(PAIR_INDEXES)
             for stmt in stmts:  # one index per transaction: a restart keeps those built
                 indexpace.wait_for_calm(force=True)
                 with heartbeat.ticking(log, PROGRESS.label):
@@ -784,7 +814,7 @@ MIGRATIONS: list[str | Batched] = [
     # index so the next pair comes at once in any order (review_sort.py).
     # Filled in batches (see _fill_sort_keys).
     Batched("review_sort", "Working out the Review sort keys of each pair", _sort_columns, _fill_sort_keys,
-            review_sort.index_sql("similar_pairs") + review_sort.index_sql("media_pairs")),
+            review_sort.index_sql("similar_pairs", name="similar_pairs") + review_sort.index_sql("media_pairs")),
     # Dropping files that are no longer on disk (prune.py) and a smaller index.
     # The archive triggers looked for members with "container_id = <id>", which
     # cannot use the members-only index files_container: every changed, gone or
