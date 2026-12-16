@@ -11,6 +11,19 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.47.1] - 2026-12-16
+
+The upgrade that slimmed the similar-photo pairs no longer runs for hours or makes the whole server stop answering. ([#143](https://github.com/SteveRodrigue/deedoop/pull/143))
+
+### Added
+
+- Index work waits while the whole server is struggling (programs stalled on the disks or on memory, from the kernel's pressure figures), and logs when it waits and when it goes on.
+
+### Fixed
+
+- The old similar-photo pairs are set aside instead of dropped. SQLite can only drop a table or an index in one step that reads all of it, and on an array disk through `/mnt/user` that ran for more than 12 hours with nothing able to slow it down. The upgrade picks up where an earlier one stopped and finishes with the new pairs' indexes. The old pairs keep their space in the index for now (about 7 GB).
+- Work on the index (upgrades, the compactor, rebuilds) is now paced when `/config` is mapped through `/mnt/user`, Unraid's default. The share layer does the disk reads and writes there, so 0.47.0 saw none of them.
+
 ## [0.47.0] - 2026-12-16
 
 deedoop is now gentle on your server in everything it does, not only in scans. The 0.46.0 upgrade read and wrote the index at full speed for an hour, and with the index on an array disk the whole server could stop answering. Update (Force Update), then start deedoop again: the upgrade carries on where it stopped, now at a pace the server can live with. ([#142](https://github.com/SteveRodrigue/deedoop/pull/142))
