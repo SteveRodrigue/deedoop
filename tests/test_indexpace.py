@@ -9,6 +9,7 @@ from pathlib import Path
 from deedoop import db, indexpace, pace
 
 ROOT = Path(__file__).resolve().parents[1] / "deedoop"
+host_strain = pace.host_strain  # the real one: conftest gives other tests a calm server
 
 
 class FakeBudget(pace.Bucket):
@@ -25,7 +26,7 @@ def _fake_io(monkeypatch, step=1_000_000):
 
     def io(tid):
         seen[0] += step
-        return seen[0]
+        return (seen[0], seen[0], 0, 0)
     monkeypatch.setattr(indexpace, "_io_so_far", io)
     monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
 
@@ -69,12 +70,87 @@ def test_the_budget_waits_when_spent():
     assert abs(sum(slept) - 2.0) < 1e-6  # 20 MB at 10 MB/s: two seconds
 
 
-def test_writes_count_twice(tmp_path, monkeypatch):
+def _proc_io(tmp_path, monkeypatch, text):
     f = tmp_path / "io"
-    f.write_text("rchar: 1\nwchar: 1\nread_bytes: 100\nwrite_bytes: 50\ncancelled_write_bytes: 10\n")
+    f.write_text(text)
     real = Path.read_text
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: real(f) if str(self).endswith("/io") else real(self, *a, **k))
-    assert indexpace._io_so_far(1) == 100 + 2 * 40
+
+
+def test_writes_count_twice(tmp_path, monkeypatch):
+    _proc_io(tmp_path, monkeypatch, "rchar: 1\nwchar: 1\nread_bytes: 100\nwrite_bytes: 50\ncancelled_write_bytes: 10\n")
+    now = indexpace._io_so_far(1)
+    assert indexpace._cost((0, 0, 0, 0), now) == 100 + 2 * 40
+
+
+def test_io_through_the_share_layer_is_paid_for(tmp_path, monkeypatch):
+    """/config through /mnt/user (Unraid's default) is a FUSE file: shfs reads
+    and writes the disk, and this thread's storage counters stay at 0. 0.47.0
+    paced nothing there and Steve's server stopped answering (2026-12-16)."""
+    _proc_io(tmp_path, monkeypatch, "rchar: 300000000\nwchar: 100000000\nread_bytes: 0\nwrite_bytes: 0\n")
+    now = indexpace._io_so_far(1)
+    assert indexpace._cost((0, 0, 0, 0), now) == 300_000_000 + 2 * 100_000_000
+
+
+def test_psi_is_read_for_the_whole_server(tmp_path):
+    (tmp_path / "pressure").mkdir()
+    (tmp_path / "pressure" / "io").write_text("some avg10=70.00 avg60=1 avg300=1 total=1\n"
+                                              "full avg10=55.50 avg60=1 avg300=1 total=1\n")
+    (tmp_path / "pressure" / "memory").write_text("some avg10=0.00 avg60=0 avg300=0 total=0\n"
+                                                  "full avg10=0.00 avg60=0 avg300=0 total=0\n")
+    strain = host_strain(tmp_path)
+    assert strain == {"io": 55.5, "memory": 0.0}
+    assert pace.strained(strain)
+    assert "56%" in pace.describe_strain(strain)
+    assert pace.strained({"io": 25.0}, calm=True)       # a wait goes on until under half the limit
+    assert not pace.strained({"io": 25.0})              # but 25% alone does not start one
+    assert not pace.strained({"io": 10.0, "memory": 1.0}, calm=True)
+    assert pace.strained({"memory": 12.0})
+
+
+def test_without_psi_waiting_programs_count(tmp_path):
+    (tmp_path / "stat").write_text("cpu 1 2 3\nprocs_running 2\nprocs_blocked 11\n")
+    assert host_strain(tmp_path) == {"blocked": 11.0}
+    assert pace.strained(host_strain(tmp_path))
+    assert host_strain(tmp_path / "none") == {}
+
+
+def test_index_work_waits_while_the_server_struggles(unraid, monkeypatch):
+    indexpace.reset()
+    monkeypatch.setattr(indexpace, "_make_budget", lambda path: FakeBudget())
+    _fake_io(monkeypatch)
+    monkeypatch.setattr(indexpace, "STRAIN_WAIT_SECONDS", 0)
+    figures = iter([{"io": 90.0}, {"io": 60.0}, {"io": 30.0}, {"io": 5.0}])
+    looks = []
+
+    def strain(proc="/proc"):
+        looks.append(1)
+        return next(figures, {"io": 0.0})
+    monkeypatch.setattr(pace, "host_strain", strain)
+    indexpace.charge(unraid.db_path)
+    assert len(looks) == 4  # held at 90, 60 and 30 (not yet under half the limit), went on at 5
+    indexpace.charge(unraid.db_path)
+    assert len(looks) == 4  # looked at once a second at most
+    indexpace.reset()
+
+
+def test_a_stopping_job_does_not_wait_for_calm(unraid, monkeypatch):
+    indexpace.reset()
+    monkeypatch.setattr(indexpace, "STRAIN_WAIT_SECONDS", 0)
+    monkeypatch.setattr(pace, "host_strain", lambda proc="/proc": {"io": 99.0})
+    indexpace.wait_for_calm(stop=lambda: True, force=True)  # returns instead of waiting forever
+    indexpace.reset()
+
+
+def test_unpausable_steps_wait_for_calm_first():
+    """Every DROP and one-transaction CREATE INDEX of an upgrade starts only
+    when the server is calm (db._lean_pairs)."""
+    src = (ROOT / "db.py").read_text()
+    body = src[src.index("def _lean_pairs(conn"):src.index("def ", src.index("def _lean_pairs(conn") + 10)]
+    for step in ('DROP INDEX IF EXISTS', 'DROP TABLE similar_pairs', 'conn.execute(stmt)'):
+        before = body[:body.index(step)]
+        assert before.rstrip().count("wait_for_calm(force=True)") >= 1, step
+        assert before.rfind("wait_for_calm(force=True)") > before.rfind("COMMIT"), step
 
 
 def test_the_target_follows_setup_even_at_full_speed():

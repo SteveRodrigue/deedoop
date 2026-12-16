@@ -230,12 +230,14 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
             # SQLite frees a dropped table or index in one step it cannot pause:
             # one tree at a time, each paid for (indexpace) before the next.
             for name in OLD_PAIR_INDEXES:
+                indexpace.wait_for_calm(force=True)
                 with heartbeat.ticking(log, PROGRESS.label):
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(f"DROP INDEX IF EXISTS {name}")  # SC5: our own names
                     conn.execute("COMMIT")
                 shrink_wal(conn, wait_ms=1000)
                 indexpace.charge(path)
+            indexpace.wait_for_calm(force=True)
             with heartbeat.ticking(log, PROGRESS.label):
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DROP TABLE similar_pairs")
@@ -254,6 +256,7 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
                            "CREATE INDEX IF NOT EXISTS similar_pairs_dist ON similar_pairs(pdist, ddist, a, b);\n"
                            + review_sort.index_sql("similar_pairs", keyed_only=True))
             for stmt in stmts:  # one index per transaction: a restart keeps those built
+                indexpace.wait_for_calm(force=True)
                 with heartbeat.ticking(log, PROGRESS.label):
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(stmt)
@@ -1113,7 +1116,7 @@ def watch(conn: sqlite3.Connection, stop: Callable[[], bool] | None = None,
     def handler() -> int:
         _tick()
         if paced is not None:
-            indexpace.charge(paced)
+            indexpace.charge(paced, stop)
         return 1 if stop is not None and stop() else 0
     steps = min(QUERY_STEPS if stop is None else 10_000, indexpace.STEPS if paced is not None else QUERY_STEPS)
     conn.set_progress_handler(handler, steps)

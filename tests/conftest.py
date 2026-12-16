@@ -30,6 +30,16 @@ def _counts_wait_for_results(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _calm_server(monkeypatch):
+    """Index work waits while the whole server is strained (indexpace.py). The
+    test machine's own load is not Steve's server: tests see a calm one, and
+    tests/test_indexpace.py sets the strain it needs."""
+    from deedoop import pace
+
+    monkeypatch.setattr(pace, "host_strain", lambda proc="/proc": {})
+
+
+@pytest.fixture(autouse=True)
 def _fresh_folder_checks():
     """The Changes page keeps its folder checks a few minutes; each test's
     folders are new."""

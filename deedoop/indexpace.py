@@ -26,6 +26,14 @@ code does with it, so a new heavy path cannot forget:
   reads it. It does this even at full scan speed: the index is shared with
   every other container on that disk. Where the drive cannot be found, a fixed
   budget of ``FALLBACK_BPS`` holds.
+* What counts is the larger of the storage counters and the read/write call
+  counters. Through /mnt/user (Unraid's default mapping) the index is a FUSE
+  file and the share layer does the disk I/O, so the storage counters stay at
+  0: 0.47.0 counted only those and its upgrade ran unpaced there, again
+  leaving Steve's server unable to open a terminal (2026-12-16).
+* Whatever the pace, index work also waits while the whole server is strained
+  (:func:`wait_for_calm`, the kernel's pressure figures): a safety net for
+  what the drive's busy share cannot see (parity, the share layer, memory).
 * Because writes are paid for when they are made, the kernel never collects
   gigabytes of unwritten data that every other program then waits behind.
 
@@ -40,6 +48,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import pace
@@ -48,11 +57,14 @@ FALLBACK_BPS = 16_000_000   # bytes a second when the index's drive cannot be fo
 WRITE_WEIGHT = 2            # a write costs this many reads (parity: read, modify, write)
 CHECK_SECONDS = 0.05        # the thread's I/O counters are read at most this often
 STEPS = 5_000               # SQLite steps between two calls of the progress handler
+STRAIN_CHECK_SECONDS = 1.0  # the server's strain is looked at at most this often
+STRAIN_WAIT_SECONDS = 2.0   # and this often while index work waits for it
 
 _lock = threading.Lock()
 _budget: pace.Bucket | None = None
 _target = pace.DEFAULT_BUSY_PCT
-_seen: dict[int, tuple[float, int]] = {}  # native thread id -> (last look, its I/O so far)
+_seen: dict[int, tuple[float, tuple[int, int, int, int]]] = {}  # native thread id -> (last look, its I/O so far)
+_strain_seen = -1e9                       # when the server's strain was last looked at
 _slept = 0.0                             # seconds spent waiting, for the log and tests
 _warned = False
 log = logging.getLogger("deedoop.indexpace")
@@ -100,9 +112,17 @@ def _make_budget(db_path: Path) -> pace.Bucket:
     return pace.Governor(lambda: pace.busy_ms(devices), _target, others=others)
 
 
-def _io_so_far(tid: int) -> int | None:
-    """Bytes this thread has had read from and written to storage, writes
-    weighted; None without per-thread I/O accounting (not Linux)."""
+def _io_so_far(tid: int) -> tuple[int, int, int, int] | None:
+    """This thread's I/O counters so far: (bytes read from storage, bytes asked
+    for by read calls, bytes written to storage, bytes given to write calls).
+    None without per-thread I/O accounting (not Linux).
+
+    Both kinds are needed. With /config mapped through /mnt/user (Unraid's
+    default), the index is a FUSE file: the share layer (``shfs``) reads and
+    writes the disk for deedoop, so this thread's storage counters stay at 0
+    whatever it does. That left 0.47.0's upgrade unpaced on Steve's server
+    (2026-12-16). The call counters always count; they also count pages the
+    kernel already had in memory, which only makes the pace more careful."""
     for path in ("/proc/thread-self/io", f"/proc/self/task/{tid}/io"):
         try:
             text = Path(path).read_text()
@@ -110,16 +130,26 @@ def _io_so_far(tid: int) -> int | None:
             continue
         got = dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
         try:
-            return int(got["read_bytes"]) + WRITE_WEIGHT * max(0, int(got["write_bytes"]) - int(
-                got.get("cancelled_write_bytes", 0)))
+            return (int(got["read_bytes"]), int(got["rchar"]),
+                    max(0, int(got["write_bytes"]) - int(got.get("cancelled_write_bytes", 0))), int(got["wchar"]))
         except (KeyError, ValueError):
             return None
     return None
 
 
-def charge(db_path: Path | str) -> None:
+def _cost(before: tuple[int, int, int, int], now: tuple[int, int, int, int]) -> int:
+    """What the I/O between two looks costs: the larger of the storage and the
+    call counts, reads and writes apart, a write counting ``WRITE_WEIGHT`` times."""
+    read = max(now[0] - before[0], now[1] - before[1], 0)
+    write = max(now[2] - before[2], now[3] - before[3], 0)
+    return read + WRITE_WEIGHT * write
+
+
+def charge(db_path: Path | str, stop: Callable[[], bool] | None = None) -> None:
     """Called from a paced connection's progress handler: pay for what this
-    thread read and wrote since the last look, waiting if the budget says so."""
+    thread read and wrote since the last look, waiting if the budget says so,
+    and wait while the whole server is strained (:func:`wait_for_calm`).
+    ``stop()`` returning True ends a wait early (the job is stopping)."""
     global _budget, _slept
     tid = threading.get_native_id()
     now = time.monotonic()
@@ -132,16 +162,45 @@ def charge(db_path: Path | str) -> None:
         if not _warned:
             _warned = True
             log.warning("This kernel does not count I/O per thread: index work falls back to its batches' pace")
+        wait_for_calm(stop)
         return
     _seen[tid] = (now, io)
-    if last is None or io <= last[1]:
+    cost = 0 if last is None else _cost(last[1], io)
+    if cost > 0:
+        with _lock:  # one budget for the process: two threads share the drive's share
+            if _budget is None:
+                _budget = _make_budget(Path(db_path))
+            began = time.monotonic()
+            _budget.spend(cost)
+            _slept += time.monotonic() - began
+    wait_for_calm(stop)
+
+
+def wait_for_calm(stop: Callable[[], bool] | None = None, force: bool = False) -> None:
+    """Wait while the whole server is strained: programs stalled on the disks
+    or on memory (:func:`pace.host_strain`), whatever the cause (a parity
+    update, the share layer, another container). Looked at once every
+    ``STRAIN_CHECK_SECONDS`` at most; a wait ends once the strain has fallen
+    below half its limit, or when ``stop()`` says so. Also called before a
+    step SQLite cannot pause, so it never starts while the server struggles."""
+    global _strain_seen, _slept
+    now = time.monotonic()
+    if not force and now - _strain_seen < STRAIN_CHECK_SECONDS:
         return
-    with _lock:  # one budget for the process: two threads share the drive's share
-        if _budget is None:
-            _budget = _make_budget(Path(db_path))
-        began = time.monotonic()
-        _budget.spend(io - last[1])
-        _slept += time.monotonic() - began
+    _strain_seen = now
+    strain = pace.host_strain()
+    if not pace.strained(strain):
+        return
+    log.warning("The server is struggling (%s): index work waits until it calms down", pace.describe_strain(strain))
+    began = time.monotonic()
+    while pace.strained(strain, calm=True):
+        if stop is not None and stop():
+            break
+        time.sleep(STRAIN_WAIT_SECONDS)
+        strain = pace.host_strain()
+    waited = time.monotonic() - began
+    _slept += waited
+    log.warning("The server is calm again after %s: index work goes on", pace.fmt_seconds(waited))
 
 
 def slept() -> float:
@@ -150,7 +209,7 @@ def slept() -> float:
 
 def reset() -> None:
     """Forget the budget and the threads seen (tests, a new target)."""
-    global _budget, _slept
+    global _budget, _slept, _strain_seen
     with _lock:
-        _budget, _slept = None, 0.0
+        _budget, _slept, _strain_seen = None, 0.0, -1e9
         _seen.clear()
