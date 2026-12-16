@@ -43,7 +43,7 @@ def test_compacting_the_index_ticks_while_it_runs(unraid, monkeypatch):
         return real(log, what, detail, **kw)
 
     monkeypatch.setattr(compact.heartbeat, "ticking", ticking)
-    assert Compactor(unraid.db_path).run_once()["done"] == "convert"
+    assert Compactor(unraid.db_path).run_once()["done"] == "reclaim"
     (name, what, detail) = seen[0]
     assert (name, what) == ("deedoop.compact", "Compacting the index") and detail.startswith("write-ahead log ")
 

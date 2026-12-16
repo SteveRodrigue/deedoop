@@ -30,6 +30,27 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
   space, time) on Steve's setup: about 2M files, a 1 GB index on an array disk,
   12 GB RAM, no cache pool.
 
+## Gentle on the server, always (Steve, 2026-12-16)
+
+The 0.46.0 upgrade copied 7 GB of the index at full speed and Steve's whole
+server stopped answering. "Make sure the coding guidelines, the design and the
+way we handle this project always proposes solutions that won't starve the
+server or mitigate in case it could happen (like our gentle scanning options)."
+
+- Every heavy task is paced like a scan, not only scans: upgrades, the
+  compactor, rebuilds, regroups, totals. `db.connect` connections are paced by
+  `deedoop/indexpace.py` (busy target, step aside, writes paid as made). Never
+  open the index another way, pass `paced=False` (web pages' pool only) or
+  replace a connection's progress handler; `tests/test_indexpace.py` guards it.
+- No big step SQLite cannot pause: a `DROP` of a big table or index, a full
+  `VACUUM`, one-transaction `CREATE INDEX` over millions of rows, a huge WAL
+  checkpoint. Split them and state the largest one.
+- Upgrades: lowest CPU and disk priority, batched, resumable from any point.
+- Every plan and PR states how its heavy work is paced and its worst-case load
+  on Steve's setup (2M files + 8M archive members, 13 GB index on an array
+  disk, no cache pool, 12 GB RAM). A plan that cannot be paced needs Steve's
+  approval first.
+
 ## Frugal with the database (Steve, 2026-12-08)
 
 The index is about 1 GB of SQLite on a spinning array disk, with no SSD and no
@@ -81,6 +102,8 @@ updates parity. Each read and write must earn its keep.
 - Rebuild a feature Unraid already has (link to it instead).
 - Keep the index, a copy of it, or temporary files the size of the index in RAM,
   or run heavy work when the container starts (see "Safe first" above).
+- Run heavy work on the index unpaced, or in one step SQLite cannot pause (see
+  "Gentle on the server, always" above).
 - Recount, regroup, rebuild or rewrite what did not change (see "Frugal with the
   database" above).
 - Weaken, skip or delete a security test, or add `# noqa` to a security rule
@@ -101,6 +124,8 @@ updates parity. Each read and write must earn its keep.
   pairs, review decisions.
 - `deedoop/tls.py` built-in HTTPS (your certificate or a self-signed one);
   `deedoop/control.py` progress, ETA and the scan log lines.
+- `deedoop/indexpace.py` paces every work connection's index I/O (busy target, step aside);
+  `deedoop/compact.py` gives free pages back a little at a time.
 - `deedoop/heartbeat.py` progress lines and heartbeats in a running job's log. A new long
   step reports through `status.set(step=, done=, todo=, unit=)` so it is never silent.
 - `deedoop/totals.py` page totals: saved at the end of the jobs that change them (a change or Undo moves them by what it touched: ChangeTotals),

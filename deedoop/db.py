@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import heartbeat, review_sort
+from . import heartbeat, indexpace, review_sort
 
 # -- upgrades that run in batches ---------------------------------------------
 # A step that rewrites much of a big index (millions of rows, gigabytes of song
@@ -165,10 +165,19 @@ LEAN_PAIRS_TABLE = """
 LEAN_PAIRS_BATCH_IDS = 20000
 
 
+# The old table's indexes, dropped one at a time before the table itself.
+OLD_PAIR_INDEXES = ("similar_pairs_folder", "similar_pairs_name", "similar_pairs_date", "similar_pairs_size",
+                    "similar_pairs_dist", "similar_pairs_b")
+
+
 def _lean_pairs_setup(conn: sqlite3.Connection) -> None:
-    """The new table, unless a restart comes after the old one was replaced
-    (its index similar_pairs_b went with it)."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_b'").fetchone():
+    """The new table, only before the copy starts: while the old table still
+    has its folder index over every pair (no WHERE). A restart later on (the
+    old indexes partly dropped, the table replaced, the new indexes partly
+    built, also by 0.46.0) never starts the copy again."""
+    old = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'similar_pairs_folder' "
+                       "AND tbl_name = 'similar_pairs'").fetchone()
+    if old and "WHERE" not in (old[0] or "").upper():
         conn.execute(LEAN_PAIRS_TABLE)
 
 
@@ -217,12 +226,23 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
             PROGRESS.label = "Giving the old pairs table's space back"
             if PROGRESS.active:
                 log.warning("%s", PROGRESS.label)
+            path = _index_path(conn)
+            # SQLite frees a dropped table or index in one step it cannot pause:
+            # one tree at a time, each paid for (indexpace) before the next.
+            for name in OLD_PAIR_INDEXES:
+                with heartbeat.ticking(log, PROGRESS.label):
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(f"DROP INDEX IF EXISTS {name}")  # SC5: our own names
+                    conn.execute("COMMIT")
+                shrink_wal(conn, wait_ms=1000)
+                indexpace.charge(path)
             with heartbeat.ticking(log, PROGRESS.label):
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DROP TABLE similar_pairs")  # with its six indexes
+                conn.execute("DROP TABLE similar_pairs")
                 conn.execute("ALTER TABLE similar_pairs_lean RENAME TO similar_pairs")
                 conn.execute("COMMIT")
             shrink_wal(conn, wait_ms=1000)
+            indexpace.charge(path)
         PROGRESS.label = "Building the pairs' indexes again"
         if PROGRESS.active:
             log.warning("%s", PROGRESS.label)
@@ -238,6 +258,10 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(stmt)
                     conn.execute("COMMIT")
+                # its pages go from the log to the index now (at most the index's size, ~0.5 GB
+                # for the biggest), and are paid for before the next one starts
+                shrink_wal(conn, wait_ms=1000)
+                indexpace.charge(_index_path(conn))
         finally:
             conn.execute("PRAGMA temp_store=MEMORY")
     finally:
@@ -1021,9 +1045,18 @@ class Conn(sqlite3.Connection):
         super().close()
 
 
-def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn) -> sqlite3.Connection:
+def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn, paced: bool = True) -> sqlite3.Connection:
+    """A connection to the index. ``paced`` (every connection but the web
+    pages' own): its reads and writes share the index drive's budget, even in
+    the middle of one long statement (indexpace.py, Steve 2026-12-16: every
+    heavy task gentle on the server, like scans)."""
     conn = sqlite3.connect(str(path), timeout=BUSY_MS / 1000, isolation_level=None, check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row
+    # A new index gives free space back a little at a time (compact.py); set
+    # before its first page is written. Only then: on an existing file the
+    # pragma can wait for another connection's write lock.
+    if not conn.execute("PRAGMA page_count").fetchone()[0]:
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -1034,7 +1067,7 @@ def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn) -> sqlit
     # staying as large as it once grew (it reached gigabytes in a long first scan).
     conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
     conn.execute(f"PRAGMA wal_autocheckpoint={int(AUTOCHECKPOINT_PAGES)}")
-    watch(conn)
+    watch(conn, paced=path if paced else None)
     return conn
 
 
@@ -1064,13 +1097,26 @@ def _tick() -> None:
         q[1] = now
 
 
-def watch(conn: sqlite3.Connection, stop: Callable[[], bool] | None = None) -> None:
+def watch(conn: sqlite3.Connection, stop: Callable[[], bool] | None = None,
+          paced: Path | str | None | bool = True) -> None:
     """Note the connection's running queries for :func:`activity`; ``stop()``,
-    when given, interrupts a statement when it returns True."""
+    when given, interrupts a statement when it returns True. ``paced``: the
+    index path when the connection's I/O is paced (indexpace.charge); True
+    keeps what the connection had, None turns it off."""
+    if paced is True:
+        paced = getattr(conn, "_deedoop_paced", None)
+    try:
+        conn._deedoop_paced = paced  # type: ignore[attr-defined]
+    except AttributeError:
+        pass
+
     def handler() -> int:
         _tick()
+        if paced is not None:
+            indexpace.charge(paced)
         return 1 if stop is not None and stop() else 0
-    conn.set_progress_handler(handler, QUERY_STEPS if stop is None else 10_000)
+    steps = min(QUERY_STEPS if stop is None else 10_000, indexpace.STEPS if paced is not None else QUERY_STEPS)
+    conn.set_progress_handler(handler, steps)
 
 
 def activity() -> dict[str, dict[str, float]]:
@@ -1120,7 +1166,7 @@ class Pool:
         with self._lock:
             conn = self._idle.pop() if self._idle else None
         if conn is None:
-            conn = connect(self.path, factory=_Pooled)
+            conn = connect(self.path, factory=_Pooled, paced=False)  # pages: a little at a time
             conn.execute(f"PRAGMA cache_size=-{self.CACHE_KIB}")
             conn.pool = self
         return conn
@@ -1263,6 +1309,7 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
         if version and version < len(MIGRATIONS):
             log.warning("Upgrading the database from version %d to %d; on a big index this can take a while.",
                         version, len(MIGRATIONS))
+            _gentle_thread()
             PROGRESS.steps = len(MIGRATIONS) - version
         for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
             started = time.monotonic()
@@ -1297,6 +1344,19 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
 
 
 UPGRADE_CACHE_KIB = 256 * 1024
+
+
+def _gentle_thread() -> None:
+    """An upgrade runs at the lowest CPU and disk priority, in its own thread
+    (the startup thread, which ends with it), besides the pacing every
+    connection has (indexpace.py)."""
+    from . import pace
+
+    pace.set_io_priority("gentle")
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 19)  # Linux: this thread only
+    except (OSError, AttributeError):
+        pass
 
 
 def _split(script: str) -> list[str]:
@@ -1442,7 +1502,7 @@ def web(conn: sqlite3.Connection) -> sqlite3.Connection:
     if side is not None:
         return side
     path = web_path(_index_path(conn))
-    side = _connect(path, factory=WebConn)
+    side = _connect(path, factory=WebConn, paced=False)
     side.execute(f"PRAGMA busy_timeout={WEB_BUSY_MS}")
     key = str(path)
     if key not in _web_ready:
