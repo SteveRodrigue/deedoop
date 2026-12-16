@@ -324,3 +324,27 @@ def test_lean_pairs_resume_after_the_old_table_went(tmp_path, monkeypatch):
     c.close()
     db.init(path)
     _check_lean(path, pairs)
+
+
+def test_lean_pairs_picks_up_where_0_46_0_stopped(tmp_path):
+    """Steve's server stopped answering during 0.46.0's upgrade: after the old
+    table was replaced, with only some new indexes built. The copy must not
+    start again (it would find the folder index gone and similar_pairs_b back)."""
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    db.init(path)  # done once ...
+    c = db.connect(path)
+    for k in ("dist", "size", "name", "folder", "date"):  # ... then back to "only similar_pairs_b built"
+        c.execute(f"DROP INDEX similar_pairs_{k}")
+    c.execute("UPDATE similar_pairs SET pdist = 1")
+    c.execute(f"PRAGMA user_version={LEAN}")
+    copied = []
+    c.close()
+    real = db._report
+    try:
+        db._report = lambda *a: (copied.append(a), real(*a))
+        db.init(path)
+    finally:
+        db._report = real
+    assert copied == []  # nothing copied a second time
+    _check_lean(path, pairs)

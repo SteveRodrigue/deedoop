@@ -38,27 +38,43 @@ def _stats(path):
         c.close()
 
 
-def test_one_full_compaction_then_a_little_at_a_time(unraid, monkeypatch):
+def test_a_new_index_gives_space_back_a_little_at_a_time(unraid, monkeypatch):
     monkeypatch.setattr(compact, "MIN_FREE_BYTES", 1 << 20)
+    assert _stats(unraid.db_path)[0]["auto_vacuum"] == 2  # set when it was made: no full rewrite ever needed
     _fill(unraid.db_path)
-    _drop_most(unraid.db_path)
-    before, _ = _stats(unraid.db_path)
-    assert before["auto_vacuum"] == 0 and before["free"] > 10 << 20
-    res = Compactor(unraid.db_path).run_once()
-    assert res["done"] == "convert"
-    after, ok = _stats(unraid.db_path)
-    assert ok == "ok" and after["auto_vacuum"] == 2 and after["free"] == 0
-    assert after["size"] < before["size"] / 3
-    wal = str(unraid.db_path) + "-wal"
-    assert not os.path.exists(wal) or os.path.getsize(wal) < 1 << 20  # the log is folded in and cut back
-    # from now on the free pages are handed back in small steps
-    _fill(unraid.db_path, tag="b")
     _drop_most(unraid.db_path)
     grown, _ = _stats(unraid.db_path)
     res = Compactor(unraid.db_path).run_once()
     assert res["done"] == "reclaim"
     final, ok = _stats(unraid.db_path)
-    assert ok == "ok" and final["free"] == 0 and final["size"] < grown["size"]
+    assert ok == "ok" and final["free"] == 0 and final["size"] < grown["size"] / 3
+    wal = str(unraid.db_path) + "-wal"
+    assert not os.path.exists(wal) or os.path.getsize(wal) < 1 << 20  # the log is folded in and cut back
+
+
+def _old_index(path):
+    """An index from before incremental compaction: auto_vacuum off."""
+    c = db.connect(path)
+    c.execute("PRAGMA auto_vacuum=NONE")
+    c.execute("VACUUM")
+    c.close()
+
+
+def test_an_old_index_is_never_rewritten_whole(unraid, monkeypatch):
+    """Converting it took one full VACUUM, written back in one step SQLite
+    cannot pause: at full speed on an array disk (Steve, 2026-12-16). Its free
+    pages are left for later writes."""
+    monkeypatch.setattr(compact, "MIN_FREE_BYTES", 1 << 20)
+    _old_index(unraid.db_path)
+    _fill(unraid.db_path)
+    _drop_most(unraid.db_path)
+    before, _ = _stats(unraid.db_path)
+    assert before["auto_vacuum"] == 0 and before["free"] > 10 << 20
+    res = Compactor(unraid.db_path).run_once()
+    assert res["done"] is None and "reused by later writes" in res["why"]
+    after, _ = _stats(unraid.db_path)
+    assert after["size"] == before["size"] and after["auto_vacuum"] == 0
+    assert not hasattr(Compactor, "_convert")
 
 
 def test_nothing_to_give_back_does_nothing(unraid):
@@ -69,32 +85,22 @@ def test_nothing_to_give_back_does_nothing(unraid):
     assert Compactor(unraid.db_path).run_once()["done"] is None
 
 
-def test_not_enough_disk_space_skips_the_full_compaction(unraid, monkeypatch):
-    _fill(unraid.db_path)
-
-    class Usage:
-        free = 1 << 20
-
-    monkeypatch.setattr(compact.shutil, "disk_usage", lambda p: Usage)
-    res = Compactor(unraid.db_path).run_once()
-    assert res["done"] is None and "free next to the index" in res["why"]
-    assert _stats(unraid.db_path)[0]["auto_vacuum"] == 0
-
-
-def test_make_way_stops_a_full_compaction_and_leaves_the_index_as_it_was(unraid):
+def test_make_way_stops_a_compaction_at_once(unraid, monkeypatch):
+    monkeypatch.setattr(compact, "MIN_FREE_BYTES", 1 << 20)
+    monkeypatch.setattr(compact, "STEP_PAGES", 16)
     _fill(unraid.db_path, rows=20000, blob=3000)
     _drop_most(unraid.db_path)
     before, _ = _stats(unraid.db_path)
     started = threading.Event()
 
     class Slow(Compactor):
-        def _convert(self, conn):
+        def _reclaim(self, conn):
             def tick():
                 started.set()
                 time.sleep(0.001)  # a slow disk
                 return 0
-            conn.set_progress_handler(tick, 1000)
-            return super()._convert(conn)
+            conn.set_progress_handler(tick, 100)
+            return super()._reclaim(conn)
 
     comp = Slow(unraid.db_path)
     comp.last_activity -= compact.IDLE_SECONDS + 1
@@ -106,7 +112,7 @@ def test_make_way_stops_a_full_compaction_and_leaves_the_index_as_it_was(unraid)
     assert not comp.running() and time.monotonic() - t0 < 5
     assert comp.last_result["done"] == "interrupted"
     after, ok = _stats(unraid.db_path)
-    assert ok == "ok" and after["auto_vacuum"] == 0 and after["size"] == before["size"]
+    assert ok == "ok" and before["size"] - after["size"] < before["free"]  # stopped part-way, nothing broken
     # the write that asked goes through at once
     c = db.connect(unraid.db_path)
     c.execute("PRAGMA busy_timeout=1000")

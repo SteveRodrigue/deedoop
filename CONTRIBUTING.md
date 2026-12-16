@@ -36,6 +36,32 @@ speed:
 - A pull request that adds work states its worst-case memory, CPU, I/O, disk
   space and time on a big index (about 2M files) on an array disk.
 
+## Gentle on the server, always
+
+Steve, 2026-12-16, after the 0.46.0 upgrade copied 7 GB of the index at full
+speed and his whole server stopped answering: every design, plan and change
+must make sure deedoop cannot starve the server, and limit the damage if it
+ever could, the way gentle scans do.
+
+- Every heavy task is paced, not only scans: upgrades, the compactor, group
+  and pair rebuilds, saved totals, anything that reads or writes much of the
+  index. Work connections from `db.connect` are paced by `indexpace.py`
+  (the drive's busy target from Setup, stepping aside for other programs,
+  writes paid for as they are made); never open the index another way, pass
+  `paced=False` (the web pages' pool only), or replace a connection's
+  progress handler. `tests/test_indexpace.py` fails if anything does.
+- No step SQLite cannot pause may be big: a `DROP` of a large table or index,
+  a full `VACUUM`, a `CREATE INDEX` over millions of rows in one transaction,
+  or a checkpoint of a huge write-ahead log each hit the disk at full speed.
+  Split them (one index at a time, ranges per transaction) and say in the pull
+  request how big the largest one is.
+- Upgrades run at the lowest CPU and disk priority, in batches that commit,
+  and resume from any point.
+- Every plan and pull request says how its heavy work is paced and what its
+  worst-case load is (memory, CPU, disk reads and writes, disk space, time) on
+  Steve's setup: about 2M files plus 8M inside archives, a 13 GB index on an
+  array disk, no cache pool, 12 GB RAM.
+
 ## Frugal with the database
 
 The index is a large SQLite file, often on a spinning array disk where every

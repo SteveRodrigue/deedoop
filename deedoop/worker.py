@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, heartbeat, pace, parity, prune, restarts, scanners, similar, totals
+from . import changes, db, heartbeat, indexpace, pace, parity, prune, restarts, scanners, similar, totals
 from .archive_index import refresh_coverage
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
@@ -244,7 +244,9 @@ def _lower_io_priority(cfg: AppConfig) -> None:
     try:
         c = db.connect(cfg.db_path)
         try:
-            which = pace.pace_of(db.get_settings(c))
+            settings = db.get_settings(c)
+            which = pace.pace_of(settings)
+            indexpace.set_target(settings)  # the index is paced at any scan speed (indexpace.py)
         finally:
             c.close()
     except Exception:  # noqa: BLE001 - no settings yet: be gentle

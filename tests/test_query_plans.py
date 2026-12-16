@@ -33,7 +33,7 @@ BIG = {"files", "hashes", "groups", "group_members", "media", "av", "fingerprint
 _work: contextvars.ContextVar[dict | None] = contextvars.ContextVar("work", default=None)
 
 
-def _watch(conn, stop=None):
+def _watch(conn, stop=None, paced=None):
     def tick() -> int:
         w = _work.get()
         if w is not None:
