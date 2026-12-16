@@ -38,12 +38,12 @@ speed:
 
 ## Gentle on the server, always
 
-Steve, 2026-12-16, after the 0.46.0 upgrade copied 7 GB of the index at full
-speed and his whole server stopped answering: every design, plan and change
+2026-12-16, after the 0.46.0 upgrade copied 7 GB of the index at full
+speed and a user's whole server stopped answering: every design, plan and change
 must make sure deedoop cannot starve the server, and limit the damage if it
 ever could, the way gentle scans do.
 
-- Pacing must hold where Steve runs it: `/config` through `/mnt/user` (FUSE),
+- Pacing must hold on a typical Unraid setup: `/config` through `/mnt/user` (FUSE),
   where the share layer does the disk I/O for deedoop. `indexpace.py` counts
   read/write calls as well as the disk's counters, and waits while the whole
   server is strained (kernel pressure figures, `wait_for_calm`). Call
@@ -64,7 +64,7 @@ ever could, the way gentle scans do.
   and resume from any point.
 - Every plan and pull request says how its heavy work is paced and what its
   worst-case load is (memory, CPU, disk reads and writes, disk space, time) on
-  Steve's setup: about 2M files plus 8M inside archives, a 13 GB index on an
+  the reference setup: about 2M files plus 8M inside archives, a 13 GB index on an
   array disk, no cache pool, 12 GB RAM.
 
 ## Frugal with the database

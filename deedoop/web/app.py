@@ -880,7 +880,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         finally:
             c.close()
 
-    # Browse was removed in 0.43 (Steve, 2026-12-08): Unraid's file manager lists
+    # Browse was removed in 0.43 (2026-12-08): Unraid's file manager lists
     # folders; deedoop keeps what only its index can do (Duplicates, Review,
     # Organize). Old /browse links go to Organize.
     @app.get("/browse")
@@ -1144,7 +1144,7 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
             # the copies of these two photos), nothing more. It used to rebuild
             # the similar groups around the pair too: similar photos chain into
             # big sets, and that walk took minutes per click on a cold 2M-file
-            # index on an array disk (Steve, 2026-12-08). The groups on the
+            # index on an array disk (2026-12-08). The groups on the
             # Duplicates tab only show suggestions; they follow the decisions
             # when the next scan or change rebuilds them. Marks and removals read
             # the decisions themselves (changes.review_removals).

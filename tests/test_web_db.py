@@ -49,9 +49,9 @@ def test_an_older_index_moves_its_accounts_and_settings_once(tmp_path):
     path = tmp_path / "deedoop.db"
     db.init(path)
     c = db.connect(path)
-    auth.create_admin(c, "steve", "a long enough password 1")
+    auth.create_admin(c, "owner", "a long enough password 1")
     db.set_settings(c, {"min_size": 777})
-    auth.event(c, "signin", "steve", "10.0.0.2")
+    auth.event(c, "signin", "owner", "10.0.0.2")
     # as 0.41 left it: the same tables, with these rows, in the index itself
     w = db.web(c)
     rows = {t: w.execute(f"SELECT * FROM {t}").fetchall() for t in db.WEB_TABLES}  # noqa: S608 - fixed names
@@ -68,6 +68,6 @@ def test_an_older_index_moves_its_accounts_and_settings_once(tmp_path):
     there = {r[0] for r in c.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
     assert not there & set(db.WEB_TABLES)
     assert db.get_settings(c)["min_size"] == 777
-    assert auth.the_admin(c)["username"] == "steve"
+    assert auth.the_admin(c)["username"] == "owner"
     assert any(r["event"] == "signin" for r in auth.recent_events(c))
     c.close()

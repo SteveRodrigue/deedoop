@@ -1,6 +1,6 @@
 """Gentle scans keep each disk about N% busy: the read rate follows the
 drive's busy time instead of a fixed 40 MB/s, and the benchmark proposes as many
-disks as fit at that pace (Steve: "scanning all disks at 50% would be no worse
+disks as fit at that pace (a user: "scanning all disks at 50% would be no worse
 than 2 disks at full speed")."""
 
 import os
@@ -140,7 +140,7 @@ def test_setup_saves_the_gentle_limit(unraid):
 
 def test_every_settings_card_has_its_own_save(unraid):
     """Disk mode used to say "saved with Save settings at the end of Schedule,
-    below" (Steve, 2026-12-02): each card of the settings form saves on its own."""
+    below" (2026-12-02): each card of the settings form saves on its own."""
     with make_client(unraid) as client:
         page = client.get("/setup").text
     start = page.index('action="/setup/settings"')

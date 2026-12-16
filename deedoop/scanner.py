@@ -78,7 +78,7 @@ class _Writer:
     changed is written (frugal rule, 2026-12-08): new files, changed ones,
     moved ones, and files and folders found gone. An unchanged file is not
     written at all; 0.43 wrote every file's row at every scan, about 2M row
-    updates on Steve's index. Before a change, dirty.py notes the keys of the
+    updates on a large index. Before a change, dirty.py notes the keys of the
     groups the files are in, so the scan's end rebuilds only those."""
 
     def __init__(self, conn: sqlite3.Connection, root_id: int, run_id: int, batch_seconds: float = BATCH_SECONDS,

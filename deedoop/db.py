@@ -177,7 +177,7 @@ _FILES_FK = re.compile(r"\s+REFERENCES\s+files\s*\(\s*id\s*\)\s+ON\s+DELETE\s+CA
 
 def _set_old_pairs_aside(conn: sqlite3.Connection) -> None:
     """Swap in the lean table and set the old one aside, untouched, instead of
-    dropping it (Steve, 2026-12-16). SQLite throws a table or an index away in
+    dropping it (2026-12-16). SQLite throws a table or an index away in
     one step it cannot pause, reading every page: the old pairs' 7 GB took over
     12 hours through /mnt/user and the server stopped answering. Setting it
     aside reads and writes only the schema, a few pages.
@@ -928,14 +928,14 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX IF NOT EXISTS av_artist ON av(COALESCE(album_artist, artist, ''));
     CREATE INDEX IF NOT EXISTS media_no_gps ON media(file_id) WHERE gps_lat IS NULL;
     """,
-    # Browse is gone (0.43, Steve: Unraid's file manager lists folders): its
+    # Browse is gone (0.43, a user: Unraid's file manager lists folders): its
     # artist index and the totals saved for it go too. Organize's filters keep
     # media_camera, media_taken and media_no_gps.
     """
     DROP INDEX IF EXISTS av_artist;
     DELETE FROM summaries WHERE key IN ('facets', 'music');
     """,
-    # Frugal with the database (Steve, 2026-12-08). A scan writes only the files
+    # Frugal with the database (2026-12-08). A scan writes only the files
     # that changed and rebuilds only the groups they touch: scan_dirty holds the
     # duplicate keys (BLAKE3, image data) and the flags ('flag', b'...') of what
     # changed until the scan's groups are rebuilt, so a stopped scan's changes
@@ -952,13 +952,13 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX IF NOT EXISTS files_seen ON files(last_seen_run);
     CREATE INDEX IF NOT EXISTS files_error ON files(id) WHERE error IS NOT NULL;
     """,
-    # A smaller index (Steve, 2026-12-15: 12.7 GB, 7.3 GB of it similar-photo
+    # A smaller index (2026-12-15: 12.7 GB, 7.3 GB of it similar-photo
     # pairs). Only the pairs Review shows, two loose photos, keep their sort
     # keys; the ~80% with an archive member (kept for the archive coverage)
     # lose them, and the sort indexes hold the shown pairs only. The pairs are
     # copied to a new table in key order and the old one is dropped: the freed
     # pages go back to the disk while nothing runs (compact.py). Cost once on
-    # Steve's index (18M pairs, array disk): read 2.7 GB and write ~1 GB to
+    # A large index (18M pairs, array disk): read 2.7 GB and write ~1 GB to
     # copy, read the 7.3 GB of the old table and indexes to free them, sort and
     # write ~1 GB of indexes; RAM: the upgrade cache (256 MB) and a 10 MB
     # bitmap; disk: ~2 GB more until the old table is gone. About 1 to 2 hours.
@@ -1028,7 +1028,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "quarantine_days": 30,         # quarantined files are deleted after this many days; 0 keeps them
     # Paranoid mode: read both copies again (hash, decode) before a delete, a
     # hardlink or emptying the quarantine. Off: the scan's hash plus unchanged
-    # size and date are trusted (Steve, 2026-12-07).
+    # size and date are trusted (2026-12-07).
     "paranoid_checks": False,
     # Milestone 6.5: what people who are not signed in can see. False: a status
     # page and the sign-in form only. True: every page, read-only.
@@ -1081,7 +1081,7 @@ class Conn(sqlite3.Connection):
 def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn, paced: bool = True) -> sqlite3.Connection:
     """A connection to the index. ``paced`` (every connection but the web
     pages' own): its reads and writes share the index drive's budget, even in
-    the middle of one long statement (indexpace.py, Steve 2026-12-16: every
+    the middle of one long statement (indexpace.py, 2026-12-16: every
     heavy task gentle on the server, like scans)."""
     conn = sqlite3.connect(str(path), timeout=BUSY_MS / 1000, isolation_level=None, check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row

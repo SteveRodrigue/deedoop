@@ -1,6 +1,6 @@
 """Progress lines and heartbeats in a job's log (heartbeat.py).
 
-Steve, 2026-12-06: a spinner and a silent log for a long time is not a good
+2026-12-06: a spinner and a silent log for a long time is not a good
 experience: is deedoop stuck, is it slow, what is going on? A Dashboard
 count ran 19 minutes with only a spinner, and a Change sat 4 h 47 min in
 "Building duplicate groups" with no log line at all."""
@@ -77,7 +77,7 @@ def test_a_moving_disk_gets_a_progress_line_after_a_minute_then_every_five(clock
 
 
 def test_a_quiet_disk_gets_a_heartbeat_at_2_and_5_minutes_then_every_5(clock):
-    """Steve, 2026-12-13: the log said "15 min so far" and then nothing for
+    """2026-12-13: the log said "15 min so far" and then nothing for
     10 minutes (the next heartbeat was due at 30), so the scan looked frozen."""
     st = Status()
     _disk_scan(st)

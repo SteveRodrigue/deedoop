@@ -1,6 +1,6 @@
 """The Dashboard's "In quarantine" tile: files waiting to be deleted for good,
 saved as a total that each change, Undo and emptying moves by what it touched
-(Steve, 2026-12-13: "a counter for in quarantine files, so we see what could
+(2026-12-13: "a counter for in quarantine files, so we see what could
 be deleted"). Never counted by a page, and never counted again by a scan."""
 
 from deedoop import changes, db, totals

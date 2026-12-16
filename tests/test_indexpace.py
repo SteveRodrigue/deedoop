@@ -1,4 +1,4 @@
-"""Every heavy task on the index is gentle on the server (Steve, 2026-12-16:
+"""Every heavy task on the index is gentle on the server (2026-12-16:
 the 0.46.0 upgrade copied 7 GB of pairs at full speed and his whole server
 stopped answering). Connections opened for work are paced, even inside one
 long statement; only the web pages' own connections are not."""
@@ -86,7 +86,7 @@ def test_writes_count_twice(tmp_path, monkeypatch):
 def test_io_through_the_share_layer_is_paid_for(tmp_path, monkeypatch):
     """/config through /mnt/user (Unraid's default) is a FUSE file: shfs reads
     and writes the disk, and this thread's storage counters stay at 0. 0.47.0
-    paced nothing there and Steve's server stopped answering (2026-12-16)."""
+    paced nothing there and a user's server stopped answering (2026-12-16)."""
     _proc_io(tmp_path, monkeypatch, "rchar: 300000000\nwchar: 100000000\nread_bytes: 0\nwrite_bytes: 0\n")
     now = indexpace._io_so_far(1)
     assert indexpace._cost((0, 0, 0, 0), now) == 300_000_000 + 2 * 100_000_000

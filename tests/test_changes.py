@@ -157,7 +157,7 @@ def test_paranoid_mode_reads_both_copies_before_a_delete(unraid, conn, dups):
 
 
 def test_quarantine_moves_without_reading_the_files(unraid, conn, dups, monkeypatch):
-    """Steve's 3.1 GB videos took about a minute each: both copies were read
+    """A large 3.1 GB videos took about a minute each: both copies were read
     again before the rename. The move reads nothing; emptying the quarantine
     reads both, shows how far it got, then deletes."""
     m = dups
@@ -192,7 +192,7 @@ def test_quarantine_moves_without_reading_the_files(unraid, conn, dups, monkeypa
 
 
 def test_without_paranoid_mode_nothing_is_read_again(unraid, conn, dups, monkeypatch):
-    """Steve (2026-12-07): a file that was hashed, then quarantined, is safe
+    """2026-12-07: a file that was hashed, then quarantined, is safe
     to delete. Off by default, the re-read is skipped for a delete and when the
     quarantine is emptied; a kept copy that changed or vanished still stops it."""
     m = dups
@@ -387,7 +387,7 @@ def test_review_decisions_become_marks(unraid, conn, photos):  # noqa: F811
 
 
 # -- every copy: "Mark all for removal" and "Remove both" (v0.24.0) -----------------
-# Found live: an old podcast stored twice that Steve wants none of. Marking every
+# Found live: an old podcast stored twice that the user wants none of. Marking every
 # copy has no kept copy to check against, so the Changes screen says so plainly
 # and quarantine still lets it be undone.
 

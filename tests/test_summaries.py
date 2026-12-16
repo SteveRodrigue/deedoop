@@ -144,7 +144,7 @@ def test_archive_list_starts_from_the_archives_not_every_file(unraid, conn):
 
 
 def test_rebuilt_groups_are_counted_again_while_the_scan_still_runs(unraid, conn):
-    # Steve's scan built its groups, then spent a long time on similar photos
+    # A user's scan built its groups, then spent a long time on similar photos
     # while the dashboard still showed 0 copies from before.
     rev = [None]
     s = summaries.Summaries(unraid.db_path, wait=5, running_every=3600, running_rev=lambda: rev[0])

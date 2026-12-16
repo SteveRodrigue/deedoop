@@ -1338,7 +1338,7 @@ Milestone 6.5: hardening and sign-in
 
 Milestone 6: remove duplicates and apply plans
 ([#6](https://github.com/SteveRodrigue/deedoop/pull/6)). Write access to `/mnt`
-was turned on only after Steve's OK.
+was turned on only after the maintainer's OK.
 
 ### Added
 

@@ -177,7 +177,7 @@ def test_archive_removal_pages(unraid, conn, hoard):
 
 
 def test_removal_page_reads_the_saved_counts_not_every_member(unraid, conn, hoard, monkeypatch):
-    """Steve's "Remove them..." on 1.9M files: the page worked out every member
+    """A user's "Remove them..." on 1.9M files: the page worked out every member
     of every archive again (284 s cold on a 2M-file index) to list 3 archives
     the Archives tab already knew. It now lists them from the saved counts;
     each is checked member by member just before removal."""

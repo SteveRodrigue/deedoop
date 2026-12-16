@@ -75,12 +75,12 @@ write, so a later step through the Changes screen and `safepath`).
 
 ## Open questions
 
-1. ~~Ship part 1 (offline wider matching) on its own first?~~ Yes (Steve, 2026-12-06).
+1. ~~Ship part 1 (offline wider matching) on its own first?~~ Yes (2026-12-06).
 2. How loose may the offline matching get before Review fills with false
    pairs? This needs testing on a real collection.
 3. ~~Should "same recording, different master" pair automatically, or only when
    lengths are close too?~~ Any length, labelled "Other version" in Review
-   (Steve, 2026-12-06).
+   (2026-12-06).
 4. Ship a project AcoustID key, or ask each user to register one? A project key
    has to be registered under a public name, which touches the no-publishing
    rule.

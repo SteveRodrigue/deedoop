@@ -13,7 +13,7 @@ A gentle scan keeps each disk about ``busy_target_pct`` busy (50% by default,
 see pace.py), so it reads each disk at about that share of its solo speed.
 At that pace more disks fit: the proposal is every disk whose half-speed
 reads, added up, stay within 80% of the most the controller delivered in the
-benchmark and of what the CPU can hash (Steve: "scanning all disks at
+benchmark and of what the CPU can hash (a user: "scanning all disks at
 50% would be no worse than 2 disks at full speed"). A gentle scan with a fixed
 MB/s cap, or a result saved before the busy target, reads at most
 ``pace.SHARED_MAX_DISKS`` disks at once. Nothing is written to the disks; the

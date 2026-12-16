@@ -1,4 +1,4 @@
-"""Frugal with the database (Steve, 2026-12-08): a scan writes only what
+"""Frugal with the database (2026-12-08): a scan writes only what
 changed and rebuilds only what it touched (scanner.py, dirty.py, engine.py)."""
 
 import os

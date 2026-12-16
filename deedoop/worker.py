@@ -639,7 +639,7 @@ class Worker:
             lines: list[tuple[float, str, str]] = []  # drained, not yet written
             told = 0.0
             while not stop.wait(every):
-                # Steve, 2026-12-13: the job held the index write lock for longer
+                # 2026-12-13: the job held the index write lock for longer
                 # than the busy timeout while it rebuilt the groups; the first
                 # "database is locked" ended this loop, so the job's progress and
                 # log lines were not saved again until it ended. A locked index
