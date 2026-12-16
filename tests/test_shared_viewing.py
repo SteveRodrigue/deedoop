@@ -1,4 +1,4 @@
-"""A second browser stays quick while a scan runs (found live: Steve started a
+"""A second browser stays quick while a scan runs (found live: a user started a
 scan on his PC, then opened deedoop on his phone to watch it, and the phone
 waited seconds to a minute for each page; the index is on a busy array disk).
 

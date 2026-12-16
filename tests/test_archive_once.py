@@ -324,7 +324,7 @@ def test_hash_phase_keeps_the_archive_hashes(unraid, conn, monkeypatch):
 
 
 def test_looking_for_a_twin_never_reads_the_whole_files_table(unraid, conn, monkeypatch):
-    # Steve's index holds ~2 million files on an array disk: the twin lookup and
+    # A large index holds ~2 million files on an array disk: the twin lookup and
     # the copy start from the few archives and the members index (no SCAN files)
     write(unraid.mnt / "disk1/Photos/a.zip", _takeout_zip())
     write(unraid.mnt / "disk2/Photos/b.zip", _takeout_zip())

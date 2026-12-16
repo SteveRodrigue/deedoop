@@ -136,7 +136,7 @@ def test_archives_are_indexed_in_place(unraid, conn, takeout):
 
 def test_members_keep_their_full_hash_only(unraid, conn, takeout):
     """A member is read whole, so its BLAKE3 is all that finds its copies: no
-    quick hash (partial) is kept for it (8M rows nothing read, on Steve's index)."""
+    quick hash (partial) is kept for it (8M rows nothing read, on a large index)."""
     scan(unraid)
     kinds = {r[0] for r in conn.execute(
         "SELECT DISTINCT h.kind FROM files f JOIN hashes h ON h.file_id = f.id WHERE f.container_id != 0")}
@@ -369,7 +369,7 @@ def test_a_big_archive_reports_how_far_in_it_is(tmp_path):
 
 
 def test_tar_names_that_are_not_utf8_are_kept_and_do_not_stop_the_disk(unraid, conn, takeout):
-    # Steve's backup of Python's test folder holds tars with Latin-1 names
+    # A user's backup of Python's test folder holds tars with Latin-1 names
     # (like Lib/test/testtar.tar): tarfile gives them back with surrogates,
     # which SQLite refuses, and that stopped the whole disk's scan.
     b = io.BytesIO()
@@ -402,7 +402,7 @@ def test_a_folder_name_that_is_not_utf8_is_skipped_with_a_warning(unraid, conn, 
 
 
 def _odd_exif_jpeg(im, orientation: int = 6) -> bytes:
-    """A JPEG whose EXIF stores XResolution as raw bytes, as a photo in Steve's
+    """A JPEG whose EXIF stores XResolution as raw bytes, as a photo in a user's
     Takeout did: Pillow's exif_transpose raised "TypeError: bad operand type
     for abs(): 'bytes'" when it rewrote that EXIF."""
     import struct

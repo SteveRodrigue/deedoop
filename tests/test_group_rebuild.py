@@ -1,7 +1,7 @@
 """Rebuilding the exact-copy and photo groups (engine.rebuild_*_groups).
 
-Steve, 2026-12-13: at the end of a scan, "Building duplicate groups › exact
-copies" ran one query for 46 minutes on his 2M-file index on an array disk
+2026-12-13: at the end of a scan, "Building duplicate groups › exact
+copies" ran one query for 46 minutes on a 2M-file index on an array disk
 (the container log's stack: rebuild_exact_groups). The plan walked the hash
 index in hash order and fetched each file by id in the same loop, one disk
 seek per file, twice. The files are now read once, in id order."""
@@ -116,7 +116,7 @@ def test_files_are_not_fetched_in_hash_order(tmp_path, fn, partial):
 
 
 def test_a_locked_index_does_not_stop_saving_the_jobs_progress_and_log(unraid, monkeypatch):
-    """Steve's container log, 2026-12-13: "progress persist failed ... database
+    """A user's container log, 2026-12-13: "progress persist failed ... database
     is locked" while the job rebuilt the groups; that ended the saving loop, so
     nothing more of the job's progress or log reached the index until it ended."""
     import sqlite3

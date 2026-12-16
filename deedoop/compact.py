@@ -10,7 +10,7 @@ An older index without it keeps its free pages for later writes. Converting it
 took one full ``VACUUM``: a copy of the whole index, then the whole index
 written back through the write-ahead log in one step SQLite cannot pause. On an
 array disk that hits the disk at full speed for as long as it takes, so it is
-not done any more (Steve, 2026-12-16: every heavy task gentle on the server).
+not done any more (2026-12-16: every heavy task gentle on the server).
 
 When it runs: the worker starts it when no job is queued or running and
 nothing changed for ``IDLE_SECONDS`` (no job, no form sent). It runs in its own

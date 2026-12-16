@@ -221,7 +221,7 @@ def test_first_scan_warning_on_the_dashboard(unraid):
 def test_live_paths_keep_the_file_name():
     from deedoop.web.app import tail_path
 
-    assert tail_path("/mnt/disk1/backup/Steve/DESKTOP/Data/photo.jpg") == "…/Data/photo.jpg"
+    assert tail_path("/mnt/disk1/backup/alex/DESKTOP/Data/photo.jpg") == "…/Data/photo.jpg"
     assert tail_path("/mnt/disk1") == "/mnt/disk1" and tail_path(None) == ""
 
 

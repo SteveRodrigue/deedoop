@@ -1,6 +1,6 @@
 """The search for the files to hash in full (engine._candidates, hash_full).
 
-Steve, 2026-12-13: on his 2M-file index on an array disk, phase 9 "Full
+2026-12-13: on a 2M-file index on an array disk, phase 9 "Full
 hashing likely duplicates" sat in "finding files to read" for 20+ minutes in a
 rescan where no file was new: the search read every file of the index (and
 held them in memory) to find a few thousand. It now starts from the quick

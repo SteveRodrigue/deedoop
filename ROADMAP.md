@@ -6,18 +6,18 @@ can change after testing on a real array. What has shipped is in
 
 ## Next
 
-- **A smaller index, part 2** (Steve's 12.7 GB index, December 2026; part 1
+- **A smaller index, part 2** (a 12.7 GB index on a large library, December 2026; part 1
   trimmed the similar-photo pairs). Left, by size on that index:
   - The old similar-photo pairs (~7 GB), set aside unused as
     `similar_pairs_old` instead of dropped: SQLite drops a table or index in
     one step that reads all of it and cannot be paced (12+ hours through
-    /mnt/user on Steve's server, 2026-12-16). Getting the space back means a
+    /mnt/user on a large server, 2026-12-16). Getting the space back means a
     paced copy of everything else into a fresh file, then a swap: needs about
-    6 GB free and a few hours. Steve preferred no second database for now.
+    6 GB free and a few hours. No second database for now (maintainer's decision).
   - Millions of similar-photo pairs: a group of look-alike shots pairs every
     photo with every other (3.75M pairs to review). Keeping each photo's few
     closest matches would cap both the queue and the space. Changes how Review
-    works: Steve's call.
+    works: needs the maintainer's decision.
   - Folder names are stored twice per file (the files table and its path
     index, ~2 GB): a table of folders would keep each once, but its upgrade
     rewrites every file row.

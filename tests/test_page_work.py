@@ -118,7 +118,7 @@ def test_the_changes_list_reads_the_marks_in_size_order(big):
 
 
 def test_a_review_click_saves_the_decision_and_regroups_nothing(big, monkeypatch):
-    """Steve, 2026-12-08: Keep or "Images are different" took minutes on his
+    """2026-12-08: Keep or "Images are different" took minutes on a
     ~2M-file index, because each click rebuilt the similar groups around the
     pair: similar photos chain into sets of tens of thousands, and the click
     walked all of them. A click saves the decision and the Review counts only;

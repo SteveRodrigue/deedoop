@@ -32,7 +32,7 @@ def _counts_wait_for_results(monkeypatch):
 @pytest.fixture(autouse=True)
 def _calm_server(monkeypatch):
     """Index work waits while the whole server is strained (indexpace.py). The
-    test machine's own load is not Steve's server: tests see a calm one, and
+    test machine's own load is not a user's server: tests see a calm one, and
     tests/test_indexpace.py sets the strain it needs."""
     from deedoop import pace
 

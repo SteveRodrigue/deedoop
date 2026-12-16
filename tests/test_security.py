@@ -362,11 +362,11 @@ def test_first_run_needs_the_setup_code_from_the_log(unraid, caplog):
         assert 'name="password"' in r.text
         assert code not in r.text  # SC8: the page carries a ticket, not the code
         ticket = _ticket(r.text)
-        r = client.post("/first-run", data={"ticket": ticket, "username": "steve",
+        r = client.post("/first-run", data={"ticket": ticket, "username": "owner",
                                             "password": TEST_PASSWORD, "password2": TEST_PASSWORD})
-        assert r.status_code == 200 and "steve" in r.text  # signed in, on Setup
+        assert r.status_code == 200 and "owner" in r.text  # signed in, on Setup
         c = db.connect(unraid.db_path)
-        assert db.web(c).execute("SELECT username FROM users").fetchall()[0][0] == "steve"
+        assert db.web(c).execute("SELECT username FROM users").fetchall()[0][0] == "owner"
         c.close()
         # A second admin cannot be created, even with a valid code or the old ticket.
         for data in ({"code": code}, {"ticket": ticket}):

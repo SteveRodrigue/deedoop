@@ -139,7 +139,7 @@ def _masks16(radius: int) -> list[int]:
 
 # Comparisons worked out in one numpy step. Each costs about 80 bytes of
 # temporary arrays, so a step stays near 20 MB whatever the number of photos.
-# Steve's scan #29 (2026-12-13) was killed for memory here: one step built
+# A user's scan #29 (2026-12-13) was killed for memory here: one step built
 # arrays as long as every photo times its bucket (1.4 GB on 1.3M random
 # hashes, several GB on real photos, whose hashes crowd some buckets).
 CHUNK = 1 << 18

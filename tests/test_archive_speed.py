@@ -1,4 +1,4 @@
-"""Archives "would literally take weeks, months" (Steve, 2026-12-13): a gentle
+"""Archives "would literally take weeks, months" (2026-12-13): a gentle
 scan paused far more than it should. Unraid's own parity reads, deedoop's web
 pages and deedoop's own reads counted a second late all looked like "another
 program reading this disk", each one a 15 s pause; and a drive kept busy by

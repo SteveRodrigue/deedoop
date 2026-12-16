@@ -752,8 +752,8 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
     else:
         # Read only what can need a full hash, smallest set first, each list in
         # file id order so the index and the files table are read front to back.
-        # Steve, 2026-12-13: the old search sat 20+ minutes in "finding files to
-        # read" on his 2M-file index on an array disk. Despite NOT INDEXED, it
+        # 2026-12-13: the old search sat 20+ minutes in "finding files to
+        # read" on a 2M-file index on an array disk. Despite NOT INDEXED, it
         # walked every quick hash in hash order and fetched each file by id:
         # one disk seek per file of the index, twice (for the groups, then for
         # the result), in every rescan, however few files were new. Now:
@@ -964,8 +964,8 @@ def _hash_files(kind: str, only: bool) -> str:  # ``kind``: a fixed name from th
     """The ids of the files a group rebuild must read: those whose ``kind``
     hash another file shares (or, with ``only``, whose hash is in _only).
 
-    Steve, 2026-12-13: "Building duplicate groups › exact copies" ran a single
-    query for 40+ minutes on his 2M-file index on an array disk. The plan
+    2026-12-13: "Building duplicate groups › exact copies" ran a single
+    query for 40+ minutes on a 2M-file index on an array disk. The plan
     walked the hash index in hash order and fetched each file by id in the
     same loop, one disk seek per file, and did it twice (for the groups, then
     for their members). The ids come from the hash index alone, and ``f.id IN

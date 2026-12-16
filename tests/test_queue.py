@@ -32,7 +32,7 @@ def fake_scan(tmp_path, disks, phases, worker, settings=None, candidates=None):
 
 
 def test_a_free_slot_takes_the_next_phase_of_a_disk_that_is_ready(tmp_path):
-    """Steve's example: 2 at a time, 4 disks. Once disk 1 has walked and disks 3
+    """A user's example: 2 at a time, 4 disks. Once disk 1 has walked and disks 3
     and 4 have started, disk 1 reads its photos while disk 2 is still walking."""
     disk1_on_photos = threading.Event()
     events, running, peak = [], set(), [0]
@@ -311,7 +311,7 @@ def test_finding_similar_photos_shows_its_step_and_progress(monkeypatch):
 
 
 def test_a_failed_job_stops_only_its_own_disk(tmp_path):
-    # Steve's scan #9: one disk's job failed, the queue stopped taking jobs while
+    # A user's scan #9: one disk's job failed, the queue stopped taking jobs while
     # disk 1 kept walking, and the idle disks showed "waiting for a free slot".
     done = []
 

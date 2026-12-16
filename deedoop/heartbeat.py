@@ -47,7 +47,7 @@ class Cadence:
 
 
 CADENCES = {
-    # Steve, 2026-12-13: a heartbeat every 15 minutes left the log silent long
+    # 2026-12-13: a heartbeat every 15 minutes left the log silent long
     # enough to wonder whether deedoop had frozen, so a quiet step is mentioned
     # again on the progress lines' own rhythm, for as long as it stays quiet.
     # One short line per disk; it costs nothing to read and one row to keep.

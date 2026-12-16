@@ -4,7 +4,7 @@ deedoop is a duplicate finder for Unraid (Python 3.14 in the image, code kept 3.
 SQLite). It can move and delete files on someone's array, so security rules
 are not optional.
 
-## Safe first: never endanger the host or the data (Steve, 2026-12-08)
+## Safe first: never endanger the host or the data (2026-12-08)
 
 deedoop shares a home server with everything else on it. Being safe and secure
 comes before feeling fast. Found live: 0.42's "Index in RAM" copied the index into
@@ -22,17 +22,17 @@ the container's /tmp at startup and brought a 12 GB Unraid server down.
 - No tricks to make deedoop look faster: no copies of the index, no full-index
   rewrites to reorder pages, and no new modes the user has to configure by hand.
   Speed comes from queries that read less, and from totals saved by jobs.
-- Don't replace or copy what Unraid already does (Steve, 2026-12-08): its
+- Don't replace or copy what Unraid already does (2026-12-08): its
   dashboard, file manager, Docker logs, scheduler, notifications, disk health and
   reverse proxies. Use them or link to them. deedoop does duplicates and what
   only an index of file contents can do.
 - Every PR that adds work says its worst-case cost (memory, CPU, I/O, disk
-  space, time) on Steve's setup: about 2M files, a 1 GB index on an array disk,
+  space, time) on the reference setup: about 2M files, a 1 GB index on an array disk,
   12 GB RAM, no cache pool.
 
-## Gentle on the server, always (Steve, 2026-12-16)
+## Gentle on the server, always (2026-12-16)
 
-The 0.46.0 upgrade copied 7 GB of the index at full speed and Steve's whole
+The 0.46.0 upgrade copied 7 GB of the index at full speed and a user's whole
 server stopped answering. "Make sure the coding guidelines, the design and the
 way we handle this project always proposes solutions that won't starve the
 server or mitigate in case it could happen (like our gentle scanning options)."
@@ -46,7 +46,7 @@ server or mitigate in case it could happen (like our gentle scanning options)."
   /mnt/user (FUSE) the share layer does the disk I/O and a thread's storage
   counters stay at 0 (0.47.0 ran unpaced there). Index work also waits while the
   whole server is strained (`indexpace.wait_for_calm`, kernel PSI); call it before
-  any step SQLite cannot pause. Test pacing as Steve runs it: /config via /mnt/user.
+  any step SQLite cannot pause. Test pacing as the reference setup runs it: /config via /mnt/user.
 - Never `DROP` a big table or index to free space: set it aside unused
   (`db._set_old_pairs_aside`). The 0.46.0 pairs drop ran 12+ hours unpaced.
 - No big step SQLite cannot pause: a `DROP` of a big table or index, a full
@@ -54,11 +54,11 @@ server or mitigate in case it could happen (like our gentle scanning options)."
   checkpoint. Split them and state the largest one.
 - Upgrades: lowest CPU and disk priority, batched, resumable from any point.
 - Every plan and PR states how its heavy work is paced and its worst-case load
-  on Steve's setup (2M files + 8M archive members, 13 GB index on an array
-  disk, no cache pool, 12 GB RAM). A plan that cannot be paced needs Steve's
-  approval first.
+  on the reference setup (2M files + 8M archive members, 13 GB index on an array
+  disk, no cache pool, 12 GB RAM). A plan that cannot be paced needs the
+  maintainer's approval first.
 
-## Frugal with the database (Steve, 2026-12-08)
+## Frugal with the database (2026-12-08)
 
 The index is about 1 GB of SQLite on a spinning array disk, with no SSD and no
 cache pool: every page SQLite reads cold costs a seek, and every write also

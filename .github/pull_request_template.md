@@ -15,7 +15,7 @@
 - [ ] SC9: new dependencies justified, `make lock` run, pip-audit clean
 - [ ] SC10: security changes have tests that fail without them
 - [ ] Safe first (CONTRIBUTING.md): resources bounded, nothing heavy at startup, worst-case cost stated if it adds work, nothing Unraid already does
-- [ ] Gentle on the server (CONTRIBUTING.md): every heavy task paced (index work through `db.connect`, never `paced=False`), no big step SQLite cannot pause, and this PR states how its heavy work is paced and its worst-case load on Steve's setup
+- [ ] Gentle on the server (CONTRIBUTING.md): every heavy task paced (index work through `db.connect`, never `paced=False`), no big step SQLite cannot pause, and this PR states how its heavy work is paced and its worst-case load on the reference setup (CONTRIBUTING.md)
 - [ ] Frugal with the database (CONTRIBUTING.md): reads only what is needed, nothing recounted or rebuilt that did not change, writes batched; repeated work says how often it runs and how many rows it reads and writes
 - [ ] Behaviour changes: a fragment in `changelog.d/` (no version bump: it is set at merge)
 - [ ] `make ci` passes; screens checked in light and dark, desktop and phone

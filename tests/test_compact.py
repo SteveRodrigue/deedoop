@@ -62,7 +62,7 @@ def _old_index(path):
 
 def test_an_old_index_is_never_rewritten_whole(unraid, monkeypatch):
     """Converting it took one full VACUUM, written back in one step SQLite
-    cannot pause: at full speed on an array disk (Steve, 2026-12-16). Its free
+    cannot pause: at full speed on an array disk (2026-12-16). Its free
     pages are left for later writes."""
     monkeypatch.setattr(compact, "MIN_FREE_BYTES", 1 << 20)
     _old_index(unraid.db_path)

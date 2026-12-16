@@ -1,7 +1,7 @@
-"""Other apps stay responsive while deedoop scans (Steve 2026-12-06: "if I
+"""Other apps stay responsive while deedoop scans (2026-12-06: "if I
 interact with other docker applications like Jellyfin, how can we ensure they
 stay responsive"): a gentle scan stops reading a disk while another program
-reads it (Steve chose a full pause over a trickle),
+reads it (the maintainer chose a full pause over a trickle),
 runs ffmpeg with one thread, suggests a lower CPU share and drops every file it
 read from the page cache."""
 

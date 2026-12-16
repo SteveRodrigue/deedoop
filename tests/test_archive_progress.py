@@ -1,5 +1,5 @@
 """Opening archives: the save after each archive, and progress that never says
-100% while work is left (Steve's disk1 sat at "100.0%, about 0 s left" on the
+100% while work is left (a user's disk1 sat at "100.0%, about 0 s left" on the
 last Takeout zip while it was saved: the save read the whole files table)."""
 
 import re

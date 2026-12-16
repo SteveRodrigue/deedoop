@@ -1,6 +1,6 @@
 """The similar-photo search keeps its memory bounded (safe-first rule).
 
-Steve's scan #29 (2026-12-13) was killed for memory in "Finding similar photos
+A user's scan #29 (2026-12-13) was killed for memory in "Finding similar photos
 › comparing 1,263,678 photos": one search round built arrays as long as every
 photo times the size of its bucket, then every pair, row and tuple was held at
 once. The search now works in steps of ``CHUNK`` comparisons, holds at most

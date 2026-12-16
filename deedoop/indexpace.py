@@ -5,7 +5,7 @@ index itself was not: the database upgrades, the compactor that gives space
 back, group and pair rebuilds and saved totals read and wrote the index as fast
 as the disk went. With the index on an array disk and no cache pool, the 0.46.0
 upgrade (copying 7 GB of similar-photo pairs) did that for an hour and made
-Steve's whole server stop answering (2026-12-16): Docker, the web UI, every
+a user's whole server stop answering (2026-12-16): Docker, the web UI, every
 container on that disk waited behind it, and the kernel's unwritten-data limit
 stalled every program that wrote anything.
 
@@ -30,7 +30,7 @@ code does with it, so a new heavy path cannot forget:
   counters. Through /mnt/user (Unraid's default mapping) the index is a FUSE
   file and the share layer does the disk I/O, so the storage counters stay at
   0: 0.47.0 counted only those and its upgrade ran unpaced there, again
-  leaving Steve's server unable to open a terminal (2026-12-16).
+  leaving a user's server unable to open a terminal (2026-12-16).
 * Whatever the pace, index work also waits while the whole server is strained
   (:func:`wait_for_calm`, the kernel's pressure figures): a safety net for
   what the drive's busy share cannot see (parity, the share layer, memory).
@@ -120,7 +120,7 @@ def _io_so_far(tid: int) -> tuple[int, int, int, int] | None:
     Both kinds are needed. With /config mapped through /mnt/user (Unraid's
     default), the index is a FUSE file: the share layer (``shfs``) reads and
     writes the disk for deedoop, so this thread's storage counters stay at 0
-    whatever it does. That left 0.47.0's upgrade unpaced on Steve's server
+    whatever it does. That left 0.47.0's upgrade unpaced on a user's server
     (2026-12-16). The call counters always count; they also count pages the
     kernel already had in memory, which only makes the pace more careful."""
     for path in ("/proc/thread-self/io", f"/proc/self/task/{tid}/io"):

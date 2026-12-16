@@ -29,7 +29,7 @@ appdata. Reading four array disks flat out made other containers stall
   deedoop's threads read (``/proc/self/task/N/io``). Whatever the drive read
   that deedoop did not is another program: Jellyfin playing a film, Plex
   loading posters, a parity update. While that is more than ``OTHERS_BPS``,
-  deedoop does not read that drive at all (Steve chose a full pause over a
+  deedoop does not read that drive at all (the maintainer chose a full pause over a
   trickle, 2026-12-06), until the drive has been free of other readers for
   ``ASIDE_SECONDS``; its other disks keep their pace. Stop and Pause still
   work while a disk waits.
@@ -37,7 +37,7 @@ appdata. Reading four array disks flat out made other containers stall
   seek deedoop made between a player's reads made the player wait. While
   deedoop's own ExifTool or ffmpeg reads (their reads are not the thread's),
   the drive is not judged. Three things are not another program (2026-12-13,
-  Steve: archives "would literally take weeks"): the reads Unraid makes to
+  a user: archives "would literally take weeks"): the reads Unraid makes to
   update parity when anyone writes to the drive (read/modify/write reads as
   much as it writes, so the drive's own writes are taken off), deedoop's web
   process reading the index, and deedoop's own reads that the kernel counted
@@ -501,7 +501,7 @@ def _read(path: Path) -> str | None:
 
 # -- the whole server ---------------------------------------------------------------------
 
-# Hold heavy index work while the server as a whole is stalled (Steve, 2026-12-16:
+# Hold heavy index work while the server as a whole is stalled (2026-12-16:
 # "make sure ... solutions won't starve the server or mitigate in case it could
 # happen"). The kernel's pressure figures (PSI, /proc/pressure) say what share of
 # the last 10 s every running program waited for the disks ("full") or for memory;

@@ -146,7 +146,7 @@ def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None
     # Only the full BLAKE3: a member is read whole anyway, and the quick hash
     # (partial) only picks the files on disk worth reading in full. Kept for
     # every member it was 8M rows, stored twice, that nothing read (0.53 GB of
-    # Steve's 12.8 GB index, 2026-12-15).
+    # A large 12.8 GB index, 2026-12-15).
     m.hashes["blake3"] = sink.b3.digest()
     data = bytes(sink.buf) if sink.buf is not None else None
     sink.buf = None  # one copy in memory, not two, while it is read (issue #86)

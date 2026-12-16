@@ -15,7 +15,7 @@ The keys describe the files as of the last scan, like the pairs themselves.
 Only pairs that Review can show carry keys. A similar-photo pair with a file
 inside an archive only feeds the archive coverage report: its keys stay NULL,
 and the photo pairs' sort indexes hold only keyed pairs (``KEYED``). Keys on
-every pair made the pairs 7.3 GB of Steve's 12.7 GB index (2026-12-15): about
+every pair made the pairs 7.3 GB of a large 12.7 GB index (2026-12-15): about
 18M pairs, 3.75M of them shown, each with its name and folder three times.
 """
 

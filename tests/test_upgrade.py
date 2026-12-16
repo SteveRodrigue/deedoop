@@ -105,7 +105,7 @@ def test_a_restart_in_the_middle_picks_up_where_it_stopped(tmp_path, monkeypatch
 
 
 def test_an_upgrade_from_14_reports_each_step(tmp_path, monkeypatch, caplog):
-    """Steve's case: 14 -> 17 and on, versions 16 and 17 in batches."""
+    """A user's case: 14 -> 17 and on, versions 16 and 17 in batches."""
     path = tmp_path / "deedoop.db"
     _before_fingerprints(path)
     c = db.connect(path)
@@ -267,7 +267,7 @@ def _check_lean(path, pairs, old_names=()):
 
 def _check_set_aside(path, pairs, indexes):
     """The old table is set aside as it was, never dropped (a drop cannot be
-    paced: 12 h on Steve's server), and no longer linked to files."""
+    paced: 12 h on a user's server), and no longer linked to files."""
     c = db.connect(path)
     assert c.execute(f"SELECT COUNT(*) FROM {db.OLD_PAIRS}").fetchone()[0] == len(pairs)
     sql = c.execute("SELECT sql FROM sqlite_master WHERE name = ?", (db.OLD_PAIRS,)).fetchone()[0]
@@ -379,7 +379,7 @@ def test_lean_pairs_picks_up_where_0_46_0_stopped(tmp_path):
 
 @pytest.mark.parametrize("dropped", [0, 1, 3])
 def test_a_drop_cut_short_by_0_47_0_is_never_tried_again(tmp_path, monkeypatch, dropped):
-    """Steve's server, 2026-12-16: the copy was done, then 0.46.0/0.47.0 spent
+    """A user's server, 2026-12-16: the copy was done, then 0.46.0/0.47.0 spent
     over 12 hours dropping the old indexes and was stopped. The upgrade goes on
     without dropping anything: no DROP of the old table or of an old index."""
     path = tmp_path / "deedoop.db"
