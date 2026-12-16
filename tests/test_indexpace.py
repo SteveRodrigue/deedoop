@@ -171,3 +171,18 @@ def test_nothing_turns_the_pacing_off():
         assert "paced=False" not in text, f"{f}: work connections are always paced (indexpace.py)"
         assert "set_progress_handler" not in text, f"{f}: replaces the pacing handler; use db.watch"
         assert "sqlite3.connect(" not in text, f"{f}: open the index with db.connect"
+
+
+def test_activity_counts_what_paced_work_moved(unraid, monkeypatch):
+    indexpace.reset()
+    monkeypatch.setattr(indexpace, "_make_budget", lambda path: FakeBudget())
+    monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
+    seen = iter([(0, 0, 0, 0), (0, 5_000_000, 0, 1_000_000), (0, 9_000_000, 0, 1_000_000)])
+    monkeypatch.setattr(indexpace, "_io_so_far", lambda tid: next(seen))
+    for _ in range(3):
+        indexpace.charge(unraid.db_path)
+    a = indexpace.activity()
+    assert (a["read"], a["written"], a["calm_wait"]) == (9_000_000, 1_000_000, None)
+    assert "read 9.0 MB" in indexpace.describe_activity()
+    indexpace.reset()
+    assert indexpace.activity()["read"] == 0

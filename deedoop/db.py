@@ -47,6 +47,8 @@ class Progress:
     total: int = 0
     started: float = 0.0   # time.monotonic() when the step's batches started
     warning: str = ""      # e.g. little free space
+    detail: str = ""       # what part of the step runs now, e.g. "Building index 2 of 6"
+    detail_started: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -60,6 +62,13 @@ class Progress:
 
 
 PROGRESS = Progress()
+
+
+def _part(log: logging.Logger, text: str) -> None:
+    """A new part of the running step: on the waiting page and in the log."""
+    PROGRESS.detail, PROGRESS.detail_started = text, time.monotonic()
+    if PROGRESS.active:
+        log.warning("%s", text)
 
 
 @dataclass(frozen=True)
@@ -251,30 +260,39 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
     conn.execute("PRAGMA foreign_keys=OFF")
     try:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone():
-            top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM files").fetchone()[0]
-            member = np.zeros(top + 1, dtype=bool)
-            cur = conn.execute("SELECT id FROM files WHERE container_id != 0")
-            while rows := cur.fetchmany(100_000):
-                member[np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))] = True
-            conn.create_function("deedoop_loose", 1, lambda i: int(i is not None and (i > top or not member[i])),
-                                 deterministic=True)
             start = conn.execute("SELECT COALESCE(MAX(a), -1) FROM similar_pairs_lean").fetchone()[0]
             end = conn.execute("SELECT COALESCE(MAX(a), -1) FROM similar_pairs").fetchone()[0]
-            first = start
-            PROGRESS.unit = "photo ids"
-            copy = """INSERT INTO similar_pairs_lean(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date)
-                      SELECT a, b, pdist, ddist, CASE WHEN k THEN sort_size END, CASE WHEN k THEN sort_name END,
-                             CASE WHEN k THEN sort_folder END, CASE WHEN k THEN sort_date END
-                      FROM (SELECT *, deedoop_loose(a) AND deedoop_loose(b) AS k FROM similar_pairs
-                            WHERE a > ? AND a <= ? ORDER BY a, b)"""
-            last = [-1]
-            for after, upto in _batch_ranges(start, end, LEAN_PAIRS_BATCH_IDS):
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(copy, (after, upto))
-                conn.execute("COMMIT")
-                _report(log, upto - first, end - first, last)
-                shrink_wal(conn, wait_ms=0, truncate=False)
-            PROGRESS.done, PROGRESS.total = 0, 0
+            if start < end:  # a copy done before a stop needs no list of members
+                top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM files").fetchone()[0]
+                member = np.zeros(top + 1, dtype=bool)
+                _part(log, "Listing the files inside archives (their pairs lose their sort keys)")
+                seen = [0]
+                with heartbeat.ticking(log, PROGRESS.detail, detail=lambda: f"{seen[0]:,} files listed"):
+                    cur = conn.execute("SELECT id FROM files WHERE container_id != 0")
+                    while rows := cur.fetchmany(100_000):
+                        member[np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))] = True
+                        seen[0] += len(rows)
+                        PROGRESS.detail = f"Listing the files inside archives: {seen[0]:,} so far"
+                log.warning("%s files inside archives listed", f"{seen[0]:,}")
+                conn.create_function("deedoop_loose", 1,
+                                     lambda i: int(i is not None and (i > top or not member[i])), deterministic=True)
+                first = start
+                PROGRESS.unit = "photo ids"
+                _part(log, "Copying the pairs to the smaller table")
+                copy = """INSERT INTO similar_pairs_lean(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date)
+                          SELECT a, b, pdist, ddist, CASE WHEN k THEN sort_size END, CASE WHEN k THEN sort_name END,
+                                 CASE WHEN k THEN sort_folder END, CASE WHEN k THEN sort_date END
+                          FROM (SELECT *, deedoop_loose(a) AND deedoop_loose(b) AS k FROM similar_pairs
+                                WHERE a > ? AND a <= ? ORDER BY a, b)"""
+                last = [-1]
+                for after, upto in _batch_ranges(start, end, LEAN_PAIRS_BATCH_IDS):
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(copy, (after, upto))
+                    conn.execute("COMMIT")
+                    _report(log, upto - first, end - first, last)
+                    shrink_wal(conn, wait_ms=0, truncate=False)
+                PROGRESS.done, PROGRESS.total = 0, 0
+            _part(log, "Setting the old pairs table aside (not dropped: that cannot be paced)")
             _set_old_pairs_aside(conn)
             shrink_wal(conn, wait_ms=1000)
         PROGRESS.label = "Building the pairs' indexes again"
@@ -285,9 +303,14 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
         conn.execute("PRAGMA temp_store=FILE")
         try:
             stmts = _split(PAIR_INDEXES)
-            for stmt in stmts:  # one index per transaction: a restart keeps those built
+            for n, stmt in enumerate(stmts, 1):  # one index per transaction: a restart keeps those built
+                name = stmt.split()[5] if stmt.upper().startswith("CREATE INDEX IF NOT EXISTS") else ""
+                if name and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                                         (name,)).fetchone():
+                    continue  # built before a stop
+                _part(log, f"Building index {n} of {len(stmts)} ({name})")
                 indexpace.wait_for_calm(force=True)
-                with heartbeat.ticking(log, PROGRESS.label):
+                with heartbeat.ticking(log, PROGRESS.detail, detail=indexpace.describe_activity):
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(stmt)
                     conn.execute("COMMIT")
@@ -342,7 +365,7 @@ def _run_batched(conn: sqlite3.Connection, path: Path | str, m: Batched, version
     conn.execute("COMMIT")
     PROGRESS.started = time.monotonic()
     m.batches(conn, log)
-    PROGRESS.done, PROGRESS.total, PROGRESS.unit = 0, 0, ""
+    PROGRESS.done, PROGRESS.total, PROGRESS.unit, PROGRESS.detail = 0, 0, "", ""
     PROGRESS.label = {"fingerprints": "Rebuilding the hash index",
                       "review_sort": "Building the Review sort indexes"}.get(m.name, m.label)
     if PROGRESS.active:
@@ -1349,6 +1372,7 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
             if version:
                 PROGRESS.step, PROGRESS.version, PROGRESS.done, PROGRESS.total = i - version, i, 0, 0
                 PROGRESS.label = script.label if isinstance(script, Batched) else "Upgrading the database"
+                PROGRESS.detail = ""
                 PROGRESS.unit = script.unit if isinstance(script, Batched) else ""
                 PROGRESS.started = started
                 log.warning("Database version %d: %s", i, PROGRESS.label)

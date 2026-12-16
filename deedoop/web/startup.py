@@ -11,6 +11,7 @@ takes no input, so it needs no sign-in (SC1, SC8).
 
 from __future__ import annotations
 
+import collections
 import html
 import logging
 import sqlite3
@@ -18,8 +19,9 @@ import threading
 import time
 from collections.abc import Callable
 
-from .. import db
+from .. import db, indexpace
 from ..buildinfo import build_label
+from ..control import fmt_bytes, fmt_seconds
 
 log = logging.getLogger("deedoop.startup")
 
@@ -36,6 +38,10 @@ h1 { font-size: 20px; margin: 0 0 8px; } p { margin: 8px 0; } .muted { color: va
 progress { width: 100%; height: 12px; accent-color: #0f766e; }
 .warn { border-left: 4px solid #b45309; padding: 4px 0 4px 12px; }
 .build { margin-top: 12px; text-align: center; }
+h2 { font-size: 15px; margin: 16px 0 4px; }
+pre.log { margin: 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap;
+  overflow-wrap: anywhere; color: var(--muted); }
 </style></head>
 <body><main><section>
 <h1>{title}</h1>
@@ -51,7 +57,7 @@ can take several minutes, longer if the appdata folder is on an array disk rathe
 {now}
 <p class="muted">This page reloads by itself every 5 seconds. Please leave the container running: a restart
 redoes the step it was on, except the biggest ones, which carry on where they stopped. The container log
-(Docker tab, deedoop icon, Logs) shows each step.</p>"""
+(Docker tab, deedoop icon, Logs) has every line.</p>"""
 FAILED_TITLE = "deedoop could not open its database"
 FAILED_BODY = """<p><strong>{problem}</strong></p>
 <p>The container log (Docker tab, deedoop icon, Logs) has the details. Restart the container once the cause is
@@ -86,18 +92,26 @@ HEADERS = [
 
 
 class _LastStep(logging.Handler):
-    """Keeps the last message of the database upgrade, to show on the page. Only
-    ``deedoop.db`` and ``deedoop.startup``: never the setup code (SC8)."""
+    """Keeps the last messages of the database upgrade, to show on the page
+    (Steve, 2026-12-16: "when it takes a long time, the user doesn't have any
+    clue on what is going on"). Only ``deedoop.db``, ``deedoop.indexpace`` and
+    ``deedoop.startup``, the upgrade's own words: never the setup code (SC8).
+    At most ``LINES`` lines of ``LINE_CHARS`` characters each."""
 
-    SOURCES = ("deedoop.db", "deedoop.startup")
+    SOURCES = ("deedoop.db", "deedoop.indexpace", "deedoop.startup")
+    LINES = 8
+    LINE_CHARS = 240
 
     def __init__(self) -> None:
         super().__init__(logging.INFO)
         self.step = "opening the database"
+        self.lines: collections.deque[tuple[float, str]] = collections.deque(maxlen=self.LINES)
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.name in self.SOURCES:
-            self.step = record.getMessage()
+            msg = record.getMessage()[: self.LINE_CHARS]
+            self.step = msg
+            self.lines.append((record.created, msg))
 
 
 class StartupGate:
@@ -156,23 +170,53 @@ class StartupGate:
                 .replace("{build}", html.escape(build_label())))
 
     def _now(self) -> str:
-        """The upgrade step with its progress, else the last line it logged."""
+        """The upgrade step with its progress, the part of it running now, what
+        it has read and written, and the last lines it logged. All from memory:
+        nothing is read from the index to draw it."""
         p = db.PROGRESS
         if not p.active:
-            return f"<p><strong>Now: {html.escape(self._step.step)}</strong></p>"
+            return f"<p><strong>Now: {html.escape(self._step.step)}</strong></p>" + self._log()
         out = [f"<p><strong>Step {p.step} of {p.steps}: {html.escape(p.label)}</strong></p>"]
+        now = time.monotonic()
+        if p.detail:
+            since = f" (for {fmt_seconds(now - p.detail_started)})" if p.detail_started else ""
+            out.append(f"<p>{html.escape(p.detail + since)}</p>")
         pct = p.percent()
         if pct is not None:
             line = f"{pct:.0f}% ({p.done:,} of {p.total:,}{' ' + p.unit if p.unit else ''})"
-            left = eta(time.monotonic() - p.started, pct)
+            left = eta(now - p.started, pct)
             if left:
                 line += f" · {left}"
             out.append(f'<progress max="100" value="{pct:.1f}">{pct:.0f}%</progress>\n<p>{html.escape(line)}</p>')
-        else:
-            out.append(f"<p class=\"muted\">{html.escape(self._step.step)}</p>")
+        act = self._activity()
+        if act:
+            out.append(f'<p class="muted">{html.escape(act)}</p>')
         if p.warning:
             out.append(f'<p class="warn">{html.escape(p.warning)}</p>')
-        return "\n".join(out)
+        return "\n".join(out) + self._log()
+
+    @staticmethod
+    def _activity() -> str:
+        a = indexpace.activity()
+        if not a["read"] and not a["written"] and not a["calm_wait"]:
+            return ""
+        bits = [f"So far the upgrade has read {fmt_bytes(a['read'])} and written {fmt_bytes(a['written'])}"]
+        if a["rate"] is not None:
+            bits[0] += f" ({fmt_bytes(int(a['rate']))}/s over the last minute)"
+        text = bits[0] + "."
+        if a["slept"] >= 1:
+            text += f" It has paused {fmt_seconds(a['slept'])} in all to stay gentle on the server."
+        if a["calm_wait"]:
+            text += (f" Now waiting for the server to calm down ({a['calm_wait']['why']}), "
+                     f"for {fmt_seconds(a['calm_wait']['seconds'])}.")
+        return text
+
+    def _log(self) -> str:
+        lines = list(self._step.lines)
+        if not lines:
+            return ""
+        text = "\n".join(f"{time.strftime('%H:%M', time.localtime(t))}  {m}" for t, m in lines)
+        return f'<h2>Latest from the log</h2>\n<pre class="log">{html.escape(text)}</pre>'
 
 
     async def _lifespan(self, receive, send) -> None:

@@ -406,3 +406,32 @@ def test_a_drop_cut_short_by_0_47_0_is_never_tried_again(tmp_path, monkeypatch, 
     drops = [s for s in statements if s.lstrip().upper().startswith("DROP")]
     assert not [s for s in drops if "similar_pairs" in s and "sp_" not in s], drops
     _check_set_aside(path, pairs, [n for n in OLD_INDEXES if n not in order[:dropped]])
+
+
+def test_lean_pairs_say_each_part_and_skip_the_member_list_once_copied(tmp_path, caplog):
+    """A copy finished before a stop needs no list of archive members (8M ids
+    on Steve's index): straight to setting aside and the indexes, each one
+    named in the log and on the waiting page."""
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    c = db.connect(path)
+    c.execute(db.LEAN_PAIRS_TABLE)
+    c.execute("INSERT INTO similar_pairs_lean SELECT a, b, pdist, ddist, CASE WHEN a % 2 = 0 AND b % 2 = 0 THEN "
+              "sort_size END, CASE WHEN a % 2 = 0 AND b % 2 = 0 THEN sort_name END, CASE WHEN a % 2 = 0 AND "
+              "b % 2 = 0 THEN sort_folder END, CASE WHEN a % 2 = 0 AND b % 2 = 0 THEN sort_date END FROM similar_pairs")
+    c.close()
+    with caplog.at_level(logging.WARNING, logger="deedoop.db"):
+        db.init(path)
+    assert "Listing the files inside archives" not in caplog.text
+    assert "Setting the old pairs table aside" in caplog.text
+    assert "Building index 1 of 6 (sp_b)" in caplog.text and "Building index 6 of 6 (sp_date)" in caplog.text
+    _check_lean(path, pairs)
+
+
+def test_lean_pairs_list_members_when_copying(tmp_path, caplog):
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    with caplog.at_level(logging.WARNING, logger="deedoop.db"):
+        db.init(path)
+    assert "30 files inside archives listed" in caplog.text and "Copying the pairs" in caplog.text
+    _check_lean(path, pairs)

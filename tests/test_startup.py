@@ -161,3 +161,33 @@ def test_a_failed_start_says_what_to_do_without_the_raw_error():
         assert r.status_code == 503 and "could not open its database" in r.text
         assert "is damaged" in r.text and "/config/secret/path" not in r.text  # SC8
         assert 'content="30"' in r.text and "getting its database ready" not in r.text
+
+
+def test_a_long_upgrade_shows_its_part_activity_and_latest_log_lines(monkeypatch):
+    """Steve, 2026-12-16: the page said only the step's name for hours. It now
+    shows the part running, what the upgrade read and wrote, whether it waits
+    for the server, and its last log lines: all from memory (SC8: only the
+    upgrade's own loggers)."""
+    from deedoop import db, indexpace
+
+    release = threading.Event()
+    gate = StartupGate(lambda: (release.wait(10), FastAPI())[1])
+    monkeypatch.setattr(db, "PROGRESS", db.Progress(step=1, steps=1, label="Making the similar-photo pairs smaller"))
+    db.PROGRESS.detail, db.PROGRESS.detail_started = "Building index 3 of 6 (sp_size)", time.monotonic() - 125
+    monkeypatch.setattr(indexpace, "activity", lambda: {
+        "read": 1_500_000_000, "written": 300_000_000, "rate": 2_000_000, "slept": 600.0,
+        "calm_wait": {"seconds": 30.0, "why": "programs all waiting for the disks 55% of the time"}})
+    with TestClient(gate) as client:
+        for i in range(12):
+            logging.getLogger("deedoop.db").warning("line %d <i>", i)
+        logging.getLogger("deedoop.indexpace").warning("The server is struggling")
+        logging.getLogger("deedoop.auth").warning("setup code: ABCD")
+        page = client.get("/").text
+        release.set()
+    assert "Step 1 of 1: Making the similar-photo pairs smaller" in page
+    assert "Building index 3 of 6 (sp_size) (for 2 min" in page
+    assert "read 1.5 GB and written 300.0 MB" in page and "/s over the last minute" in page
+    assert "paused 10 min" in page and "waiting for the server to calm down" in page
+    assert "Latest from the log" in page and "line 11 &lt;i&gt;" in page and "The server is struggling" in page
+    assert "line 4 " not in page  # the last eight lines only
+    assert "ABCD" not in page
