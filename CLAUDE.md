@@ -42,6 +42,13 @@ server or mitigate in case it could happen (like our gentle scanning options)."
   `deedoop/indexpace.py` (busy target, step aside, writes paid as made). Never
   open the index another way, pass `paced=False` (web pages' pool only) or
   replace a connection's progress handler; `tests/test_indexpace.py` guards it.
+- Pacing counts read/write calls, not only the disk's own counters: through
+  /mnt/user (FUSE) the share layer does the disk I/O and a thread's storage
+  counters stay at 0 (0.47.0 ran unpaced there). Index work also waits while the
+  whole server is strained (`indexpace.wait_for_calm`, kernel PSI); call it before
+  any step SQLite cannot pause. Test pacing as Steve runs it: /config via /mnt/user.
+- Never `DROP` a big table or index to free space: set it aside unused
+  (`db._set_old_pairs_aside`). The 0.46.0 pairs drop ran 12+ hours unpaced.
 - No big step SQLite cannot pause: a `DROP` of a big table or index, a full
   `VACUUM`, one-transaction `CREATE INDEX` over millions of rows, a huge WAL
   checkpoint. Split them and state the largest one.

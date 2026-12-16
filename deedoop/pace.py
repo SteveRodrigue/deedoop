@@ -499,6 +499,69 @@ def _read(path: Path) -> str | None:
         return None
 
 
+# -- the whole server ---------------------------------------------------------------------
+
+# Hold heavy index work while the server as a whole is stalled (Steve, 2026-12-16:
+# "make sure ... solutions won't starve the server or mitigate in case it could
+# happen"). The kernel's pressure figures (PSI, /proc/pressure) say what share of
+# the last 10 s every running program waited for the disks ("full") or for memory;
+# they count the whole host, also from inside a container. The limits leave room
+# for deedoop's own paced work and stop it when the server is in trouble: the
+# 0.47.0 upgrade left Unraid's terminal unable to open.
+STRAIN_IO_FULL = 40.0    # % of the last 10 s every running program waited for the disks
+STRAIN_MEM_FULL = 10.0   # ... or for memory
+STRAIN_BLOCKED = 8       # without PSI: programs waiting for the disks right now
+STRAIN_CALM = 0.5        # a wait ends below this share of each limit
+
+
+def _psi_full(text: str | None) -> float | None:
+    for line in (text or "").splitlines():
+        if line.startswith("full "):
+            for part in line.split()[1:]:
+                if part.startswith("avg10="):
+                    try:
+                        return float(part[6:])
+                    except ValueError:
+                        return None
+    return None
+
+
+def host_strain(proc: str | Path = "/proc") -> dict[str, float]:
+    """How strained the whole server is: ``io`` and ``memory`` (PSI "full"
+    avg10, %), or ``blocked`` (programs waiting for the disks, /proc/stat)
+    where the kernel has no PSI. Empty when neither can be read."""
+    proc = Path(proc)
+    io, mem = _psi_full(_read(proc / "pressure" / "io")), _psi_full(_read(proc / "pressure" / "memory"))
+    if io is not None or mem is not None:
+        return {k: v for k, v in (("io", io), ("memory", mem)) if v is not None}
+    for line in (_read(proc / "stat") or "").splitlines():
+        if line.startswith("procs_blocked "):
+            try:
+                return {"blocked": float(line.split()[1])}
+            except (IndexError, ValueError):
+                break
+    return {}
+
+
+def strained(strain: dict[str, float], calm: bool = False) -> bool:
+    """Whether ``strain`` is over the limits; with ``calm``, whether it is not
+    yet under ``STRAIN_CALM`` of them (a wait goes on)."""
+    share = STRAIN_CALM if calm else 1.0
+    limits = {"io": STRAIN_IO_FULL, "memory": STRAIN_MEM_FULL, "blocked": STRAIN_BLOCKED}
+    return any(strain.get(k, 0.0) >= limits[k] * share for k in limits)
+
+
+def describe_strain(strain: dict[str, float]) -> str:
+    bits = []
+    if "io" in strain:
+        bits.append(f"programs all waiting for the disks {strain['io']:.0f}% of the time")
+    if "memory" in strain:
+        bits.append(f"for memory {strain['memory']:.0f}%")
+    if "blocked" in strain:
+        bits.append(f"{strain['blocked']:.0f} programs waiting for the disks")
+    return ", ".join(bits) or "no figures"
+
+
 def drives_of(folder: str | Path, proc: str | Path = "/proc", sys_block: str | Path = "/sys/dev/block") -> list[str]:
     """The whole drives (as /proc/diskstats names them) holding ``folder``.
 

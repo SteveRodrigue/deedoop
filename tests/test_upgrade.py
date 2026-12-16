@@ -111,7 +111,7 @@ def test_an_upgrade_from_14_reports_each_step(tmp_path, monkeypatch, caplog):
     c = db.connect(path)
     for t in ("similar_pairs", "media_pairs"):
         for k in ("size", "name", "folder", "date"):
-            c.execute(f"DROP INDEX {t}_{k}")
+            c.execute(f"DROP INDEX {db.review_sort.prefix(t)}_{k}")
         for k in ("size", "name", "folder", "date"):
             c.execute(f"ALTER TABLE {t} DROP COLUMN sort_{k}")
     c.execute("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (1, 2, 0, 0), (3, 4, 1, 1)")
@@ -136,7 +136,7 @@ def test_review_sort_keys_resume_after_a_stop(tmp_path, monkeypatch):
     path = tmp_path / "deedoop.db"
     _before_fingerprints(path)
     c = db.connect(path)
-    c.execute("DROP INDEX similar_pairs_date")
+    c.execute("DROP INDEX sp_date")
     c.execute("ALTER TABLE similar_pairs DROP COLUMN sort_date")  # the stop came after some columns were added
     c.execute("INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (1, 2, 0, 0), (40, 41, 1, 1)")
     c.execute(f"PRAGMA user_version={SORT}")
@@ -221,7 +221,7 @@ def _before_lean_pairs(path, photos=60):
         sort_date TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID""")
     c.execute("CREATE INDEX similar_pairs_b ON similar_pairs(b)")
     c.execute("CREATE INDEX similar_pairs_dist ON similar_pairs(pdist, ddist, a, b)")
-    for stmt in db._split(db.review_sort.index_sql("similar_pairs")):
+    for stmt in db._split(db.review_sort.index_sql("similar_pairs", name="similar_pairs")):
         c.execute(stmt)
     c.execute(f"PRAGMA user_version={LEAN}")
     c.execute("INSERT INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/mnt/disk1/P', 'disk1', '/mnt/user/P', 0)")
@@ -239,7 +239,7 @@ def _before_lean_pairs(path, photos=60):
     return pairs
 
 
-def _check_lean(path, pairs):
+def _check_lean(path, pairs, old_names=()):
     c = db.connect(path)
     assert c.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
     rows = {(r[0], r[1]): tuple(r)[2:] for r in c.execute("SELECT * FROM similar_pairs")}
@@ -252,16 +252,37 @@ def _check_lean(path, pairs):
             assert keys == [None, None, None, None]
     idx = {r[0]: r[1] for r in c.execute("SELECT name, sql FROM sqlite_master WHERE tbl_name = 'similar_pairs' "
                                          "AND type = 'index' AND sql IS NOT NULL")}
-    assert set(idx) == {"similar_pairs_b", "similar_pairs_dist", "similar_pairs_size", "similar_pairs_name",
-                        "similar_pairs_folder", "similar_pairs_date"}
+    assert set(idx) == {"sp_b", "sp_dist", "sp_size", "sp_name", "sp_folder", "sp_date"} | set(old_names)
     for k in ("size", "name", "folder", "date"):
-        assert "WHERE sort_size IS NOT NULL" in idx[f"similar_pairs_{k}"]
+        assert "WHERE sort_size IS NOT NULL" in idx[f"sp_{k}"]
     assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone()
     assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     # the foreign keys still hold: a file that goes takes its pairs along
     c.execute("DELETE FROM files WHERE id = 2")
     assert not c.execute("SELECT 1 FROM similar_pairs WHERE a = 2 OR b = 2").fetchone()
+    assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert c.execute("PRAGMA foreign_key_check").fetchall() == []
     c.close()
+
+
+def _check_set_aside(path, pairs, indexes):
+    """The old table is set aside as it was, never dropped (a drop cannot be
+    paced: 12 h on Steve's server), and no longer linked to files."""
+    c = db.connect(path)
+    assert c.execute(f"SELECT COUNT(*) FROM {db.OLD_PAIRS}").fetchone()[0] == len(pairs)
+    sql = c.execute("SELECT sql FROM sqlite_master WHERE name = ?", (db.OLD_PAIRS,)).fetchone()[0]
+    assert "REFERENCES" not in sql.upper() and "WITHOUT ROWID" in sql
+    assert {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL "
+                                    "AND tbl_name = ?", (db.OLD_PAIRS,))} == set(indexes)
+    c.execute("DELETE FROM files WHERE id = 4")  # a file that goes leaves the set-aside pairs alone
+    assert c.execute(f"SELECT COUNT(*) FROM {db.OLD_PAIRS} WHERE a = 4 OR b = 4").fetchone()[0] > 0
+    # the triggers that name similar_pairs still mean the live table
+    assert not [r for r in c.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger'") if db.OLD_PAIRS in r[0]]
+    c.close()
+
+
+OLD_INDEXES = ("similar_pairs_b", "similar_pairs_dist", "similar_pairs_size", "similar_pairs_name",
+               "similar_pairs_folder", "similar_pairs_date")
 
 
 def test_lean_pairs_keep_keys_only_where_review_shows_them(tmp_path):
@@ -275,6 +296,7 @@ def test_lean_pairs_keep_keys_only_where_review_shows_them(tmp_path):
         assert got == {p for p in pairs if p[0] % 2 == 0 and p[1] % 2 == 0}, sort
     c.close()
     _check_lean(path, pairs)
+    _check_set_aside(path, pairs, OLD_INDEXES)
 
 
 def test_lean_pairs_resume_after_a_stop(tmp_path, monkeypatch):
@@ -310,7 +332,7 @@ def test_lean_pairs_resume_after_the_old_table_went(tmp_path, monkeypatch):
 
     def stop_in_indexes(script):
         out = real_split(script)
-        if "similar_pairs_dist" in script and not built:
+        if "sp_dist" in script and not built:
             built.append(1)
             return out[:2] + ["SELECT stop_here()"]
         return out
@@ -320,31 +342,67 @@ def test_lean_pairs_resume_after_the_old_table_went(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_split", real_split)
     c = db.connect(path)
     assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_lean'").fetchone()
-    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'similar_pairs_folder'").fetchone()
+    assert c.execute("SELECT tbl_name FROM sqlite_master WHERE name = 'similar_pairs_folder'").fetchone()[0] \
+        == db.OLD_PAIRS
     c.close()
     db.init(path)
     _check_lean(path, pairs)
+    _check_set_aside(path, pairs, OLD_INDEXES)
 
 
 def test_lean_pairs_picks_up_where_0_46_0_stopped(tmp_path):
-    """Steve's server stopped answering during 0.46.0's upgrade: after the old
-    table was replaced, with only some new indexes built. The copy must not
-    start again (it would find the folder index gone and similar_pairs_b back)."""
+    """An index 0.46.0 or 0.47.0 finished copying, then renamed, with only
+    some new indexes built (old names, on the live table). The copy must not
+    start again; the indexes it built are kept."""
     path = tmp_path / "deedoop.db"
     pairs = _before_lean_pairs(path)
-    db.init(path)  # done once ...
     c = db.connect(path)
-    for k in ("dist", "size", "name", "folder", "date"):  # ... then back to "only similar_pairs_b built"
-        c.execute(f"DROP INDEX similar_pairs_{k}")
-    c.execute("UPDATE similar_pairs SET pdist = 1")
-    c.execute(f"PRAGMA user_version={LEAN}")
-    copied = []
+    c.execute("PRAGMA foreign_keys=OFF")
+    c.execute("DROP TABLE similar_pairs")  # the old table, small here, as 0.46.0 dropped it
+    c.execute(db.LEAN_PAIRS_TABLE.replace("similar_pairs_lean", "similar_pairs"))
+    c.executemany("INSERT INTO similar_pairs(a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date) "
+                  "VALUES (?, ?, 1, 2, ?, ?, '/mnt/user/P/d', '2020-01-01 00:00:00')",
+                  [(a, b, b if a % 2 == 0 and b % 2 == 0 else None, f"{a}.jpg" if a % 2 == 0 and b % 2 == 0 else None)
+                   for a, b in pairs])
+    c.execute("UPDATE similar_pairs SET sort_folder = NULL, sort_date = NULL WHERE sort_size IS NULL")
+    c.execute("CREATE INDEX similar_pairs_b ON similar_pairs(b)")  # 0.46.0's first index
     c.close()
-    real = db._report
+    copied, real = [], db._report
     try:
         db._report = lambda *a: (copied.append(a), real(*a))
         db.init(path)
     finally:
         db._report = real
     assert copied == []  # nothing copied a second time
-    _check_lean(path, pairs)
+    _check_lean(path, pairs, old_names=("similar_pairs_b",))
+
+
+@pytest.mark.parametrize("dropped", [0, 1, 3])
+def test_a_drop_cut_short_by_0_47_0_is_never_tried_again(tmp_path, monkeypatch, dropped):
+    """Steve's server, 2026-12-16: the copy was done, then 0.46.0/0.47.0 spent
+    over 12 hours dropping the old indexes and was stopped. The upgrade goes on
+    without dropping anything: no DROP of the old table or of an old index."""
+    path = tmp_path / "deedoop.db"
+    pairs = _before_lean_pairs(path)
+    c = db.connect(path)
+    c.execute(db.LEAN_PAIRS_TABLE)
+    c.execute("PRAGMA foreign_keys=OFF")
+    c.execute("INSERT INTO similar_pairs_lean SELECT a, b, pdist, ddist, sort_size, sort_name, sort_folder, sort_date "
+              "FROM similar_pairs")
+    order = ("similar_pairs_folder", "similar_pairs_name", "similar_pairs_date")  # 0.47.0's order
+    for name in order[:dropped]:
+        c.execute(f"DROP INDEX {name}")
+    c.close()
+    statements = []
+    real_connect = db.connect
+
+    def tracing(*a, **k):
+        conn = real_connect(*a, **k)
+        conn.set_trace_callback(statements.append)
+        return conn
+    monkeypatch.setattr(db, "connect", tracing)
+    db.init(path)
+    monkeypatch.setattr(db, "connect", real_connect)
+    drops = [s for s in statements if s.lstrip().upper().startswith("DROP")]
+    assert not [s for s in drops if "similar_pairs" in s and "sp_" not in s], drops
+    _check_set_aside(path, pairs, [n for n in OLD_INDEXES if n not in order[:dropped]])

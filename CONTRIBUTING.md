@@ -43,6 +43,11 @@ speed and his whole server stopped answering: every design, plan and change
 must make sure deedoop cannot starve the server, and limit the damage if it
 ever could, the way gentle scans do.
 
+- Pacing must hold where Steve runs it: `/config` through `/mnt/user` (FUSE),
+  where the share layer does the disk I/O for deedoop. `indexpace.py` counts
+  read/write calls as well as the disk's counters, and waits while the whole
+  server is strained (kernel pressure figures, `wait_for_calm`). Call
+  `wait_for_calm(force=True)` before any step SQLite cannot pause.
 - Every heavy task is paced, not only scans: upgrades, the compactor, group
   and pair rebuilds, saved totals, anything that reads or writes much of the
   index. Work connections from `db.connect` are paced by `indexpace.py`
