@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_job_macros.html" import job_link %}
 {% from "_toast.html" import toast %}
 {% block title %}Changes · deedoop{% endblock %}
 {% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
@@ -50,7 +51,7 @@
     {% set n_go = summ.files - (preview.skipped if preview else 0) %}
     {% set b_go = summ.bytes - ((preview.skips.values() | sum(attribute="bytes")) if preview else 0) %}
     <button {{ "disabled" if not gate.open or active or n_go <= 0 }}>Remove {{ "{:,}".format(n_go) }} {{ "copy" if n_go == 1 else "copies" }} ({{ b_go | bytes }})</button>
-    {% if active %}<span class="muted small">Wait for the current job to finish.</span>{% endif %}
+    {% if active %}<span class="muted small" id="job-wait">Wait for {{ job_link(active) }} to finish.</span>{% endif %}
     </div>
   </form>
 </section>

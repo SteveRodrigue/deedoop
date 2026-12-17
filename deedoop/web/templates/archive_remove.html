@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_job_macros.html" import job_link %}
 {% from "_toast.html" import toast %}
 {% block title %}Remove archives · deedoop{% endblock %}
 {% block toasts %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
@@ -72,7 +73,7 @@
       skipped and stays where it is.
       {% if gate.quarantine_days %}Quarantined archives are deleted after {{ gate.quarantine_days }} days, and you can undo until then.{% else %}Quarantined archives stay until you empty the quarantine.{% endif %}</p>
     <button {{ "disabled" if not gate.open or active }}>Remove {{ sets | length }} {{ "archive" if sets | length == 1 else "archives" }} ({{ total | bytes }})</button>
-    {% if active %}<span class="muted small">Wait for the current job to finish.</span>{% endif %}
+    {% if active %}<span class="muted small" id="job-wait">Wait for {{ job_link(active) }} to finish.</span>{% endif %}
   </form>
   {% else %}
   <p class="muted">{% if one %}This archive is not fully on your disks at this level.{% else %}No archive is fully on your disks at this level.{% endif %}

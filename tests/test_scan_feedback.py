@@ -63,7 +63,7 @@ def test_scan_queues_behind_a_running_job_instead_of_being_dropped(unraid):
     assert len(jobs(unraid)) == 2
     # Signed out, the status card says a scan is queued, not "No scan yet".
     page = TestClient(client.app).get("/login").text
-    assert "A scan starts as soon as the current job finishes" in page and "No scan yet" not in page
+    assert "A scan starts as soon as Benchmark #1 finishes" in page and "No scan yet" not in page
 
 
 def test_scan_with_no_folders_fails_with_a_clear_message(unraid):

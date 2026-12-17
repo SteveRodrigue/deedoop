@@ -1,0 +1,8 @@
+{# The job that holds an action back, named and linked to its log, so a locked
+   button says what it waits for ("Wait for Scan #32 to finish"). #}
+{% macro job_link(job) -%}
+<a href="/log?job={{ job.id }}">{{ job_names.get(job.type, "Job") }} #{{ job.id }}</a>
+{%- endmacro %}
+{% macro job_name(job) -%}
+{{ job_names.get(job.type, "Job") }} #{{ job.id }}
+{%- endmacro %}

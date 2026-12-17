@@ -344,3 +344,21 @@ def test_a_json_file_counts_in_an_archive_that_is_not_a_takeout(unraid, conn):
     a = conn.execute("SELECT a.cov_new, a.media_members FROM archives a JOIN files f ON f.id = a.file_id "
                      "WHERE f.name = 'project.zip'").fetchone()
     assert (a["cov_new"], a["media_members"]) == (1, 2)
+
+
+def test_locked_remove_button_names_and_links_the_blocking_job(unraid, conn, hoard):
+    """With a job running, the locked Remove button says which job it waits for
+    and links to its log, instead of an anonymous "the current job"."""
+    from tests.test_web import make_client
+
+    allow(conn)
+    with make_client(unraid) as client:
+        # Added once the app is up: at start, a "running" job left over is a restart's.
+        conn.execute("INSERT INTO jobs(type, params, state, created_at) VALUES ('scan', '{}', 'running', 0)")
+        jid = conn.execute("SELECT id FROM jobs WHERE state = 'running'").fetchone()["id"]
+        for path in ("/archives/remove", "/setup", "/"):
+            page = client.get(path).text
+            assert f'<a href="/log?job={jid}">Scan #{jid}</a>' in page, path
+            assert "the current job" not in page and "current scan" not in page, path
+        r = client.post("/setup/benchmark", follow_redirects=False)
+        assert f"Scan+%23{jid}" in r.headers["location"]

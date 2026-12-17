@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_job_macros.html" import job_link %}
 {% from "_counting.html" import counting %}
 {% from "_as_of.html" import as_of with context %}
 {% block title %}Dashboard · deedoop{% endblock %}
@@ -22,7 +23,7 @@
     <form method="post" action="/setup/benchmark">{% include "_csrf.html" %}<button {{ "disabled" if active or (parity.op and parity.op.running) }}>Run benchmark</button></form>
     <form method="post" action="/setup/benchmark/dismiss">{% include "_csrf.html" %}<button class="secondary">Not now</button></form>
     {% if parity.op and parity.op.running %}<span class="muted small">It cannot run during Unraid's {{ parity.op.label | lower }}: start it when that ends.</span>
-    {% elif active %}<span class="muted small">It cannot run during a scan: start it when this one finishes.</span>{% endif %}
+    {% elif active %}<span class="muted small">It cannot run while another job reads the disks: start it when {{ job_link(active) }} finishes.</span>{% endif %}
   </div>
   <p class="muted small">You can run it any time from <a href="/setup#benchmark">Setup</a>.</p>
 </section>
