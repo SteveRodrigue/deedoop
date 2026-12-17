@@ -368,3 +368,34 @@ def test_a_job_process_writes_its_stack_when_asked(tmp_path):
     time.sleep(0.5)
     p.kill()
     assert "waiting_in_a_step" in p.communicate()[1]
+
+
+def test_a_folder_being_walked_is_called_a_folder(clock):
+    """Job 32 (2026-12-17) said "1 h 40 min on this file" about a folder."""
+    st = Status()
+    st.reset(job=7, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "group"])
+    st.set(phase="walk")
+    st.disk_phase("disk4", "walk", todo_files=0, todo_bytes=0, done_files=0, done_bytes=0)
+    st.disk("disk4", thread="11", current="/mnt/disk4/backup")
+    w = Watcher(st, "normal", clock=clock)
+    _run(w, clock, 121)
+    (beat,) = _lines(st, "progress")
+    assert "still in the folder /mnt/disk4/backup (2 min in it so far)" in beat, beat
+    assert "this file" not in beat
+
+
+def test_a_heartbeat_says_when_index_work_waits_to_stay_gentle(clock):
+    """Job 32: "still looking through the index" for hours, while its index
+    reads were stepping aside. The heartbeat now says why it is slow."""
+    st = Status()
+    _disk_scan(st)
+    st.disk("disk1", thread="11")
+    st.disk_finding("disk1", "hash_full", 1)
+    st.note(db={"waits": {}, "queries": {}, "paced": {"11": {"waited": 280.0, "why": "aside"},
+                                                      "99": {"waited": 300.0, "why": "strain"}}})
+    w = Watcher(st, "normal", clock=clock)
+    _run(w, clock, 121)
+    (beat,) = _lines(st, "progress")
+    assert "still looking through the index" in beat
+    assert "its index reads waited 4 min of the last 5 min to stay gentle (another program" in beat, beat

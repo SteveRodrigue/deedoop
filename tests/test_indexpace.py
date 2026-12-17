@@ -4,6 +4,7 @@ stopped answering). Connections opened for work are paced, even inside one
 long statement; only the web pages' own connections are not."""
 
 import re
+import time
 from pathlib import Path
 
 from deedoop import db, indexpace, pace
@@ -186,3 +187,60 @@ def test_activity_counts_what_paced_work_moved(unraid, monkeypatch):
     assert "read 9.0 MB" in indexpace.describe_activity()
     indexpace.reset()
     assert indexpace.activity()["read"] == 0
+
+
+def test_the_index_never_steps_aside_from_its_own_reads_through_the_share_layer(unraid, monkeypatch):
+    """Job 32 (2026-12-17): with the index behind /mnt/user, shfs reads the
+    array disk for deedoop and the kernel counts those reads for shfs. The
+    index's governor took them for another program and stepped aside from
+    itself, 15 s at a time: a candidate search and a folder sat for hours."""
+    indexpace.reset()
+    monkeypatch.setattr(indexpace, "_share", lambda path: True)
+    monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
+    drive = [0]
+    monkeypatch.setattr(pace, "drive_io", lambda devices, proc="/proc": (drive[0], 0))
+    monkeypatch.setattr(pace, "_io_read_bytes", lambda path: 0)  # storage counters stay at 0 through FUSE
+    monkeypatch.setattr(indexpace, "_drives", lambda path: ["sdz"])
+    monkeypatch.setattr(pace, "busy_ms", lambda devices, proc="/proc": {"sdz": 0})
+    io = [0]
+    monkeypatch.setattr(indexpace, "_io_so_far", lambda tid: (0, io[0], 0, 0))
+    budget = indexpace._make_budget(unraid.db_path)
+    seen = budget.others()
+    indexpace.charge(unraid.db_path)  # first look
+    for _ in range(3):  # 3 MB of index pages asked for, which shfs read from the disk
+        io[0] += 1_000_000
+        drive[0] += 1_000_000
+        indexpace.charge(unraid.db_path)
+    assert budget.others() - seen == 0  # all of it deedoop's own
+    drive[0] += 5_000_000  # and a real other reader still shows
+    assert budget.others() - seen == 5_000_000
+    indexpace.reset()
+
+
+def test_a_files_reads_are_not_charged_to_the_index_again(unraid, monkeypatch):
+    """A disk thread hashes a file (paid for by its disk's pace), then saves the
+    hash: the index's budget pays for the save, not for the file."""
+    indexpace.reset()
+    budget = FakeBudget()
+    monkeypatch.setattr(indexpace, "_make_budget", lambda path: budget)
+    monkeypatch.setattr(indexpace, "_share", lambda path: False)
+    monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
+    io = [0]
+    monkeypatch.setattr(indexpace, "_io_so_far", lambda tid: (io[0], io[0], 0, 0))
+    indexpace.charge(unraid.db_path)
+    pace.spend(500_000_000)
+    io[0] += 500_000_000 + 64_000  # the file, then a few index pages
+    indexpace.charge(unraid.db_path)
+    assert budget.spent == 64_000
+    indexpace.reset()
+
+
+def test_the_heartbeat_learns_how_long_index_work_waited(monkeypatch):
+    indexpace.reset()
+    indexpace._noted_wait(100.0, "aside")
+    indexpace._noted_wait(20.0, "pace")
+    import threading
+    got = indexpace.thread_waits()[str(threading.get_ident())]
+    assert got == {"waited": 120.0, "why": "aside"}
+    assert indexpace.thread_waits(time.time() + indexpace.WAIT_WINDOW + 1) == {}
+    indexpace.reset()
