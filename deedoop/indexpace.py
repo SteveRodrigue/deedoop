@@ -64,7 +64,10 @@ STRAIN_WAIT_SECONDS = 2.0   # and this often while index work waits for it
 _lock = threading.Lock()
 _budget: pace.Bucket | None = None
 _target = pace.DEFAULT_BUSY_PCT
-_seen: dict[int, tuple[float, tuple[int, int, int, int]]] = {}  # native thread id -> (last look, its I/O so far)
+_seen: dict[int, tuple[float, tuple[int, int, int, int], int]] = {}  # native thread id -> (last look, its I/O, its file reads)
+_via_share: bool | None = None            # the index sits behind /mnt/user (FUSE): shfs reads the disk for us
+_waits: dict[int, collections.deque[tuple[float, float, str]]] = {}  # thread ident -> (end, seconds, why) of its waits
+WAIT_WINDOW = 300.0                       # the heartbeat looks at the waits of the last five minutes
 _strain_seen = -1e9                       # when the server's strain was last looked at
 _read = 0                                 # bytes paced work read and wrote, for the waiting page
 _written = 0
@@ -104,13 +107,31 @@ def _drives(db_path: Path) -> list[str]:
     return sorted(set(drives)) or pace.drives_of(config_dir)
 
 
+def _share(db_path: Path) -> bool:
+    """Whether the index is a FUSE file behind /mnt/user (looked at once)."""
+    global _via_share
+    if _via_share is None:
+        mnt = Path(os.environ.get("DEEDOOP_MNT", "/mnt"))
+        try:
+            _via_share = bool(pace.index_place(Path(db_path).parent, mnt, Path(db_path).name).get("shfs"))
+        except OSError:
+            _via_share = False
+    return _via_share
+
+
 def _make_budget(db_path: Path) -> pace.Bucket:
     devices = _drives(db_path)
     if not devices:
         return pace.Bucket(FALLBACK_BPS, burst=1.0)
 
     def others() -> int | None:
-        io, own = pace.drive_io(devices), pace.own_reads()
+        # Every read deedoop makes is its own on the index's drive, whichever
+        # thread or process makes it, and so are the ones shfs makes for the
+        # index (pace.process_reads). Job 32 (2026-12-17) counted only the
+        # calling thread's storage reads: behind /mnt/user those are 0, so the
+        # index's own reads were "another program" and index work stepped
+        # aside from itself, 15 s at a time, for hours.
+        io, own = pace.drive_io(devices), pace.process_reads()
         if io is None or own is None:
             return None
         return io[0] - own - io[1]  # reads parity makes for a write are not another program
@@ -142,14 +163,18 @@ def _io_so_far(tid: int) -> tuple[int, int, int, int] | None:
     return None
 
 
-def _moved(before: tuple[int, int, int, int], now: tuple[int, int, int, int]) -> tuple[int, int]:
-    """(read, written) between two looks: the larger of the storage and the call counts."""
-    return max(now[0] - before[0], now[1] - before[1], 0), max(now[2] - before[2], now[3] - before[3], 0)
+def _moved(before: tuple[int, int, int, int], now: tuple[int, int, int, int], files: int = 0) -> tuple[int, int]:
+    """(read, written) between two looks: the larger of the storage and the call
+    counts, less ``files``, the bytes of files on /mnt the thread read meanwhile
+    (a disk thread hashes a file, then saves its hash: the file was paid for
+    by that disk's own pace, it is not index work)."""
+    read = max(now[0] - before[0], now[1] - before[1], 0)
+    return max(read - max(files, 0), 0), max(now[2] - before[2], now[3] - before[3], 0)
 
 
-def _cost(before: tuple[int, int, int, int], now: tuple[int, int, int, int]) -> int:
+def _cost(before: tuple[int, int, int, int], now: tuple[int, int, int, int], files: int = 0) -> int:
     """What the I/O between two looks costs, a write counting ``WRITE_WEIGHT`` times."""
-    read, write = _moved(before, now)
+    read, write = _moved(before, now, files)
     return read + WRITE_WEIGHT * write
 
 
@@ -172,18 +197,57 @@ def charge(db_path: Path | str, stop: Callable[[], bool] | None = None) -> None:
             log.warning("This kernel does not count I/O per thread: index work falls back to its batches' pace")
         wait_for_calm(stop)
         return
-    _seen[tid] = (now, io)
-    cost = 0 if last is None else _cost(last[1], io)
+    files = pace.file_reads()
+    _seen[tid] = (now, io, files)
+    cost = 0
     if last is not None:
-        _note(*_moved(last[1], io), now)
+        moved = _moved(last[1], io, files - last[2])
+        cost = moved[0] + WRITE_WEIGHT * moved[1]
+        _note(*moved, now)
+        if _share(Path(db_path)):
+            pace.note_share_reads(moved[0])
     if cost > 0:
+        began = time.monotonic()
+        why = "pace"
         with _lock:  # one budget for the process: two threads share the drive's share
             if _budget is None:
                 _budget = _make_budget(Path(db_path))
-            began = time.monotonic()
+            if getattr(_budget, "aside", False):
+                why = "aside"
             _budget.spend(cost)
-            _slept += time.monotonic() - began
+            waited = time.monotonic() - began
+            _slept += waited
+        _noted_wait(waited, why)
+    began = time.monotonic()
     wait_for_calm(stop)
+    _noted_wait(time.monotonic() - began, "strain")
+
+
+def _noted_wait(seconds: float, why: str) -> None:
+    """Remember this thread's wait for the heartbeat (:func:`thread_waits`)."""
+    if seconds < 0.01:
+        return
+    q = _waits.setdefault(threading.get_ident(), collections.deque(maxlen=2_000))
+    q.append((time.time(), seconds, why))
+
+
+def thread_waits(now: float | None = None) -> dict[str, dict]:
+    """Per thread (ident, as text), how long its index work waited to stay
+    gentle in the last ``WAIT_WINDOW`` seconds and the main reason: 'aside'
+    (another program reads the index's drive), 'strain' (the whole server is
+    struggling) or 'pace' (the drive is at its busy target). For the heartbeat,
+    which says it rather than "still on ..." (job 32, 2026-12-17)."""
+    now = time.time() if now is None else now
+    out: dict[str, dict] = {}
+    for t, q in list(_waits.items()):
+        recent = [(s, why) for end, s, why in list(q) if now - end <= WAIT_WINDOW]
+        if not recent:
+            continue
+        by: dict[str, float] = collections.defaultdict(float)
+        for s, why in recent:
+            by[why] += s
+        out[str(t)] = {"waited": sum(by.values()), "why": max(by, key=by.__getitem__)}
+    return out
 
 
 def wait_for_calm(stop: Callable[[], bool] | None = None, force: bool = False) -> None:
@@ -261,8 +325,11 @@ def describe_activity() -> str:
 
 def reset() -> None:
     """Forget the budget and the threads seen (tests, a new target)."""
-    global _budget, _slept, _strain_seen, _read, _written, _calm_wait
+    global _budget, _slept, _strain_seen, _read, _written, _calm_wait, _via_share
     with _lock:
         _budget, _slept, _strain_seen, _read, _written, _calm_wait = None, 0.0, -1e9, 0, 0, None
+        _via_share = None
+        pace._share_reads = 0
         _seen.clear()
+        _waits.clear()
         _samples.clear()

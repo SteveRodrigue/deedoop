@@ -479,9 +479,39 @@ def helper() -> Iterator[None]:
 def spend(n: int, files: int = 0) -> None:
     """Called by every reader before it reads ``n`` bytes of a file on /mnt,
     with ``files=1`` when it is the first read of a file."""
+    if n > 0:
+        _local.file_bytes = getattr(_local, "file_bytes", 0) + n
     b = getattr(_local, "bucket", None)
     if b is not None and (n > 0 or files):
         b.spend(n, files)
+
+
+def file_reads() -> int:
+    """Bytes of files on /mnt this thread has read so far (what it passed to
+    :func:`spend`). The index's pacing takes them off the thread's I/O counters:
+    a disk thread that hashes a file and then saves its hash must not pay for
+    the file a second time from the index's budget (indexpace.py)."""
+    return getattr(_local, "file_bytes", 0)
+
+
+# Bytes deedoop's index work asked of an index that sits behind /mnt/user
+# (FUSE). The share layer (shfs) reads the array disk for deedoop, so the
+# kernel counts those reads for shfs, not for deedoop: without this tally every
+# index read looked like "another program reads this disk" and index work
+# stepped aside from itself every few seconds (job 32, 2026-12-17).
+_share_reads = 0
+_share_lock = threading.Lock()
+
+
+def note_share_reads(n: int) -> None:
+    global _share_reads
+    if n > 0:
+        with _share_lock:
+            _share_reads += n
+
+
+def share_reads() -> int:
+    return _share_reads
 
 
 def current() -> Bucket | None:
@@ -654,6 +684,18 @@ def _io_read_bytes(path: Path) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def process_reads(proc: str | Path = "/proc") -> int | None:
+    """Bytes deedoop as a whole has had read from storage so far: the job's
+    process with every thread, the web process that started it, and the index
+    reads the share layer made for them. For the index's own drive, where any
+    of deedoop's reads is deedoop's (indexpace.py)."""
+    proc = Path(proc)
+    total = _io_read_bytes(proc / "self" / "io")
+    if total is None:
+        return None
+    return total + (_io_read_bytes(proc / str(os.getppid()) / "io") or 0) + share_reads()
+
+
 def own_reads(proc: str | Path = "/proc") -> int | None:
     """Bytes deedoop's job process has had read from storage so far, less what
     its other disk threads read: this thread's reads plus the index's, the
@@ -665,6 +707,7 @@ def own_reads(proc: str | Path = "/proc") -> int | None:
     if total is None:
         return None
     total += _io_read_bytes(proc / str(os.getppid()) / "io") or 0
+    total += share_reads()  # the index's reads that shfs made for deedoop
     me = threading.get_native_id()
     with _disk_threads_lock:
         others = [t for t in _disk_threads if t != me]

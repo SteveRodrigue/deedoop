@@ -1180,7 +1180,8 @@ def activity() -> dict[str, dict[str, float]]:
     those waiting for the write lock and since when."""
     now = time.time()
     return {"queries": {str(t): q[0] for t, q in list(_queries.items()) if now - q[1] <= QUERY_GAP},
-            "waits": {str(t): since for t, since in list(_waits.items())}}
+            "waits": {str(t): since for t, since in list(_waits.items())},
+            "paced": indexpace.thread_waits(now)}
 
 
 class _Pooled(Conn):

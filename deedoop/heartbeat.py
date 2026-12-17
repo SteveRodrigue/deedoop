@@ -35,6 +35,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from . import indexpace
 from .control import Status, _eta, fmt_bytes, fmt_seconds, phase_name, running_pct
 
 
@@ -56,6 +57,7 @@ CADENCES = {
     "detailed": Cadence(first=60, every=60, beats=(60,), beat_every=60),
 }
 LOG_DETAILS = tuple(CADENCES)
+GENTLE_SHOWN_SECONDS = 60.0  # index waits in the last five minutes worth naming in a heartbeat
 DEFAULT_DETAIL = "normal"
 
 SLOW_FACTOR = 3.0        # a step this many times slower than the last time ...
@@ -95,6 +97,7 @@ class _Subject:
     threads: tuple[str, ...]  # its threads, for the database activity ("" any)
     aside: bool = False
     finding: bool = False
+    folder: bool = False  # ``current`` is a folder being walked, not a file being read
 
 
 class Watcher:
@@ -179,18 +182,40 @@ class Watcher:
         def mine(m: dict[str, float]) -> list[float]:
             return [v for k, v in m.items() if not s.threads or k in s.threads]
         waits, queries = mine(act.get("waits") or {}), mine(act.get("queries") or {})
+        gentle = Watcher._gentle(s, act.get("paced") or {})
         if s.aside:
             return f"paused while another program reads this disk (no progress for {fmt_seconds(quiet)})"
         if waits:
             return (f"waiting for the index write lock for {fmt_seconds(now - min(waits))}: another part of "
                     "deedoop is writing to the index")
         if s.finding:
-            return f"still looking through the index for the files to read ({fmt_seconds(s.elapsed)} so far)"
+            return f"still looking through the index for the files to read ({fmt_seconds(s.elapsed)} so far){gentle}"
         if s.current and s.on_file >= 60:
-            return f"still on {s.current} ({fmt_seconds(s.on_file)} on this file)"
+            if s.folder:
+                return f"still in the folder {s.current} ({fmt_seconds(s.on_file)} in it so far){gentle}"
+            return f"still on {s.current} ({fmt_seconds(s.on_file)} on this file){gentle}"
         if queries:
-            return f"a database query has been running for {fmt_seconds(now - min(queries))}"
-        return f"still working, no progress for {fmt_seconds(quiet)}"
+            return f"a database query has been running for {fmt_seconds(now - min(queries))}{gentle}"
+        return f"still working, no progress for {fmt_seconds(quiet)}{gentle}"
+
+    @staticmethod
+    def _gentle(s: _Subject, paced: dict[str, dict]) -> str:
+        """"; slowed down to stay gentle: ..." when the subject's index work
+        spent a good part of the last minutes waiting (indexpace.thread_waits).
+        Job 32 (2026-12-17) showed "still on ..." for hours while its index
+        reads were stepping aside: the log has to say so."""
+        if not s.threads:
+            return ""
+        got = [paced[t] for t in s.threads if t in paced]
+        waited = sum(g["waited"] for g in got)
+        if waited < GENTLE_SHOWN_SECONDS:
+            return ""
+        why = max(got, key=lambda g: g["waited"])["why"]
+        reason = {"aside": "another program was reading the disk the index is on",
+                  "strain": "the server was struggling",
+                  }.get(why, "the disk the index is on was at its busy target")
+        return (f"; its index reads waited {fmt_seconds(waited)} of the last "
+                f"{fmt_seconds(indexpace.WAIT_WINDOW)} to stay gentle ({reason})")
 
     # -- what to watch -------------------------------------------------------------
 
@@ -211,7 +236,8 @@ class Watcher:
                         name=f"{name}: {phase_name(phase)}", sig=_disk_sig(d), elapsed=elapsed, last_took=took,
                         progress=_disk_progress(d, elapsed, paused), current=d.get("current") or "",
                         on_file=active - d.get("current_since", active) if d.get("current") else 0.0,
-                        threads=thread, aside=now - (d.get("aside_seen") or 0) < ASIDE_RECENT)
+                        threads=thread, aside=now - (d.get("aside_seen") or 0) < ASIDE_RECENT,
+                        folder=phase == "walk")
                 elif d.get("finding"):
                     out[f"{name}:finding:{d['finding']}"] = _Subject(
                         name=f"{name}: {phase_name(d['finding'])}", sig=(), last_took=0.0, progress="", current="",
