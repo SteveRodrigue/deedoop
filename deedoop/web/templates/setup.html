@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_job_macros.html" import job_link %}
 {% from "_toast.html" import toast %}
 {% block title %}Setup · deedoop{% endblock %}
 {% block toasts %}
@@ -176,7 +177,7 @@
       you compare them with these and choose.</p>
     <button type="submit" form="bench-run" class="secondary" {{ "disabled" if active or (parity.op and parity.op.running) }}>Run benchmark</button>
     {% if parity.op and parity.op.running %}<span class="muted small">Available when Unraid's {{ parity.op.label | lower }} ends.</span>
-    {% elif active %}<span class="muted small">Available when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</span>{% endif %}
+    {% elif active %}<span class="muted small">Available when {{ job_link(active) }} finishes.</span>{% endif %}
   </div>
   {% elif bench_rows | selectattr("changed") | list %}
   <p class="bench-note" id="disk-mode-bench">The benchmark of {{ bench.created_at | time }} proposes different settings.
@@ -288,8 +289,8 @@
   {% else %}
     <form method="post" action="/setup/recount">{% include "_csrf.html" %}<button>Recount totals</button></form>
     <p class="muted small">Only needed when the totals look wrong, or after a change was stopped. It reads much of the index:
-      seconds on a small one, several minutes on millions of files from an array disk.{% if active %} It waits until the
-      current job ends.{% endif %}</p>
+      seconds on a small one, several minutes on millions of files from an array disk.{% if active %} It waits until
+      {{ job_link(active) }} ends.{% endif %}</p>
   {% endif %}
 </section>
 
@@ -431,7 +432,7 @@
   {% else %}
     <form method="post" action="/setup/benchmark" id="bench-run">{% include "_csrf.html" %}<button {{ "disabled" if active or (parity.op and parity.op.running) }}>{{ "Run the benchmark again" if bench else "Run benchmark" }}</button></form>
     {% if parity.op and parity.op.running %}<p class="flash warn small" id="bench-parity">Unraid is running a {{ parity.op.label | lower }}: it reads every disk, so the benchmark would measure it too. Run it when the {{ parity.op.label | lower }} ends.</p>
-    {% elif active %}<p class="muted small">The benchmark reads the same disks as a scan, so it waits: run it when the current {{ "scan" if active.type == "scan" else "job" }} finishes.</p>{% endif %}
+    {% elif active %}<p class="muted small">The benchmark reads the same disks as a scan, so it waits: run it when {{ job_link(active) }} finishes.</p>{% endif %}
   {% endif %}
   {% if bench %}
   <h3>Last result <span class="muted small">{{ bench.created_at | time }}</span></h3>

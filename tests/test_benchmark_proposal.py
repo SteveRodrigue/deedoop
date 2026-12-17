@@ -85,9 +85,9 @@ def test_benchmark_refuses_to_start_during_a_scan(unraid):
         c = db.connect(unraid.db_path)
         c.execute("INSERT INTO jobs(type, params, state, created_at) VALUES ('scan', '{}', 'running', 0)")
         r = client.post("/setup/benchmark", follow_redirects=True)
-        assert "cannot run while a scan" in r.text and 'data-toast="err"' in r.text
+        assert "cannot run while Scan #" in r.text and 'data-toast="err"' in r.text
         assert c.execute("SELECT COUNT(*) FROM jobs WHERE type = 'benchmark'").fetchone()[0] == 0
         page = client.get("/setup").text
-        assert "run it when the current scan finishes" in page
+        assert 'run it when <a href="/log?job=' in page
         c.execute("UPDATE jobs SET state = 'done'")
         c.close()

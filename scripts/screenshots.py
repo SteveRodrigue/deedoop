@@ -396,6 +396,10 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("disks-table-light.png", "/", "light", scroll_to="table.disks")
             snap("disks-table-dark.png", "/", "dark", scroll_to="table.disks")
             snap("disks-table-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="table.disks")
+            # A locked Remove button names the running job and links to its log.
+            snap("job-wait-light.png", "/archives/remove", "light", scroll_to="#job-wait")
+            snap("job-wait-dark.png", "/archives/remove", "dark", scroll_to="#job-wait")
+            snap("job-wait-phone.png", "/archives/remove", "light", PHONE, scale=2, mobile=True, scroll_to="#job-wait")
         client.post("/scan/stop")
         if extra:  # page totals: the "As of" line and Setup's Recount totals card
             wait_idle(client)

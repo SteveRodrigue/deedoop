@@ -338,6 +338,9 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
         st = (totals.read(c, "dashboard").value or {}).get("stats", {})
         return {"scanning": scan is not None and scan["state"] == "running",
                 "scan_queued": scan is not None and scan["state"] == "queued", "busy": active is not None,
+                # The job a queued scan waits for, by name only: no file names or paths (SC8).
+                "blocker": f"{worker_job_names.get(active['type'], 'Job')} #{active['id']}"
+                if active and active["type"] != "scan" else "",
                 "last_scan": last["finished_at"] if last else None, "last_state": last["state"] if last else "",
                 "files": st.get("files", 0), "groups": st.get("groups", 0), "wasted": st.get("total_wasted", 0)}
 
@@ -789,9 +792,10 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     def setup_benchmark():
         c = conn()
         try:
-            if db.active_job(c) is not None:
+            if (blocker := db.active_job(c)) is not None:
                 # It reads the same disks as a scan, so the numbers would be wrong.
-                err = "The benchmark cannot run while a scan or another job is running. Run it when that finishes."
+                name = f"{worker_job_names.get(blocker['type'], 'Job')} #{blocker['id']}"
+                err = f"The benchmark cannot run while {name} is running. Run it when that finishes."
                 return RedirectResponse(f"/setup?error={_q(err)}#benchmark", status_code=303)
             if worker.array.running:
                 # A parity check reads every disk too: the benchmark would measure it (parity.py).
