@@ -195,8 +195,9 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
             elif job["type"] in ("action", "undo", "purge"):
                 run = {"action": changes.run_action, "undo": changes.run_undo,
                        "purge": changes.run_purge}[job["type"]]
+                seqs = params.get("seqs")
                 change_ctx = changes.RunContext(cfg.db_path, cfg.mnt, params["action_id"], control, status,
-                                                job_id=job["id"])
+                                                job_id=job["id"], seqs=tuple(seqs) if seqs is not None else None)
                 with totals.quarantine_change(conn, params["action_id"], job["type"], job["id"]):
                     result = run(change_ctx)
             else:

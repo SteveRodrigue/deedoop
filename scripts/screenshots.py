@@ -587,6 +587,15 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             snap("quarantine-tile-light.png", "/", "light", scroll_to="#dash-tiles")
             snap("quarantine-tile-dark.png", "/", "dark", scroll_to="#dash-tiles")
             snap("quarantine-tile-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="#quarantine-tile")
+            # Getting files back: Undo on each History row, and Restore selected on the change's page.
+            aid = dbc.execute("SELECT MAX(id) FROM actions").fetchone()[0]
+            snap("undo-history-light.png", "/changes", "light", scroll_to="#history")
+            snap("undo-history-dark.png", "/changes", "dark", scroll_to="#history")
+            snap("undo-history-phone.png", "/changes", "light", PHONE, scale=2, mobile=True, scroll_to="#history")
+            snap("restore-selected-light.png", f"/changes/{aid}", "light", scroll_to="#items")
+            snap("restore-selected-dark.png", f"/changes/{aid}", "dark", scroll_to="#items")
+            snap("restore-selected-phone.png", f"/changes/{aid}", "dark", PHONE, scale=2, mobile=True,
+                 scroll_to="#items")
         browser.close()
 
 

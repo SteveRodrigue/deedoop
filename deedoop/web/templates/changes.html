@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_job_macros.html" import job_link %}
+{% from "_job_macros.html" import job_link, job_name %}
 {% from "_toast.html" import toast %}
 {% block title %}Changes · deedoop{% endblock %}
 {% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
@@ -109,7 +109,9 @@
   <h2>History</h2>
   {% if actions %}
   <table>
-    <thead><tr><th>Change</th><th>State</th><th class="num hide-phone">Done</th><th class="hide-phone">In quarantine</th><th class="col-mtime">When</th></tr></thead>
+  {% set waits_for = job_name(active) if active else "" %}
+  {% if waits_for and gate.open %}<p class="muted small">{{ job_link(active) }} is running. deedoop runs one job at a time, so an Undo you start now waits until it finishes.</p>{% endif %}
+    <thead><tr><th>Change</th><th>State</th><th class="num hide-phone">Done</th><th class="hide-phone">In quarantine</th><th class="col-mtime">When</th><th><span class="sr-only">Undo</span></th></tr></thead>
     {% for a in actions %}
     <tr>
       <td><a href="/changes/{{ a.id }}">{{ a.label }}</a><div class="muted small">{{ modes.get(a.mode, "Move files") if a.kind == "remove" else "Move files" }}</div></td>
@@ -117,6 +119,8 @@
       <td class="num hide-phone">{{ "{:,}".format(a.counts.get("done", 0) + a.counts.get("purged", 0)) }} of {{ "{:,}".format(a.total) }}</td>
       <td class="small hide-phone">{% if a.quarantined %}{{ "{:,}".format(a.quarantined) }} files, {{ a.quarantined_bytes | bytes }}{% if a.undo_failed %} <span class="pill warn">undo failed</span>{% elif a.kept_back %} <span class="pill warn">kept back</span>{% endif %}{% elif a.purged_at %}<span class="muted">emptied</span>{% else %}<span class="muted">none</span>{% endif %}</td>
       <td class="muted small col-mtime">{{ a.created_at | time }}</td>
+      <td class="undo-col">{% if a.can_undo and not a.busy and gate.open %}<form method="post" action="/changes/{{ a.id }}/undo">{% include "_csrf.html" %}<input type="hidden" name="back" value="history"><button class="secondary small"{% if waits_for %} title="Starts when {{ waits_for }} finishes"{% endif %}>Undo</button></form>
+        <a class="small" href="/changes/{{ a.id }}#items">Pick files</a>{% endif %}</td>
     </tr>
     {% endfor %}
   </table>

@@ -743,9 +743,12 @@ def create_move(conn: sqlite3.Connection, mnt: Path, plan_id: int) -> int:
     return aid
 
 
-def _enqueue(conn, action_id: int, job_type: str) -> int:
+def _enqueue(conn, action_id: int, job_type: str, seqs: list[int] | None = None) -> int:
+    params: dict = {"action_id": action_id}
+    if seqs is not None:
+        params["seqs"] = seqs
     jid = conn.execute("INSERT INTO jobs(type, params, created_at) VALUES (?, ?, ?)",
-                       (job_type, json.dumps({"action_id": action_id}), time.time())).lastrowid
+                       (job_type, json.dumps(params), time.time())).lastrowid
     if job_type == "action":
         conn.execute("UPDATE actions SET job_id = ? WHERE id = ?", (jid, action_id))
     return jid
@@ -756,15 +759,33 @@ _ACTION_JOBS = """SELECT id, type, state FROM jobs WHERE state IN ('queued', 'ru
 _JOB_WORDS = {"action": "the change itself", "undo": "an Undo", "purge": "emptying its quarantine"}
 
 
-def request_undo(conn: sqlite3.Connection, mnt: Path, action_id: int) -> int:
+# The most files one "Restore selected" can name: one page of a change's list.
+MAX_RESTORE = 200
+
+
+def request_undo(conn: sqlite3.Connection, mnt: Path, action_id: int, seqs: list[int] | None = None) -> int:
     """Queue an Undo. A purge of the same quarantine that is only queued (the
     automatic one, due that day) is called off, so it can never delete the
     files first; anything already running or queued for it is waited for
-    (issue #73)."""
+    (issue #73). With ``seqs``, only those files of the change are put back
+    ("Restore selected"); the rest stay in quarantine."""
     require_open(conn, mnt)
     a = get_action(conn, action_id)
     if a is None or not a["can_undo"]:
         raise ChangeError("This change cannot be undone.")
+    if seqs is not None:
+        seqs = sorted(set(seqs))
+        if not seqs:
+            raise ChangeError("Tick the files to restore first.")
+        if len(seqs) > MAX_RESTORE:
+            raise ChangeError(f"Restore at most {MAX_RESTORE} files at a time, or undo the whole change.")
+        marks = ",".join("?" * len(seqs))
+        done = [r[0] for r in conn.execute(
+            f"SELECT seq FROM action_items WHERE action_id = ? AND status = 'done' AND seq IN ({marks})",
+            [action_id, *seqs])]
+        if not done:
+            raise ChangeError("None of the ticked files can be restored: they are already back or deleted.")
+        seqs = done
     with db.Tx(conn):
         for j in conn.execute(_ACTION_JOBS, (action_id,)).fetchall():
             if j["type"] == "purge" and j["state"] == "queued":
@@ -773,7 +794,7 @@ def request_undo(conn: sqlite3.Connection, mnt: Path, action_id: int) -> int:
                 continue
             raise ChangeError(f"Wait for {_JOB_WORDS[j['type']]} to finish first: it is already "
                               f"{'running' if j['state'] == 'running' else 'waiting to run'}.")
-        return _enqueue(conn, action_id, "undo")
+        return _enqueue(conn, action_id, "undo", seqs)
 
 
 def request_purge(conn: sqlite3.Connection, mnt: Path, action_id: int) -> int:
@@ -868,6 +889,8 @@ class RunContext:
     control: Control
     status: Status
     job_id: int | None = None
+    # An Undo of only these files of the change ("Restore selected"); None: all.
+    seqs: tuple[int, ...] | None = None
     # Set when the job moved the saved page totals by what it changed
     # (totals.ChangeTotals); the worker then does not count them all again.
     totals_patched: bool = False
@@ -1693,10 +1716,14 @@ def run_undo(ctx: RunContext) -> dict:
             raise ChangeError("Deleted files cannot be restored")
         items = conn.execute("SELECT * FROM action_items WHERE action_id = ? AND status = 'done' ORDER BY seq DESC",
                              (a["id"],)).fetchall()
+        if ctx.seqs is not None:
+            wanted = set(ctx.seqs)
+            items = [it for it in items if it["seq"] in wanted]
         ctx.status.set(phase="undo", action=a["id"], todo=len(items), done=0)
         track = _track(conn, ctx, {it["file_id"] for it in items})
         cover = _cover(conn, ctx, {it["file_id"] for it in items})
         undone = failed = 0
+        restored: set[int] = set()  # regroup only what this run put back, not earlier restores
         try:
             for n, it in enumerate(items, 1):
                 ctx.control.checkpoint()
@@ -1709,6 +1736,7 @@ def run_undo(ctx: RunContext) -> dict:
                                  (f"{UNDO_FAILED}{e}", a["id"], it["seq"]))
                     continue
                 undone += 1
+                restored.add(it["file_id"])
                 with db.Tx(conn):
                     conn.execute("UPDATE action_items SET status = 'undone', note = 'restored' WHERE action_id = ? "
                                  "AND seq = ?", (a["id"], it["seq"]))
@@ -1724,7 +1752,7 @@ def run_undo(ctx: RunContext) -> dict:
                             _index_stat(conn, it["file_id"], it["src_path"])
         finally:
             ctx.status.set(phase="group", current="")
-            _refresh_groups(conn, _touched(conn, a["id"], "undone"), say=ctx.status.set, track=track, cover=cover)
+            _refresh_groups(conn, restored, say=ctx.status.set, track=track, cover=cover)
             _finish_totals(conn, ctx, track, "undo")
             left = conn.execute("SELECT COUNT(*) FROM action_items WHERE action_id = ? AND status = 'done'",
                                 (a["id"],)).fetchone()[0]
