@@ -11,6 +11,20 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.48.0] - 2026-12-18
+
+Quarantined files are easier to get back: Undo sits on each change in the History list, and you can restore only the files you tick. ([#151](https://github.com/SteveRodrigue/deedoop/pull/151))
+
+### Added
+
+- **Restore selected** on a change's page: tick files (or "All on this page") and only those go back where they were; the rest stay in the quarantine. Up to 200 at a time, one page of the list.
+- An **Undo** button and a **Pick files** link on each row of the Changes History, so a change no longer has to be opened to be undone.
+
+### Changed
+
+- When another job is running, starting an Undo or a restore says it is queued and starts when that job finishes (for example "starts when Scan #32 finishes"), and the change's page says it is waiting. Jobs still run one at a time.
+- "Undo this change" is now "Undo the whole change".
+
 ## [0.47.5] - 2026-12-18
 
 The "exact or similar" archive button opens at once and says what it does. ([#150](https://github.com/SteveRodrigue/deedoop/pull/150))
