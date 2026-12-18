@@ -290,6 +290,10 @@ table.scan-log tr.gap td { text-align: center; font-style: italic; }
   table.plan { display: table; table-layout: fixed; width: 100%; }
   table.plan td.move .path { white-space: normal; word-break: break-all; }
   table.plan th:nth-child(3), table.plan td:nth-child(3) { width: 96px; }
+  table.plan.pick th:nth-child(1), table.plan.pick td:nth-child(1) { width: 32px; }
+  table.plan.pick th:nth-child(2), table.plan.pick td:nth-child(2) { width: 100%; }
+  table.plan.pick th:nth-child(3), table.plan.pick td:nth-child(3) { width: 96px; }
+  .undo-col a { display: block; margin-top: 4px; }
   .col-mtime { display: none; }
   table.disks { display: table; width: 100%; }
   table.disks progress { display: block; width: 100%; }
@@ -297,6 +301,10 @@ table.scan-log tr.gap td { text-align: center; font-style: italic; }
 
 /* changes (milestone 6) */
 .ro.on { color: var(--warn); border-color: var(--warn); }
+.pick-col { width: 32px; }
+.restore-bar { margin: 10px 0; }
+.undo-col { white-space: nowrap; text-align: right; }
+.undo-col form { display: inline; }
 .bulk { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .group-actions { margin-top: 10px; }
 tr.marked td { background: var(--hl); }

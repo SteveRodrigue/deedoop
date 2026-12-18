@@ -44,6 +44,12 @@ document.addEventListener("change", function (ev) {
     if (w === "reset-dir" && t.form && t.form.dir) t.form.dir.value = "";
     if (w === "submit" && t.form) { deedoopRememberScroll(t.form); t.form.submit(); }
     if (w === "toggle-path-text" && t.form && t.form.text) t.form.text.hidden = t.value !== "path";
+    if (w === "check-all" && t.form) {
+      // "Restore selected" on a change's page: tick every file of this page.
+      Array.prototype.forEach.call(t.form.elements, function (e) {
+        if (e.name === "seq" && !e.disabled) e.checked = t.checked;
+      });
+    }
     if (w === "confirm-delete") {
       var p = document.getElementById("confirm-delete");
       if (p) p.hidden = !(t.value === "delete" && t.checked);

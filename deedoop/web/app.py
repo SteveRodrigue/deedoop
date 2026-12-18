@@ -1580,23 +1580,62 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                 return Response("No such change", status_code=404)
             per_page = 200
             items, total, counts = changes.action_items(c, action_id, status, page, per_page)
-            return render(request, "change.html", a=a, items=items, total=total, counts=counts, status=status,
+            view = job_view(c)
+            act = view["active"]
+            # Jobs run one at a time: name the job another one of this change waits for.
+            waits_for = (f"{worker_job_names.get(act['type'], act['type'])} #{act['id']}"
+                         if act and json.loads(act["params"] or "{}").get("action_id") != action_id else "")
+            return render(request, "change.html", a=a, waits_for=waits_for, items=items, total=total, counts=counts, status=status,
                           page=page, pages=max(1, -(-total // per_page)), statuses=changes.ITEM_STATUS,
-                          modes=changes.MODES, gate=changes.gate(c, cfg.mnt), msg=msg, error=error, **job_view(c))
+                          modes=changes.MODES, gate=changes.gate(c, cfg.mnt), msg=msg, error=error, **view)
         finally:
             c.close()
 
+    def _undo_queued_msg(c, what: str) -> str:
+        """Jobs run one at a time: say so when the Undo waits for another."""
+        busy = c.execute("SELECT id, type FROM jobs WHERE state = 'running' ORDER BY id LIMIT 1").fetchone()
+        if busy is None:
+            return f"{what} started"
+        return f"{what} queued: it starts when {worker_job_names.get(busy['type'], busy['type'])} #{busy['id']} finishes"
+
     @app.post("/changes/{action_id}/undo")
-    def change_undo(action_id: int):
+    def change_undo(action_id: int, back: str = Form("")):
+        # back=history: the Undo button on a History row returns to the list.
+        page = "/changes#history" if back == "history" else f"/changes/{action_id}"
         c = conn()
         try:
             changes.request_undo(c, cfg.mnt, action_id)
+            msg = _undo_queued_msg(c, "Undo")
+        except changes.ChangeError as e:
+            return RedirectResponse(_with_msg(page, str(e), "error"), status_code=303)
+        finally:
+            c.close()
+        worker.wake()
+        return RedirectResponse(_with_msg(page, msg), status_code=303)
+
+    @app.post("/changes/{action_id}/restore")
+    async def change_restore(request: Request, action_id: int):
+        # "Restore selected": put back only the ticked files of a change. The
+        # form names at most one page of seq numbers (changes.MAX_RESTORE).
+        form = await request.form()
+        try:
+            seqs = [int(v) for v in form.getlist("seq")[: changes.MAX_RESTORE + 1]]
+        except (TypeError, ValueError):
+            seqs = []
+        return await run_in_threadpool(_restore, action_id, seqs)
+
+    def _restore(action_id: int, seqs: list[int]):
+        c = conn()
+        try:
+            jid = changes.request_undo(c, cfg.mnt, action_id, seqs)
+            n = len(json.loads(c.execute("SELECT params FROM jobs WHERE id = ?", (jid,)).fetchone()[0])["seqs"])
+            msg = _undo_queued_msg(c, f"Restore of {n:,} file{'s' if n != 1 else ''}")
         except changes.ChangeError as e:
             return RedirectResponse(_with_msg(f"/changes/{action_id}", str(e), "error"), status_code=303)
         finally:
             c.close()
         worker.wake()
-        return RedirectResponse(_with_msg(f"/changes/{action_id}", "Undo started"), status_code=303)
+        return RedirectResponse(_with_msg(f"/changes/{action_id}", msg), status_code=303)
 
     @app.post("/changes/{action_id}/purge")
     def change_purge(request: Request, action_id: int, confirm: str = Form(""),

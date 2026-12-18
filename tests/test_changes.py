@@ -363,7 +363,7 @@ def test_pages(unraid, conn, dups):
                 break
             time.sleep(0.1)
         r = client.get(f"/changes/{aid}")
-        assert "Undo this change" in r.text and "Empty quarantine" in r.text
+        assert "Undo the whole change" in r.text and "Empty quarantine" in r.text
         r = client.post(f"/changes/{aid}/purge", data={})
         assert "Tick the box" in r.text
         assert client.get("/setup").status_code == 200
@@ -886,3 +886,70 @@ def test_marking_by_rule_goes_in_batches(unraid, conn, dups, monkeypatch):
     conn.set_trace_callback(None)
     assert res["files"] == 6 and res["groups"] == 6
     assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) == 3
+
+
+def test_restore_selected_puts_back_only_the_ticked_files(unraid, conn, dups):
+    m = dups
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group_all(conn, gid, loose(conn, gid))
+    aid = changes.create_removal(conn, m, "quarantine")
+    assert run(unraid, aid)["done"] == 2
+    conn.execute("UPDATE jobs SET state = 'done' WHERE type = 'action'")  # run here, not by the worker
+    seq = conn.execute("SELECT seq FROM action_items WHERE action_id = ? AND src_path LIKE '%a copy.bin'",
+                       (aid,)).fetchone()[0]
+    with pytest.raises(changes.ChangeError, match="Tick"):
+        changes.request_undo(conn, m, aid, [])
+    with pytest.raises(changes.ChangeError, match="at most"):
+        changes.request_undo(conn, m, aid, list(range(changes.MAX_RESTORE + 1)))
+    jid = changes.request_undo(conn, m, aid, [seq, 9999])  # an unknown seq is dropped
+    import json
+    params = json.loads(conn.execute("SELECT params FROM jobs WHERE id = ?", (jid,)).fetchone()[0])
+    assert params == {"action_id": aid, "seqs": [seq]}
+    conn.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (jid,))
+
+    ctx = changes.RunContext(unraid.db_path, m, aid, Control(), Status(), seqs=(seq,))
+    assert changes.run_undo(ctx) == {"undone": 1, "failed": 0}
+    assert (m / "disk2/Photos/old/a copy.bin").read_bytes() == DATA
+    assert not (m / "disk1/Photos/keep/a.bin").exists()  # the other file stays in quarantine
+    assert (m / f"disk1/Photos/.deedoop-quarantine/{aid}/keep/a.bin").read_bytes() == DATA
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "done" and a["quarantined"] == 1 and a["can_undo"]
+    with pytest.raises(changes.ChangeError, match="already back"):
+        changes.request_undo(conn, m, aid, [seq])
+
+    # the rest with the whole Undo
+    assert run(unraid, aid, changes.run_undo) == {"undone": 1, "failed": 0}
+    assert (m / "disk1/Photos/keep/a.bin").read_bytes() == DATA
+    assert changes.get_action(conn, aid)["state"] == "undone"
+
+
+def test_restore_and_undo_buttons_on_the_pages(unraid, conn, dups, monkeypatch):
+    from deedoop.worker import Worker
+    from tests.test_web import make_client
+
+    monkeypatch.setattr(Worker, "_run_next", lambda self: False)  # the "running" scan holds the queue
+
+    m = dups
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group_all(conn, gid, loose(conn, gid))
+    aid = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid)
+    conn.execute("UPDATE jobs SET state = 'done' WHERE type = 'action'")  # run here, not by the worker
+    seq = conn.execute("SELECT seq FROM action_items WHERE action_id = ? ORDER BY seq LIMIT 1", (aid,)).fetchone()[0]
+    # a scan holds the queue, so the Undo waits and the pages say so
+    with make_client(unraid) as client:
+        sid = db.enqueue_job(conn, "scan", {})
+        conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (sid,))
+        r = client.get("/changes")
+        assert f'action="/changes/{aid}/undo"' in r.text and "Pick files" in r.text
+        assert f"Scan #{sid} is running" in r.text
+        r = client.get(f"/changes/{aid}")
+        assert f'action="/changes/{aid}/restore"' in r.text and f'name="seq" value="{seq}"' in r.text
+        r = client.post(f"/changes/{aid}/restore", data={})
+        assert "Tick the files" in r.text
+        r = client.post(f"/changes/{aid}/restore", data={"seq": [str(seq)]})
+        assert f"Restore of 1 file queued: it starts when Scan #{sid} finishes" in r.text
+        assert f"this starts when Scan #{sid} finishes" in r.text
+        assert 'name="seq"' not in r.text  # no second restore while one waits

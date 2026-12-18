@@ -409,7 +409,9 @@ A quarantined file whose kept copy fails a check is **kept back**: it stays in t
 
 **Undo and the quarantine.** Every change is journaled:
 
-- **Undo** puts files back.
+- **Undo** puts every file of a change back. It is on each row of the Changes History and on the change's page.
+- **Restore selected** on a change's page puts back only the files you tick (up to 200 at a time, one page of the list); the rest stay in the quarantine.
+- deedoop runs one job at a time: an Undo or restore started during a scan waits for it, and the page says which job it waits for.
 - **Empty quarantine** deletes them for good.
 - Quarantined files are deleted automatically after 30 days (configurable, or never).
 - The quarantine is never scanned.

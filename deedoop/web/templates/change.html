@@ -24,7 +24,7 @@
   </dl>
   {% if not a.busy and gate.open %}
   <div class="row" style="margin-top:12px">
-    {% if a.can_undo %}<form method="post" action="/changes/{{ a.id }}/undo">{% include "_csrf.html" %}<button class="secondary">Undo this change</button></form>{% endif %}
+    {% if a.can_undo %}<form method="post" action="/changes/{{ a.id }}/undo">{% include "_csrf.html" %}<button class="secondary"{% if waits_for %} title="Starts when {{ waits_for }} finishes"{% endif %}>Undo the whole change</button></form>{% endif %}
     {% if a.quarantined %}
     <form method="post" action="/changes/{{ a.id }}/purge" class="row">{% include "_csrf.html" %}
       <label class="radio small"><input type="checkbox" name="confirm" value="1"> I understand this deletes {{ "{:,}".format(a.quarantined) }} files for good</label>
@@ -33,6 +33,7 @@
     </form>
     {% endif %}
   </div>
+  {% elif a.busy and waits_for %}<p class="muted small">Waiting to run: deedoop runs one job at a time, so this starts when {{ waits_for }} finishes.</p>
   {% elif not gate.open %}<p class="muted small">Changes are off, so this cannot be undone or emptied right now.</p>{% endif %}
 </section>
 
@@ -43,11 +44,20 @@
     <a href="/changes/{{ a.id }}?status={{ k }}#items" class="{{ 'on' if status == k }}">{{ lbl }} <span class="count">{{ "{:,}".format(counts[k]) }}</span></a>
     {% endfor %}
   </nav>
+  {% set restorable = a.can_undo and not a.busy and gate.open and items | selectattr("status", "equalto", "done") | list %}
+  {% if restorable %}
+  <form method="post" action="/changes/{{ a.id }}/restore" id="restore" class="row restore-bar">{% include "_csrf.html" %}
+    <label class="radio small"><input type="checkbox" data-change="check-all"> All on this page</label>
+    <button class="secondary">Restore selected</button>
+    <span class="muted small">Puts only the ticked files back where they were; the rest stay {{ "in quarantine" if a.mode == "quarantine" else "as they are" }}.</span>
+  </form>
+  {% endif %}
   {% if items %}
-  <table class="members plan">
-    <thead><tr><th>File</th><th>Result</th><th class="num hide-phone">Size</th></tr></thead>
+  <table class="members plan{{ ' pick' if restorable }}">
+    <thead><tr>{% if restorable %}<th class="pick-col"><span class="sr-only">Restore</span></th>{% endif %}<th>File</th><th>Result</th><th class="num hide-phone">Size</th></tr></thead>
     {% for i in items %}
     <tr>
+      {% if restorable %}<td class="pick-col">{% if i.status == "done" %}<input type="checkbox" name="seq" value="{{ i.seq }}" form="restore" aria-label="Restore {{ i.src_user }}">{% endif %}</td>{% endif %}
       <td class="move">
         <div class="path" title="{{ i.src_path }}">{{ i.src_user }}</div>
         {% if a.kind == "move" %}<div class="path to" title="{{ i.dst_path }}">→ {{ i.dst_user }}</div>
