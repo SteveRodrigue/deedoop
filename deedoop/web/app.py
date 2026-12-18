@@ -1233,12 +1233,14 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
                     level = "similar"
             if level == "similar" and t is None:
                 level = "exact"
-            rows = changes.covered_archives(c, level, t, ids)
+            # Saved counts only (live=False): the removal job checks every photo,
+            # and every part of a Takeout before the first goes.
+            rows = changes.covered_archives(c, level, t, ids, live=False)
             if level == "similar" or t is None:
                 more_similar = 0
             elif ids:
                 more_similar = len(_archive_sets(
-                    [r for r in changes.covered_archives(c, "similar", t, ids) if r["level"] != "exact"]))
+                    [r for r in changes.covered_archives(c, "similar", t, ids, live=False) if r["level"] != "exact"]))
             else:
                 # The count the Archives tab shows: the similar photos of each are
                 # checked against Review on the other level's page, not here.

@@ -42,8 +42,9 @@
   {% if full_similar %}
   <div class="row between" style="margin-top:8px">
     <p style="margin:0"><span class="pill dup">100% exact or similar</span> {{ full_similar | length }} more {{ "is" if full_similar | length == 1 else "are" }}
-      on disk only when you count the same photo with other metadata or a similar photo ({{ full_similar | sum(attribute="size") | bytes }}).</p>
-    <a class="button secondary" href="/archives/remove?level=similar">Review…</a>
+      on disk only when you count the same photo with other metadata or a similar photo ({{ full_similar | sum(attribute="size") | bytes }}).
+      A similar photo counts once you keep the copy on disk in <a href="/review">Review</a>.</p>
+    <a class="button secondary" href="/archives/remove?level=similar">Check and remove…</a>
   </div>
   {% endif %}
   <p class="muted small">Nothing is removed until you confirm, and removals go to the quarantine so you can undo them.</p>

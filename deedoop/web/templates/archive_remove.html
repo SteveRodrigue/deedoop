@@ -22,7 +22,10 @@
   {% else %}
   <p><span class="pill dup">100% exact or similar</span> Every file inside is on your disks, but some only as the same photo with
     other metadata or as a similar photo (recompressed or resized). Removing the archive removes those originals: the copy on
-    disk is the one you keep. Check them first on the archive's page under “Same photo on disk” and “Similar photo on disk”.</p>
+    disk is the one you keep.</p>
+  <p>A similar photo counts only once you chose to keep the copy on disk over it in <a href="/review">Review</a>: looking
+    alike is not enough. When you press Remove, deedoop checks each archive first, in the background. An archive with a similar
+    photo nobody chose yet stays where it is, and so does the rest of its Takeout; the change lists which photo stopped it.</p>
   {% endif %}
   <p class="muted small">Google's JSON files inside a Takeout (dates, places, descriptions) are not counted. They go with
     the archive. A Takeout is removed with all its parts, or not at all.</p>
@@ -54,7 +57,7 @@
           {% if e.parts | length > 1 %}<span class="pill">{{ e.parts | length }} parts</span>{% endif %}
           {% for p in e.parts %}<input type="hidden" name="file_id" value="{{ p.file_id }}">
           <div class="path muted small" title="{{ p.path }}">{{ p.user }} · {{ p.disk }}</div>{% endfor %}
-          <div class="muted small">{% if e.image %}{{ "{:,}".format(e.image) }} same photo with other metadata. {% endif %}{% if e.similar %}{{ "{:,}".format(e.similar) }} similar photo. {% endif %}{% if e.json_files %}{{ "{:,}".format(e.json_files) }} JSON {{ "file goes" if e.json_files == 1 else "files go" }} with it.{% endif %}</div></td>
+          <div class="muted small">{% if e.image %}{{ "{:,}".format(e.image) }} same photo with other metadata. {% endif %}{% if e.similar %}<a href="/archives/{{ e.id }}?status=similar">{{ "{:,}".format(e.similar) }} similar {{ "photo" if e.similar == 1 else "photos" }}</a> to choose in Review. {% endif %}{% if e.json_files %}{{ "{:,}".format(e.json_files) }} JSON {{ "file goes" if e.json_files == 1 else "files go" }} with it.{% endif %}</div></td>
         <td class="num">{{ "{:,}".format(e.members) }}</td>
         <td class="num">{{ e.size | bytes }}</td>
       </tr>
