@@ -20,7 +20,7 @@
     {% else %}
     <p style="margin:0"><span class="pill dup">100% exact or similar</span> Every file is on your disks, {{ "{:,}".format(counts.image + counts.similar) }}
       only as the same photo with other metadata or a similar photo.</p>
-    <a class="button secondary" href="/archives/remove?id={{ file_id }}&level=similar">Review removal…</a>
+    <a class="button secondary" href="/archives/remove?id={{ file_id }}&level=similar">Check and remove…</a>
     {% endif %}
   </div>
   {% endif %}

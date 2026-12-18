@@ -327,6 +327,55 @@ def test_a_similar_photo_counts_only_once_kept_in_review(unraid, conn):
     assert changes.action_items(conn, aid)[0][0]["status"] == "done"
 
 
+def test_similar_removal_page_is_quick_and_the_job_keeps_a_takeout_whole(unraid, conn, monkeypatch):
+    """Found live: "Check and remove..." (then "Review...") at "exact or similar"
+    read every member of 14 Takeout parts again before the page showed, minutes
+    on an array disk. The page now lists them from the saved counts. The job
+    checks the similar photos, and a Takeout part with one nobody chose in
+    Review keeps every part of that Takeout where it is (issue #66)."""
+    import deedoop.archive_index as ai
+    from deedoop import similar
+    from tests.test_similar import jpg, saver, scene
+    from tests.test_web import make_client
+
+    m = unraid.mnt
+    exact = jpg(scene(5))
+    write(m / "disk1/Photos/Trip/small.jpg", saver(scene(3)))  # Storage saver copy of part 2's photo
+    write(m / "disk1/Photos/Trip/same.jpg", exact)  # byte-for-byte copy of part 1's photo
+    p1 = m / "disk2/Backups/Takeout/takeout-20240404T000000Z-001.zip"
+    p2 = m / "disk2/Backups/Takeout/takeout-20240404T000000Z-002.zip"
+    write(p1, make_zip({GP + "same.jpg": exact}))
+    write(p2, make_zip({GP + "orig.jpg": jpg(scene(3))}))
+    for share in ("Photos", "Backups"):
+        (m / "user" / share).mkdir(parents=True, exist_ok=True)
+    db.set_settings(conn, {"shares": ["Photos", "Backups"]})
+    scan(unraid)
+    allow(conn)
+    read: list[int] = []
+    real = ai.live_coverage
+    monkeypatch.setattr(ai, "live_coverage", lambda c, fid, t: read.append(fid) or real(c, fid, t))
+    with make_client(unraid) as client:
+        page = " ".join(client.get("/archives/remove?level=similar").text.split())
+        assert "takeout-20240404T000000Z" in page and "1 similar photo</a> to choose in Review" in page
+        assert "Check and remove…" in client.get("/archives").text
+    assert read == []  # no archive's members were read for the page
+    aid = changes.create_archive_removal(conn, m, "quarantine", "similar", 8)
+    assert read == []
+    run(unraid, aid)
+    items = changes.action_items(conn, aid)[0]
+    assert [i["status"] for i in items] == ["skipped", "skipped"]
+    assert "another part of this Takeout" in items[0]["note"] and "in Review first" in items[1]["note"]
+    assert p1.exists() and p2.exists()  # neither part went: a Takeout goes whole or not at all
+    loose = conn.execute("SELECT id FROM files WHERE name = 'small.jpg'").fetchone()[0]
+    member = conn.execute("SELECT id FROM files WHERE name = 'orig.jpg'").fetchone()[0]
+    a, b = sorted((loose, member))
+    similar.decide(conn, a, b, "keep_a" if a == loose else "keep_b")  # keep the loose copy
+    aid = changes.create_archive_removal(conn, m, "quarantine", "similar", 8)
+    run(unraid, aid)
+    assert [i["status"] for i in changes.action_items(conn, aid)[0]] == ["done", "done"]
+    assert not p1.exists() and not p2.exists()
+
+
 def test_a_json_file_counts_in_an_archive_that_is_not_a_takeout(unraid, conn):
     """Issue #67: only a Takeout's small JSON files are Google's own. In any other
     archive, a settings.json may be the one file it holds that is nowhere else."""

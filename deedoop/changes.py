@@ -599,7 +599,7 @@ ARCHIVE_METHODS = {"archive_exact": "exact", "archive_similar": "similar"}
 
 
 def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None,
-                     file_ids: list[int] | None = None) -> list[dict]:
+                     file_ids: list[int] | None = None, live: bool = True) -> list[dict]:
     """Archive files (each part of a Takeout on its own) that reach ``level``,
     from the coverage counts saved after every scan, change and match-closeness
     change: the same counts the Archives tab shows.
@@ -610,7 +610,12 @@ def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None
     runs anyway just before each archive is removed (uncovered_member). Only a
     similar photo is checked here member by member, and only in the archives
     that hold one: it counts once Review kept the loose copy (issue #66), which
-    the saved counts do not say."""
+    the saved counts do not say.
+
+    ``live=False`` skips that check too (the removal page and its button): on a
+    big Takeout it read every member of every part again, minutes on an array
+    disk, before the page showed anything. The removal job checks each Takeout
+    as a whole before it removes any part of it (_set_uncovered)."""
     from .archive_index import level_of, live_coverage, reaches, unreviewed_similar
 
     rows = conn.execute(
@@ -633,7 +638,7 @@ def covered_archives(conn: sqlite3.Connection, level: str, threshold: int | None
         # compared (issue #65); a tar or 7z indexed before they were counted waits.
         error = bool(r["error"] or (r["unstored"] or 0) > 0 or (r["unstored"] is None and r["kind"] != "zip"))
         part_level = level_of(counts, members, 1 if error else 0)
-        if part_level == "similar" and counts["similar"]:
+        if live and part_level == "similar" and counts["similar"]:
             cov = live_coverage(conn, r["file_id"], threshold)
             if cov["level"] != "similar" or unreviewed_similar(conn, cov["rows"], threshold):
                 part_level = None  # a similar photo nobody chose in Review (issue #66), or no longer on disk
@@ -669,7 +674,8 @@ def create_archive_removal(conn: sqlite3.Connection, mnt: Path, mode: str, level
         raise ChangeError("Unknown coverage level")
     if level == "similar" and threshold is None:
         raise ChangeError("Similar photo matching is off, so only archives at 100% exact can be removed.")
-    rows = covered_archives(conn, level, threshold, file_ids)
+    # Saved counts only: the job checks every part, and a Takeout as a whole (_set_uncovered).
+    rows = covered_archives(conn, level, threshold, file_ids, live=False)
     if not rows:
         raise ChangeError("No archive is fully on your disks at that level any more.")
     wm, cache = writable.current(mnt), {}  # only archives inside a writable folder (SC2)
@@ -1030,6 +1036,41 @@ def _in_takeout_set(conn, file_id: int) -> bool:
     return bool(r and r["takeout_set"])
 
 
+# (action id, takeout set) -> why a part of that set cannot go, or None: checked
+# once per set and run, the first time one of its parts comes up. Cleared when a
+# run starts (jobs run one at a time), so it never outlives the run.
+_SET_CHECKS: dict[tuple[int, str], str | None] = {}
+
+
+def _set_uncovered(conn, item: sqlite3.Row, level: str, threshold: int | None, ctl: Control,
+                   exclude) -> str | None:
+    """A Takeout goes with all its parts or not at all. At "exact or similar"
+    a part is expected to fail (a similar photo nobody chose in Review, issue
+    #66), and the page no longer checks that ahead (covered_archives live=False),
+    so before the first part goes every other waiting part of its set is checked.
+    Each part is still checked again just before it is removed."""
+    from .archive_index import uncovered_member
+
+    if level != "similar":
+        return None
+    r = conn.execute("SELECT takeout_set FROM archives WHERE file_id = ?", (item["file_id"],)).fetchone()
+    if r is None or not r["takeout_set"]:
+        return None
+    key = (item["action_id"], r["takeout_set"])
+    if key not in _SET_CHECKS:
+        reason = None
+        for o in conn.execute(
+                """SELECT ai.file_id, ai.src_user FROM action_items ai CROSS JOIN archives a ON a.file_id = ai.file_id
+                   WHERE ai.action_id = ? AND a.takeout_set = ? AND ai.file_id != ? AND ai.status = 'pending'
+                   ORDER BY ai.seq""", (item["action_id"], r["takeout_set"], item["file_id"])):
+            if why := uncovered_member(conn, o["file_id"], level, threshold, ctl.checkpoint, json_only_ok=True,
+                                       exclude=exclude):
+                reason = f"another part of this Takeout, {o['src_user']}, stays: {why}"
+                break
+        _SET_CHECKS[key] = reason
+    return _SET_CHECKS[key]
+
+
 def _count_repeated_names(conn, file_id: int, path: str) -> None:
     """A zip indexed before repeated paths were counted (issue #65): count them
     now from its central directory, so the check below sees them."""
@@ -1063,6 +1104,8 @@ def _remove_archive(conn, item: sqlite3.Row, mode: str, mnt: Path, ctl: Control,
     if reason := uncovered_member(conn, item["file_id"], level, threshold, ctl.checkpoint,
                                   json_only_ok=_in_takeout_set(conn, item["file_id"]),
                                   exclude=w.removing if w else frozenset()):
+        raise Skip(reason)
+    if reason := _set_uncovered(conn, item, level, threshold, ctl, w.removing if w else frozenset()):
         raise Skip(reason)
     ctl.checkpoint()
     if mode == "delete":
@@ -1584,6 +1627,7 @@ def run_action(ctx: RunContext) -> dict:
         cover = _cover(conn, ctx, {it["file_id"] for it in items})
         state = "done"
         w, w_at = waiting(conn, other_than=a["id"]), time.monotonic()
+        _SET_CHECKS.clear()  # a resumed run checks its Takeouts again
         paranoid = bool(db.get_settings(conn)["paranoid_checks"])
         try:
             for it in items:
