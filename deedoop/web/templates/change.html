@@ -33,7 +33,7 @@
     </form>
     {% endif %}
   </div>
-  {% elif a.busy and waits_for %}<p class="muted small">Waiting to run: deedoop runs one job at a time, so this starts when {{ waits_for }} finishes.</p>
+  {% elif a.busy and waits_for %}<p class="muted small">Waiting to run: deedoop runs one job at a time, so this starts when <a href="/log?job={{ active.id }}">{{ waits_for }}</a> finishes.</p>
   {% elif not gate.open %}<p class="muted small">Changes are off, so this cannot be undone or emptied right now.</p>{% endif %}
 </section>
 

@@ -944,12 +944,12 @@ def test_restore_and_undo_buttons_on_the_pages(unraid, conn, dups, monkeypatch):
         conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (sid,))
         r = client.get("/changes")
         assert f'action="/changes/{aid}/undo"' in r.text and "Pick files" in r.text
-        assert f"Scan #{sid} is running" in r.text
+        assert f'<a href="/log?job={sid}">Scan #{sid}</a> is running' in r.text
         r = client.get(f"/changes/{aid}")
         assert f'action="/changes/{aid}/restore"' in r.text and f'name="seq" value="{seq}"' in r.text
         r = client.post(f"/changes/{aid}/restore", data={})
         assert "Tick the files" in r.text
         r = client.post(f"/changes/{aid}/restore", data={"seq": [str(seq)]})
         assert f"Restore of 1 file queued: it starts when Scan #{sid} finishes" in r.text
-        assert f"this starts when Scan #{sid} finishes" in r.text
+        assert f'this starts when <a href="/log?job={sid}">Scan #{sid}</a> finishes' in r.text
         assert 'name="seq"' not in r.text  # no second restore while one waits

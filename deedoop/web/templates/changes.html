@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_job_macros.html" import job_link %}
+{% from "_job_macros.html" import job_link, job_name %}
 {% from "_toast.html" import toast %}
 {% block title %}Changes · deedoop{% endblock %}
 {% block toasts %}{% if msg %}{{ toast(msg) }}{% endif %}{% if error %}{{ toast(error, "err") }}{% endif %}{% endblock %}
@@ -109,8 +109,8 @@
   <h2>History</h2>
   {% if actions %}
   <table>
-  {% set waits_for = (job_names.get(active.type, active.type) ~ " #" ~ active.id) if active else "" %}
-  {% if waits_for and gate.open %}<p class="muted small">{{ waits_for }} is running. deedoop runs one job at a time, so an Undo you start now waits until it finishes.</p>{% endif %}
+  {% set waits_for = job_name(active) if active else "" %}
+  {% if waits_for and gate.open %}<p class="muted small">{{ job_link(active) }} is running. deedoop runs one job at a time, so an Undo you start now waits until it finishes.</p>{% endif %}
     <thead><tr><th>Change</th><th>State</th><th class="num hide-phone">Done</th><th class="hide-phone">In quarantine</th><th class="col-mtime">When</th><th><span class="sr-only">Undo</span></th></tr></thead>
     {% for a in actions %}
     <tr>
