@@ -1601,7 +1601,8 @@ def create_app(cfg: AppConfig | None = None, worker: Worker | None = None, start
     @app.post("/changes/{action_id}/undo")
     def change_undo(action_id: int, back: str = Form("")):
         # back=history: the Undo button on a History row returns to the list.
-        page = "/changes#history" if back == "history" else f"/changes/{action_id}"
+        # Only two fixed pages; safe_next makes that plain to static analysis (SC7).
+        page = safe_next("/changes#history" if back == "history" else f"/changes/{action_id}", "/changes")
         c = conn()
         try:
             changes.request_undo(c, cfg.mnt, action_id)
