@@ -11,6 +11,24 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.49.0] - 2026-12-20
+
+The scan card shows a table of stages, one row per disk, instead of a bar of 13 segments. ([#154](https://github.com/SteveRodrigue/deedoop/pull/154))
+
+### Added
+
+- **Stages** on the scan card: one row per disk, one column per stage (Walk, Photos, Archives, Quick hash, …, Group). Each cell shows how long the disk took, a bar while it works on it, or that it had nothing to read. Point at a stage's name, or tap it on a phone, to see what it does and where Setup turns it on or off.
+- [Scan stages and slots](docs/scan-stages.md): how to read the table, why disks are at different stages, and how disks share the slots, with a simulated run of the real job queue (`scripts/slot_timeline.py` draws it).
+
+### Changed
+
+- The line at the top of the scan card and the job bar say which disks work on which stage (**1 of 4 disks working · disk2 in Quick hash**) instead of **Phases 5 to 12 of 13**.
+- The table of disks under the stages lists only the disks at work, under **Working now**.
+
+### Removed
+
+- The 13-segment bar for the whole scan, and the summed progress line under it while disks work on their own stages.
+
 ## [0.48.1] - 2026-12-20
 
 Reliability, performance, and security hardening across scans, Review counts, plan exports, and the web interface. ([#152](https://github.com/SteveRodrigue/deedoop/pull/152))
