@@ -254,11 +254,20 @@ def _spend_budget(db_path: Path, cost: int, stop: Callable[[], bool] | threading
     while True:
         if _is_stopped(stop):
             return waited, why
+        with _lock:
+            budget = _budget
+        if budget is None:
+            # Build outside _lock: _make_budget reads _target under _lock and touches /proc & /sys.
+            made = _make_budget(db_path)
+            with _lock:
+                if _budget is None:
+                    _budget = made
+                budget = _budget
         dt = 0.0
         wait = 0.0
         with _lock:  # one budget for the process: two threads share the drive's share
             if _budget is None:
-                _budget = _make_budget(db_path)
+                continue  # set_target() or reset() cleared it meanwhile
             budget = _budget
             if isinstance(budget, pace.Governor):
                 budget._adjust()

@@ -454,3 +454,18 @@ def test_compactor_make_way_interrupts_step_aside_wait_promptly(unraid, monkeypa
         assert time.monotonic() - t0 < 1.0
     finally:
         indexpace.reset()
+
+
+def test_charge_with_real_make_budget_does_not_deadlock(unraid, monkeypatch):
+    """_spend_budget builds _budget via _make_budget outside _lock so _make_budget
+    reading _target under _lock can never self-deadlock."""
+    indexpace.reset()
+    try:
+        _fake_io(monkeypatch, step=64_000)
+        monkeypatch.setattr(indexpace, "_share", lambda path: False)
+        monkeypatch.setattr(indexpace, "_drives", lambda path: [])
+        indexpace.charge(unraid.db_path)  # prime _seen
+        indexpace.charge(unraid.db_path)  # triggers real _make_budget -> Bucket
+        assert indexpace._budget is not None
+    finally:
+        indexpace.reset()
