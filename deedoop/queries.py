@@ -214,6 +214,11 @@ class GroupFilter:
         conn.execute(f"INSERT OR IGNORE INTO temp.dup_match(group_id) {sub}", args)  # noqa: S608 - SC5: placeholders only
         self.matched = True
 
+    def clear_match(self, conn: sqlite3.Connection) -> None:
+        if self.matched:
+            conn.execute("DROP TABLE IF EXISTS temp.dup_match")
+            self.matched = False
+
     def unfiltered(self) -> bool:
         """Every group of the method: its totals are the method's counts."""
         return not (self.group or self.archives or self.category or self.min_size or self.q or self.disk)
@@ -798,39 +803,140 @@ def archive_parts(conn: sqlite3.Connection, file_id: int) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def archive_members(conn: sqlite3.Connection, parts: list[sqlite3.Row], threshold: int | None = None) -> list[dict]:
-    """Every member of the given archives with its status, skipping Takeout
-    JSON sidecars and nested archives (their own members are listed)."""
-    from .archive_index import LEAF_MEMBERS_OF_TOP, member_status_sql
+_M_DIR = (
+    "CASE WHEN c2.name IS NOT NULL "
+    "THEN (CASE WHEN c1.dir = '' THEN c1.name ELSE c1.dir || '/' || c1.name END) "
+    f"|| '{SEP}' || m.dir ELSE m.dir END"
+)
+_ALBUM_EXPR = (
+    "CASE WHEN substr(m_dir, 1, 22) = 'Takeout/Google Photos/' THEN "
+    "CASE WHEN instr(substr(m_dir, 23), '/') > 0 "
+    "THEN substr(m_dir, 23, instr(substr(m_dir, 23), '/') - 1) "
+    "ELSE substr(m_dir, 23) END "
+    "WHEN m_dir = '' THEN '(top folder)' "
+    "ELSE m_dir END"
+)
 
-    sql = member_status_sql(":top", threshold)
+
+def _archive_members_cte(parts: list[sqlite3.Row], threshold: int | None) -> tuple[str, list]:
+    from .archive_index import member_status_sql
+
+    status_sql = member_status_sql("ct.top", threshold)
+    values = ", ".join("(?, ?, ?, ?, ?)" for _ in parts)
+    args: list = []
+    for ord_idx, p in enumerate(parts):
+        args.extend((ord_idx, p["file_id"], p["name"], p["kind"], int(bool(p["takeout_set"]))))
+    cte = f"""WITH _parts(ord, top, part_name, kind, takeout) AS (VALUES {values}),
+        _ct AS (
+            SELECT ord, top, part_name, kind, takeout, top AS cid FROM _parts
+            UNION ALL
+            SELECT pt.ord, pt.top, pt.part_name, pt.kind, pt.takeout, f.id AS cid
+            FROM _parts pt JOIN files f ON f.container_id = pt.top AND f.container_id != 0
+        ),
+        _m AS (
+            SELECT m.id, m.dir, m.name, m.size, m.ext, m.container_id, m.error,
+                   ct.ord, ct.part_name, ct.kind, (c2.name IS NOT NULL) AS nested,
+                   {_M_DIR} AS m_dir, {status_sql} AS status
+            FROM _ct ct
+            CROSS JOIN files m ON m.container_id = ct.cid AND m.container_id != 0
+            LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
+            LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
+            LEFT JOIN sidecar_json sj ON sj.file_id = m.id
+            LEFT JOIN files c1 ON c1.id = m.container_id
+            LEFT JOIN files c2 ON c2.id = c1.container_id
+            WHERE NOT EXISTS (SELECT 1 FROM files c WHERE c.container_id = m.id AND c.container_id != 0)
+              AND sj.file_id IS NULL
+              AND (ct.takeout = 0 OR NOT (m.ext = 'json' AND m.size < ?))
+        )"""
+    return cte, args
+
+
+def archive_summary(conn: sqlite3.Connection, parts: list[sqlite3.Row],
+                    threshold: int | None = None) -> tuple[dict[str, int], list[dict], int]:
+    """Counts by status, album breakdown, and unrecovered bytes across ``parts``."""
+    from .archive_index import SMALL_JSON
+
+    counts = {k: 0 for k in STATUSES}
+    if not parts:
+        return counts, [], 0
+    cte, part_args = _archive_members_cte(parts, threshold)
+    rows = conn.execute(
+        f"""{cte}
+            SELECT {_ALBUM_EXPR} AS album, status, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes
+            FROM _m GROUP BY album, status""",  # noqa: S608 - SC5: placeholders only
+        [*part_args, SMALL_JSON],
+    )
+    by_album: dict[str, dict] = {}
+    new_bytes = 0
+    for r in rows:
+        st, n, b, a = r["status"], r["n"], r["bytes"], r["album"]
+        if st in counts:
+            counts[st] += n
+        if st in ("new", "unreadable"):
+            new_bytes += b
+        e = by_album.setdefault(a, {"name": a, "members": 0, "new_bytes": 0, **{k: 0 for k in STATUSES}})
+        e["members"] += n
+        e[st] += n
+        if st in ("new", "unreadable"):
+            e["new_bytes"] += b
+    for e in by_album.values():
+        e["covered"] = (e["exact"] + e["image"] + e["similar"]) / e["members"] if e["members"] else 0.0
+    albums_list = sorted(by_album.values(), key=lambda e: (e["covered"], e["name"].lower()))
+    return counts, albums_list, new_bytes
+
+
+def archive_members(
+    conn: sqlite3.Connection,
+    parts: list[sqlite3.Row],
+    threshold: int | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    status: str | None = None,
+    album: str = "",
+) -> list[dict]:
+    """Members of the given archives with their status, skipping Takeout JSON
+    sidecars and nested archives (their own members are listed). Supports SQL
+    filtering and pagination via ``status``, ``album``, ``limit``, and ``offset``."""
+    from .archive_index import SMALL_JSON
+
+    if not parts:
+        return []
+    cte, part_args = _archive_members_cte(parts, threshold)
+    where: list[str] = []
+    args: list = [*part_args, SMALL_JSON]
+    if status == "new":
+        where.append("_m.status IN ('new', 'unreadable')")
+    elif status and status != "all":
+        where.append("_m.status = ?")
+        args.append(status)
+    if album:
+        where.append(f"{_ALBUM_EXPR} = ?")
+        args.append(album)
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    limit_sql = " LIMIT ? OFFSET ?" if limit is not None else ""
+    if limit is not None:
+        args.extend([int(limit), max(0, int(offset))])
     out = []
-    for p in parts:
-        for r in conn.execute(
-            f"""SELECT m.id, m.dir, m.name, m.size, m.ext, m.container_id, m.error,
-                       md.taken_at, sj2.taken_at AS json_taken, c1.dir AS c1_dir, c1.name AS c1_name,
-                       c2.dir AS c2_dir, c2.name AS c2_name, {sql} AS status
-                FROM files m
-                LEFT JOIN hashes hb ON hb.file_id = m.id AND hb.kind = 'blake3'
-                LEFT JOIN hashes hi ON hi.file_id = m.id AND hi.kind = 'img_exact'
-                LEFT JOIN sidecar_json sj ON sj.file_id = m.id
-                LEFT JOIN media md ON md.file_id = m.id
-                LEFT JOIN sidecars sc ON sc.file_id = m.id
-                LEFT JOIN sidecar_json sj2 ON sj2.file_id = sc.json_file_id
-                LEFT JOIN files c1 ON c1.id = m.container_id
-                LEFT JOIN files c2 ON c2.id = c1.container_id
-                WHERE {LEAF_MEMBERS_OF_TOP}
-                  AND sj.file_id IS NULL AND NOT (m.ext = 'json' AND m.size < 65536)
-                ORDER BY m.dir, m.name""",
-            {"top": p["file_id"]},
-        ):
-            nested = r["c2_name"] is not None
-            out.append({
-                "id": r["id"], "dir": (_join(r["c1_dir"], r["c1_name"]) + SEP + r["dir"]) if nested else r["dir"],
-                "name": r["name"], "size": r["size"], "status": r["status"], "part": p["name"],
-                "taken_at": r["taken_at"] or r["json_taken"],
-                "thumb": r["ext"] in THUMB_EXTS and not nested and p["kind"] == "zip",
-            })
+    for r in conn.execute(
+        f"""{cte}
+            SELECT page.*, md.taken_at, sj2.taken_at AS json_taken
+            FROM (
+                SELECT _m.* FROM _m {where_sql}
+                ORDER BY _m.ord, _m.dir, _m.name{limit_sql}
+            ) page
+            LEFT JOIN media md ON md.file_id = page.id
+            LEFT JOIN sidecars sc ON sc.file_id = page.id
+            LEFT JOIN sidecar_json sj2 ON sj2.file_id = sc.json_file_id
+            ORDER BY page.ord, page.dir, page.name""",  # noqa: S608 - SC5: placeholders only
+        args,
+    ):
+        nested = bool(r["nested"])
+        out.append({
+            "id": r["id"], "dir": r["m_dir"], "name": r["name"], "size": r["size"],
+            "status": r["status"], "part": r["part_name"],
+            "taken_at": r["taken_at"] or r["json_taken"],
+            "thumb": r["ext"] in THUMB_EXTS and not nested and r["kind"] == "zip",
+        })
     return out
 
 

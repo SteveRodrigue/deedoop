@@ -34,6 +34,8 @@ from .db import Tx
 log = logging.getLogger("deedoop.auth")
 
 HASHER = PasswordHasher.from_parameters(RFC_9106_LOW_MEMORY)
+# Cap concurrent Argon2id hashes/verifies so parallel login attempts cannot exhaust RAM/CPU.
+_HASH_SLOTS = threading.BoundedSemaphore(2)
 
 COOKIE = "deedoop_session"
 MIN_PASSWORD = 12
@@ -100,21 +102,33 @@ def check_new_password(password: str, username: str = "") -> None:
 
 
 def hash_password(password: str) -> str:
-    return HASHER.hash(password)
+    with _HASH_SLOTS:
+        return HASHER.hash(password)
 
 
 def verify_password(pw_hash: str, password: str) -> bool:
     if len(password) > MAX_PASSWORD:
         return False
     try:
-        return HASHER.verify(pw_hash, password)
+        with _HASH_SLOTS:
+            return HASHER.verify(pw_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
 
 
 # A hash to verify against when the user does not exist, so that a wrong user
-# name takes as long as a wrong password.
-_DUMMY_HASH = HASHER.hash(secrets.token_urlsafe(16))
+# name takes as long as a wrong password. Initialized lazily on first use.
+_DUMMY_HASH: str | None = None
+_DUMMY_LOCK = threading.Lock()
+
+
+def _dummy_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        with _DUMMY_LOCK:
+            if _DUMMY_HASH is None:
+                _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+    return _DUMMY_HASH
 
 
 # -- accounts -----------------------------------------------------------------
@@ -187,6 +201,37 @@ def _account_wait(conn: sqlite3.Connection, username: str, now: float) -> float:
     return max(0.0, last + ACCOUNT_SLOW - now)
 
 
+def _record_ip_failure(conn: sqlite3.Connection, now: float, ip: str, username: str) -> None:
+    """Escalate per-IP lockout once IP_MAX_FAILURES failed attempts are recorded. Caller holds Tx."""
+    fails = conn.execute("SELECT COUNT(*) FROM login_attempts WHERE ip = ? AND ok = 0 AND at > ? "
+                         "AND at > COALESCE((SELECT MAX(at) FROM login_attempts WHERE ip = ? AND ok = 1), 0)",
+                         (ip, now - IP_WINDOW, ip)).fetchone()[0]
+    if fails >= IP_MAX_FAILURES:
+        prev = conn.execute("SELECT strikes FROM lockouts WHERE ip = ?", (ip,)).fetchone()
+        strikes = (prev["strikes"] if prev else 0) + 1
+        lock = min(IP_LOCK_FIRST * 2 ** (strikes - 1), IP_LOCK_MAX)
+        conn.execute("INSERT INTO lockouts(ip, until, strikes) VALUES (?, ?, ?) "
+                     "ON CONFLICT(ip) DO UPDATE SET until = excluded.until, strikes = excluded.strikes",
+                     (ip, now + lock, strikes))
+        # Start counting again after the lockout.
+        conn.execute("UPDATE login_attempts SET ok = -1 WHERE ip = ? AND ok = 0", (ip,))
+        event(conn, "locked", username, ip, f"{fails} failed sign-ins; locked for {_fmt_wait(lock)}",
+              in_tx=True)
+
+
+def record_failure(conn: sqlite3.Connection, ip: str, username: str = "(setup code)") -> None:
+    """Record a failed non-password check (e.g. setup code) for per-IP throttling."""
+    conn = db.web(conn)  # the web database: never waits for the index
+    now = time.time()
+    username = username.strip()[:64]
+    with Tx(conn):
+        conn.execute("INSERT INTO login_attempts(at, ip, username, ok) VALUES (?, ?, ?, 0)",
+                     (now, ip, username))
+        conn.execute("DELETE FROM login_attempts WHERE at < ?", (now - 30 * 86400,))
+        _record_ip_failure(conn, now, ip, username)
+    event(conn, "signin_failed", username, ip)
+
+
 def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str) -> int:
     """Return the user id, or raise :class:`AuthError` with a message that does
     not reveal whether the user name exists."""
@@ -200,28 +245,22 @@ def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str
     if wait:
         raise AuthError(f"Too many failed sign-ins for this account. Try again in {_fmt_wait(wait)}.")
     row = conn.execute("SELECT id, pw_hash FROM users WHERE username = ?", (username,)).fetchone()
-    ok = verify_password(row["pw_hash"] if row else _DUMMY_HASH, password) and row is not None
+    ok = verify_password(row["pw_hash"] if row else _dummy_hash(), password) and row is not None
     with Tx(conn):
+        now = time.time()
+        wait = lockout_remaining(conn, ip, now)
+        if wait:
+            raise AuthError(f"Too many failed sign-ins from this address. Try again in {_fmt_wait(wait)}.")
+        wait = _account_wait(conn, username, now)
+        if wait:
+            raise AuthError(f"Too many failed sign-ins for this account. Try again in {_fmt_wait(wait)}.")
         conn.execute("INSERT INTO login_attempts(at, ip, username, ok) VALUES (?, ?, ?, ?)",
                      (now, ip, username, int(ok)))
         conn.execute("DELETE FROM login_attempts WHERE at < ?", (now - 30 * 86400,))
         if ok:
-            conn.execute("UPDATE lockouts SET until = 0 WHERE ip = ?", (ip,))
+            conn.execute("UPDATE lockouts SET until = 0, strikes = 0 WHERE ip = ?", (ip,))
         else:
-            fails = conn.execute("SELECT COUNT(*) FROM login_attempts WHERE ip = ? AND ok = 0 AND at > ? "
-                                 "AND at > COALESCE((SELECT MAX(at) FROM login_attempts WHERE ip = ? AND ok = 1), 0)",
-                                 (ip, now - IP_WINDOW, ip)).fetchone()[0]
-            if fails >= IP_MAX_FAILURES:
-                prev = conn.execute("SELECT strikes FROM lockouts WHERE ip = ?", (ip,)).fetchone()
-                strikes = (prev["strikes"] if prev else 0) + 1
-                lock = min(IP_LOCK_FIRST * 2 ** (strikes - 1), IP_LOCK_MAX)
-                conn.execute("INSERT INTO lockouts(ip, until, strikes) VALUES (?, ?, ?) "
-                             "ON CONFLICT(ip) DO UPDATE SET until = excluded.until, strikes = excluded.strikes",
-                             (ip, now + lock, strikes))
-                # Start counting again after the lockout.
-                conn.execute("UPDATE login_attempts SET ok = -1 WHERE ip = ? AND ok = 0", (ip,))
-                event(conn, "locked", username, ip, f"{fails} failed sign-ins; locked for {_fmt_wait(lock)}",
-                      in_tx=True)
+            _record_ip_failure(conn, now, ip, username)
     if not ok:
         event(conn, "signin_failed", username, ip)
         raise AuthError("Wrong user name or password.")
@@ -263,7 +302,7 @@ def new_session(conn: sqlite3.Connection, user_id: int, ip: str, user_agent: str
     return token
 
 
-def load_session(conn: sqlite3.Connection, token: str | None) -> Session | None:
+def load_session(conn: sqlite3.Connection, token: str | None, touch: bool = True) -> Session | None:
     conn = db.web(conn)  # the web database: never waits for the index
     if not token or len(token) > 100:
         return None
@@ -275,7 +314,7 @@ def load_session(conn: sqlite3.Connection, token: str | None) -> Session | None:
     if row["last_seen"] < now - SESSION_IDLE or row["created_at"] < now - SESSION_MAX:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (row["token_hash"],))
         return None
-    if now - row["last_seen"] > 60:  # one write a minute is plenty
+    if touch and now - row["last_seen"] > 60:  # one write a minute is plenty
         # Never wait for a scan's write lock just to note the visit: the first page
         # after a restart always got here and hung while the resumed scan wrote.
         # Missing it once only means trying on the next page.

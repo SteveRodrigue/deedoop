@@ -10,6 +10,7 @@ that later milestones fill (``media``, ``sidecars``, ``reviews``,
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -319,7 +320,7 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
                 shrink_wal(conn, wait_ms=1000)
                 indexpace.charge(_index_path(conn))
         finally:
-            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA temp_store=FILE")
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
 
@@ -486,7 +487,7 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX media_taken ON media(taken_at);
 
     -- A file whose content changed loses its metadata, like its hashes.
-    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode ON files
     BEGIN
         DELETE FROM media WHERE file_id = NEW.id;
     END;
@@ -736,7 +737,7 @@ MIGRATIONS: list[str | Batched] = [
     CREATE INDEX av_music ON av(kind, artist, album);
     CREATE INDEX av_layout ON av(layout, duration);
 
-    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode ON files
     BEGIN
         DELETE FROM av WHERE file_id = NEW.id;
     END;
@@ -897,13 +898,13 @@ MIGRATIONS: list[str | Batched] = [
     """
     CREATE TABLE IF NOT EXISTS same_content (file_id INTEGER PRIMARY KEY);
     DROP TRIGGER IF EXISTS files_changed_media;
-    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode ON files
     WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
     BEGIN
         DELETE FROM media WHERE file_id = NEW.id;
     END;
     DROP TRIGGER IF EXISTS files_changed_av;
-    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode ON files
     WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
     BEGIN
         DELETE FROM av WHERE file_id = NEW.id;
@@ -986,6 +987,23 @@ MIGRATIONS: list[str | Batched] = [
     # write ~1 GB of indexes; RAM: the upgrade cache (256 MB) and a 10 MB
     # bitmap; disk: ~2 GB more until the old table is gone. About 1 to 2 hours.
     Batched("lean_pairs", "Making the similar-photo pairs smaller", _lean_pairs_setup, _lean_pairs, ""),
+    # A disk that comes back with another device number (btrfs and ZFS hand them
+    # out when they mount) holds the same files: their photo details and
+    # video/audio headers stay too, not only archive contents and fingerprints.
+    """
+    DROP TRIGGER IF EXISTS files_changed_media;
+    CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM media WHERE file_id = NEW.id;
+    END;
+    DROP TRIGGER IF EXISTS files_changed_av;
+    CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode ON files
+    WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+    BEGIN
+        DELETE FROM av WHERE file_id = NEW.id;
+    END;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).
@@ -1117,7 +1135,7 @@ def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn, paced: b
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
-    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute(f"PRAGMA temp_store={'FILE' if paced else 'MEMORY'}")
     conn.execute("PRAGMA cache_size=-65536")
     # After a checkpoint the write-ahead log is cut back to this size instead of
     # staying as large as it once grew (it reached gigabytes in a long first scan).
@@ -1140,17 +1158,32 @@ _connect = connect  # web() opens its side connection with this even where a tes
 
 QUERY_STEPS = 50_000   # SQLite steps between two calls of the progress handler
 QUERY_GAP = 5.0        # seconds without a call: the thread is no longer in a query
+QUERY_PRUNE_SECONDS = 60.0
+_activity_lock = threading.Lock()
+_queries_pruned = 0.0
 _queries: dict[int, list[float]] = {}   # thread -> [busy since, last call] (wall clock)
 _waits: dict[int, float] = {}           # thread -> waiting for the write lock since
 
 
+def _prune_queries_locked(now: float) -> None:
+    global _queries_pruned
+    if now - _queries_pruned < QUERY_PRUNE_SECONDS and len(_queries) <= 64:
+        return
+    _queries_pruned = now
+    live = {th.ident for th in threading.enumerate() if th.ident is not None}
+    for tid in [tid for tid in _queries if tid not in live]:
+        del _queries[tid]
+
+
 def _tick() -> None:
     now, t = time.time(), threading.get_ident()
-    q = _queries.get(t)
-    if q is None or now - q[1] > QUERY_GAP:
-        _queries[t] = [now, now]
-    else:
-        q[1] = now
+    with _activity_lock:
+        q = _queries.get(t)
+        if q is None or now - q[1] > QUERY_GAP:
+            _queries[t] = [now, now]
+        else:
+            q[1] = now
+        _prune_queries_locked(now)
 
 
 def watch(conn: sqlite3.Connection, stop: Callable[[], bool] | None = None,
@@ -1179,9 +1212,13 @@ def activity() -> dict[str, dict[str, float]]:
     """Threads (by ident, as text) in a database query and since when, and
     those waiting for the write lock and since when."""
     now = time.time()
-    return {"queries": {str(t): q[0] for t, q in list(_queries.items()) if now - q[1] <= QUERY_GAP},
-            "waits": {str(t): since for t, since in list(_waits.items())},
-            "paced": indexpace.thread_waits(now)}
+    with _activity_lock:
+        live = {th.ident for th in threading.enumerate() if th.ident is not None}
+        for tid in [tid for tid in _queries if tid not in live]:
+            del _queries[tid]
+        queries = {str(t): q[0] for t, q in _queries.items() if now - q[1] <= QUERY_GAP}
+        waits = {str(t): since for t, since in _waits.items()}
+    return {"queries": queries, "waits": waits, "paced": indexpace.thread_waits(now)}
 
 
 class _Pooled(Conn):
@@ -1242,7 +1279,7 @@ class Pool:
             self._closed = True
             idle, self._idle = self._idle, []
         for conn in idle:
-            sqlite3.Connection.close(conn)
+            Conn.close(conn)
 
 
 WAL_SIZE_LIMIT = 64 << 20
@@ -1356,6 +1393,8 @@ def init(path: Path | str, log: logging.Logger | None = None) -> None:
     conn.execute(f"PRAGMA cache_size=-{UPGRADE_CACHE_KIB}")
     try:
         if wal_size > WAL_SIZE_LIMIT:
+            _gentle_thread()
+            indexpace.wait_for_calm(force=True)
             started = time.monotonic()
             log.warning("Folding the %.1f GB write-ahead log into the database (once); this can take several "
                         "minutes on a slow disk. The web UI shows a waiting page meanwhile.", wal_size / 1e9)
@@ -1457,9 +1496,11 @@ def begin_immediate(conn: sqlite3.Connection) -> None:
             except sqlite3.OperationalError as e:
                 if not _busy_error(e) or (time.monotonic() - start) * 1000 >= total:
                     raise
-                _waits.setdefault(t, time.time() - (time.monotonic() - start))
+                with _activity_lock:
+                    _waits.setdefault(t, time.time() - (time.monotonic() - start))
     finally:
-        _waits.pop(t, None)
+        with _activity_lock:
+            _waits.pop(t, None)
         conn.execute(f"PRAGMA busy_timeout={total}")
 
 
@@ -1540,6 +1581,8 @@ _web_lock = threading.Lock()
 class WebConn(sqlite3.Connection):
     """A connection to the web database (:func:`web`)."""
 
+    _settings_cache: tuple[int, dict[str, Any]] | None = None
+
 
 def web_path(index_path: Path | str) -> Path:
     p = Path(index_path)
@@ -1575,6 +1618,20 @@ def web(conn: sqlite3.Connection) -> sqlite3.Connection:
     return side
 
 
+def connect_web(index_path: Path | str) -> sqlite3.Connection:
+    """Open the web database directly without touching the index."""
+    path = web_path(index_path)
+    side = connect(path, factory=WebConn)
+    side.execute(f"PRAGMA busy_timeout={WEB_BUSY_MS}")
+    key = str(path)
+    if key not in _web_ready:
+        with _web_lock:
+            if key not in _web_ready:
+                side.executescript(WEB_SCHEMA)
+                _web_ready.add(key)
+    return side
+
+
 WEB_BUSY_MS = 30_000  # only other web writes, a few milliseconds each
 
 
@@ -1603,6 +1660,8 @@ def _move_to_web(conn: sqlite3.Connection, path: Path | str, log: logging.Logger
             raise
     finally:
         conn.execute("DETACH DATABASE w")
+    if isinstance(side, WebConn):
+        side._settings_cache = None
     side.execute("PRAGMA optimize")
 
 
@@ -1610,9 +1669,16 @@ def _move_to_web(conn: sqlite3.Connection, path: Path | str, log: logging.Logger
 
 
 def get_settings(conn: sqlite3.Connection) -> dict[str, Any]:
+    w = web(conn)
+    dv = w.execute("PRAGMA data_version").fetchone()[0]
+    cached = getattr(w, "_settings_cache", None)
+    if cached is not None and cached[0] == dv:
+        return copy.deepcopy(cached[1])
     out = dict(DEFAULT_SETTINGS)
-    for row in web(conn).execute("SELECT key, value FROM settings"):
+    for row in w.execute("SELECT key, value FROM settings"):
         out[row["key"]] = json.loads(row["value"])
+    if isinstance(w, WebConn):
+        w._settings_cache = (dv, copy.deepcopy(out))
     return out
 
 
@@ -1627,6 +1693,8 @@ def set_settings(conn: sqlite3.Connection, values: dict[str, Any]) -> None:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (k, json.dumps(v)),
             )
+    if isinstance(conn, WebConn):
+        conn._settings_cache = None
 
 
 # -- jobs ---------------------------------------------------------------------

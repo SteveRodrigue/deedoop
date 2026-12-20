@@ -551,7 +551,35 @@ def regroup(conn: sqlite3.Connection, settings: dict, scan: Scan | None = None, 
     return summary
 
 
-def drop_methods(conn: sqlite3.Connection, settings: dict, off: set[str]) -> dict:
+PAIR_CLEAR_BATCH = 50_000
+HASH_FLUSH_ROWS = 1000
+
+
+def _clear_pairs(conn: sqlite3.Connection, table: str = "similar_pairs",
+                 checkpoint: Callable[[], None] | None = None, batch: int = PAIR_CLEAR_BATCH) -> None:
+    """Delete a pair table in small transactions (WITHOUT ROWID, keyed by (a, b))."""
+    while True:
+        if checkpoint is not None:
+            checkpoint()
+        edge = conn.execute(
+            f"SELECT a, b FROM {table} ORDER BY a, b LIMIT 1 OFFSET ?",  # noqa: S608 - SC5: internal table name
+            (batch - 1,),
+        ).fetchone()
+        if edge is None:
+            if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:  # noqa: S608 - SC5
+                break
+            with db.Tx(conn):
+                conn.execute(f"DELETE FROM {table}")  # noqa: S608 - SC5: internal table name
+            break
+        with db.Tx(conn):
+            conn.execute(
+                f"DELETE FROM {table} WHERE (a, b) <= (?, ?)",  # noqa: S608 - SC5: internal table name
+                (edge[0], edge[1]),
+            )
+
+
+def drop_methods(conn: sqlite3.Connection, settings: dict, off: set[str],
+                 checkpoint: Callable[[], None] | None = None) -> dict:
     """Setup turned these methods off: drop their groups, pairs and marks and
     nothing else. The groups that stay are already right (the frugal rule in
     CLAUDE.md); a full :func:`regroup` used to rebuild every group from 2M
@@ -561,10 +589,10 @@ def drop_methods(conn: sqlite3.Connection, settings: dict, off: set[str]) -> dic
         for m in sorted(off):
             conn.execute("DELETE FROM groups WHERE method = ?", (m,))
             conn.execute("DELETE FROM marks WHERE method = ?", (m,))
-        if "similar" in off and not scanners.active(settings, "photo"):
-            conn.execute("DELETE FROM similar_pairs")  # the photo scanner is off: its pairs go too
-        if "media_similar" in off:
-            conn.execute("DELETE FROM media_pairs")
+    if "similar" in off and not scanners.active(settings, "photo"):
+        _clear_pairs(conn, "similar_pairs", checkpoint=checkpoint)  # the photo scanner is off: its pairs go too
+    if "media_similar" in off:
+        _clear_pairs(conn, "media_pairs", checkpoint=checkpoint)
     return {"dropped": sorted(off)}
 
 
@@ -674,14 +702,14 @@ def photo_group(scan: Scan) -> dict:
         summary.update({"similar_groups": sim["groups"], "similar_wasted": sim["wasted"]})
     else:
         _drop_groups(conn, "similar")
-        conn.execute("DELETE FROM similar_pairs")
+        _clear_pairs(conn, "similar_pairs", checkpoint=scan.ctx.control.checkpoint)
     return summary
 
 
 def photo_drop(scan: Scan) -> None:
     for m in ("image", "similar"):
         _drop_groups(scan.conn, m)
-    scan.conn.execute("DELETE FROM similar_pairs")
+    _clear_pairs(scan.conn, "similar_pairs", checkpoint=scan.ctx.control.checkpoint)
 
 
 # -- the archive scanner (milestone 3) ---------------------------------------------------
@@ -895,6 +923,10 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
         pending, errors = [], []
         last_flush = time.monotonic()
 
+    def maybe_flush() -> None:
+        if len(pending) + len(errors) >= HASH_FLUSH_ROWS or time.monotonic() - last_flush > flush_every:
+            flush()
+
     st.disk(disk, state={"hash_partial": "hashing", "hash_image": "reading photos",
                          "hash_similar": "reading photos"}.get(phase, "reading"))
     try:
@@ -905,6 +937,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
                 # Hardlink to the file just hashed: same content, no second read.
                 pending.extend((row["id"], k, v) for k, v in last_values)
                 st.add(disk, "done_files", 1)
+                maybe_flush()
                 continue
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             st.disk(disk, current=path)
@@ -934,23 +967,25 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
                 errors.append(("changed while reading; will retry next scan", row["id"]))
                 st.log("warn", f"{path}: changed while reading; will retry next scan")
                 last_phys = None
+                maybe_flush()
                 continue
             except NotAnImage as e:  # too large to hash as an image: exact hashes still follow
                 values = [("img_none", str(e).encode())]
                 pending.extend((row["id"], k, v) for k, v in values)
                 last_phys = None
                 st.add(disk, "done_files", 1)
+                maybe_flush()
                 continue
             except OSError as e:
                 errors.append((f"{type(e).__name__}: {e.strerror or e}", row["id"]))
                 st.log("warn", f"{path}: cannot read ({e.strerror or type(e).__name__})")
                 last_phys = None
+                maybe_flush()
                 continue
             pending.extend((row["id"], k, v) for k, v in values)
             last_phys, last_values = phys, values
             st.add(disk, "done_files", 1)
-            if time.monotonic() - last_flush > flush_every:
-                flush()
+            maybe_flush()
         flush()
         st.disk(disk, state="hashed", current="")
     finally:

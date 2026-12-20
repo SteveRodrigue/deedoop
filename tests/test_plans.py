@@ -52,9 +52,52 @@ def run(conn, mnt, template, loc="share:Backups", dir="", **kw):
 def test_rule_checks(library):
     shares = {"Photos", "Backups"}
     assert plans.Rule("/mnt/user/Photos/{year}/{name}").check(shares) == ("Photos", ["{year}", "{name}"])
-    for bad in ("Photos", "Nope/{name}", "Photos/{bogus}/{name}", "Photos/../{name}"):
+    for bad in (
+        "Photos", "Nope/{name}", "Photos/{bogus}/{name}", "Photos/../{name}",
+        "Photos/pre-{folder}/{name}", "Photos/{folder}-sub/{name}", "Photos/{folder}{name}",
+        "Photos/\x00/{name}", "Photos/\n/{name}", "Photos/\x7f/{name}", "\tPhotos/{name}",
+    ):
         with pytest.raises(plans.RuleError):
             plans.Rule(bad).check(shares)
+
+
+def test_render_hardening():
+    def row(name="a.jpg", dir_="", mtime_ns=1_563_100_000_000_000_000, taken_at="2019-07-14 10:00:00"):
+        return {
+            "name": name, "dir": dir_, "mtime_ns": mtime_ns,
+            "taken_at": taken_at, "json_taken": None, "camera": "Canon", "share": "Photos",
+        }
+
+    # ..{parent} / .{parent} when dir is empty must never yield "." or ".." segments
+    assert plans.render(["..{parent}", "{name}"], "Photos", row(dir_=""), "undated") == (
+        None, "the rule gives an invalid path"
+    )
+    assert plans.render([".{parent}", "{name}"], "Photos", row(dir_=""), "undated") == (
+        None, "the rule gives an invalid path"
+    )
+
+    # Extreme mtime_ns with fallback="mtime" must not raise OverflowError/OSError/ValueError
+    for bad_ns in (10**25, -10**20):
+        out, note = plans.render(["{year}", "{name}"], "Photos", row(mtime_ns=bad_ns, taken_at=None), "mtime")
+        assert out is None and note == "invalid modified time"
+
+    # Long filenames (>120 chars) preserve their extension; >255 UTF-8 bytes are capped safely
+    long_name = ("a" * 200) + ".jpg"
+    out, _ = plans.render(["{year}", "{name}"], "Photos", row(name=long_name), "undated")
+    assert out == ["2019", long_name]
+
+    for overlong in (("b" * 300) + ".jpg", ("é" * 150) + ".jpeg", ("😀" * 80) + ".png"):
+        ext = "." + overlong.rsplit(".", 1)[1]
+        out, _ = plans.render(["{year}", "{name}"], "Photos", row(name=overlong), "undated")
+        assert out is not None and out[1].endswith(ext)
+        assert len(out[1].encode("utf-8")) <= 255
+
+    # Composite final segment exceeding 255 UTF-8 bytes also stays <= 255 bytes and keeps extension
+    r = row(name=("c" * 200) + ".jpg")
+    r["camera"] = "X" * 100
+    out, _ = plans.render(["{camera}-{name}"], "Photos", r, "undated")
+    assert out is not None and out[0].endswith(".jpg")
+    assert len(out[0].encode("utf-8")) <= 255
 
 
 def test_preview_moves_on_the_same_disk(conn, library):

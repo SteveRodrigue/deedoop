@@ -134,6 +134,7 @@ class Compactor:
 
     def run_once(self) -> dict:
         conn = db.connect(self.db_path)
+        db.watch(conn, stop=self._stop.is_set)
         with self._lock:
             self._conn = conn
         try:
@@ -192,4 +193,4 @@ class Compactor:
         for _ in range(30):
             if db.shrink_wal(conn) or self._stop.is_set():
                 return
-            time.sleep(1)
+            self._stop.wait(1)

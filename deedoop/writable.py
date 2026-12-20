@@ -113,7 +113,9 @@ class WritableMap:
         return self.mnt in self.usable
 
     def mount_of(self, path: str) -> str:
-        """The mount point holding ``path`` (the deepest one above it)."""
+        """The mount point holding ``path`` (the deepest one above it), or ``""`` outside ``self.mnt``."""
+        if not path or not _under(path, self.mnt):
+            return ""
         best = ""
         for m in self.mounts:
             if _under(path, m.point) and len(m.point) > len(best):

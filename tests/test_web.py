@@ -267,3 +267,187 @@ def test_unraid_url_setting_is_checked(monkeypatch):
     assert _web_url("https://tower.local:4443/") == "https://tower.local:4443"
     for bad in ("javascript:alert(1)", "https://u:p@tower", "http://tower/x", "ftp://tower", "http://tower:99999", ""):
         assert _web_url(bad) == "", bad
+
+
+def test_scheduled_scan_stops_when_window_ends_but_manual_scan_continues(unraid, monkeypatch):
+    import threading
+
+    import deedoop.worker as wk
+
+    monkeypatch.setattr(wk, "PARITY_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(wk, "WATCH_SECONDS", 0.02)
+    c = db.connect(unraid.db_path)
+    try:
+        db.set_settings(c, {"schedule_enabled": True, "schedule_start": "01:00", "schedule_end": "07:00"})
+        sched_id = db.enqueue_job(c, "scan", {"scheduled": True})
+    finally:
+        c.close()
+
+    inside = [True]
+    monkeypatch.setattr(wk, "in_window", lambda now, s, e: inside[0])
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_scan(ctx):
+        started.set()
+        while not release.is_set():
+            ctx.control.checkpoint()
+            time.sleep(0.01)
+        return {"groups": 0}
+
+    monkeypatch.setattr(wk, "run_scan", fake_run_scan)
+    w = Worker(unraid)
+    w.start()
+    try:
+        assert started.wait(5)
+        inside[0] = False  # schedule window closes while scheduled scan is running
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            c = db.connect(unraid.db_path)
+            row = c.execute("SELECT state, error FROM jobs WHERE id = ?", (sched_id,)).fetchone()
+            c.close()
+            if row["state"] != "running":
+                break
+            time.sleep(0.02)
+        assert row["state"] == "stopped" and row["error"] == "schedule window ended"
+
+        # A manual scan started outside the window must NOT be stopped by the schedule check.
+        started.clear()
+        release.clear()
+        c = db.connect(unraid.db_path)
+        try:
+            manual_id = db.enqueue_job(c, "scan")
+        finally:
+            c.close()
+        w.wake()
+        assert started.wait(5)
+        time.sleep(0.1)
+        assert not w.control.stopping
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            c = db.connect(unraid.db_path)
+            row = c.execute("SELECT state FROM jobs WHERE id = ?", (manual_id,)).fetchone()
+            c.close()
+            if row["state"] == "done":
+                break
+            time.sleep(0.02)
+        assert row["state"] == "done"
+    finally:
+        release.set()
+        w.shutdown(2)
+
+
+def test_scan_stop_preserves_queued_action_and_closes_cancelled_queued_action(unraid, monkeypatch):
+    from deedoop import changes, parity
+
+    ensure_admin(unraid)
+    w = Worker(unraid)
+    app = create_app(unraid, worker=w, start_worker=False)
+
+    c = db.connect(unraid.db_path)
+    try:
+        # 1) A running scan + a queued user action behind it: /scan/stop must NOT drop the queued action.
+        scan_id = db.enqueue_job(c, "scan")
+        c.execute("UPDATE jobs SET state = 'running', started_at = ? WHERE id = ?", (time.time(), scan_id))
+        w.current_job = scan_id
+        aid1 = changes._new_action(c, "remove", "quarantine", "Queued user change")
+        act_job1 = changes._enqueue(c, aid1, "action")
+        bench_id = db.enqueue_job(c, "benchmark")
+    finally:
+        c.close()
+
+    with TestClient(app) as client:
+        sign_in(client, unraid)
+        r = client.post("/scan/stop", follow_redirects=False)
+        assert r.status_code == 303
+        assert w.control.stopping and w.control.stop_reason == "stopped by user"
+
+        c = db.connect(unraid.db_path)
+        try:
+            assert c.execute("SELECT state FROM jobs WHERE id = ?", (bench_id,)).fetchone()[0] == "stopped"
+            assert c.execute("SELECT state FROM jobs WHERE id = ?", (act_job1,)).fetchone()[0] == "queued"
+            assert c.execute("SELECT state FROM actions WHERE id = ?", (aid1,)).fetchone()[0] == "queued"
+
+            # 2) When the active job itself IS a queued action (e.g. held for parity), /scan/stop
+            # cancels it AND closes the actions row as 'stopped' with finished_at (never stranded).
+            w.current_job = None
+            c.execute("UPDATE jobs SET state = 'stopped' WHERE id = ?", (scan_id,))
+            w.array = parity.ArrayState(parity.BUSY, parity.Operation("check", "Parity check", True, 50.0))
+        finally:
+            c.close()
+
+        r = client.post("/scan/stop", follow_redirects=False)
+        assert r.status_code == 303
+        c = db.connect(unraid.db_path)
+        try:
+            assert c.execute("SELECT state FROM jobs WHERE id = ?", (act_job1,)).fetchone()[0] == "stopped"
+            a = c.execute("SELECT state, finished_at FROM actions WHERE id = ?", (aid1,)).fetchone()
+            assert a["state"] == "stopped" and a["finished_at"] is not None
+        finally:
+            c.close()
+
+
+def test_remove_non_empty_root_disables_and_queues_prune_root(unraid):
+    """H6: removing a root with indexed files disables it immediately and
+    enqueues a background prune_root job instead of cascading synchronously."""
+    with make_client(unraid) as client:
+        c = db.connect(unraid.db_path)
+        try:
+            rid = c.execute("INSERT INTO roots(path, disk, user_path, source, created_at) "
+                            "VALUES ('/mnt/disks/usb/Data', 'disks/usb', '/mnt/disks/usb/Data', 'custom', 0)").lastrowid
+            c.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+                      "VALUES (?, '', 'a.bin', 100, 0, 1, 1, 1, 'bin', 1)", (rid,))
+        finally:
+            c.close()
+
+        r = client.post(f"/setup/root/{rid}/remove", follow_redirects=False)
+        assert r.status_code == 303
+
+        c = db.connect(unraid.db_path)
+        try:
+            root = c.execute("SELECT enabled FROM roots WHERE id = ?", (rid,)).fetchone()
+            # Either still disabled (queued/running) or already pruned by worker
+            assert root is None or root["enabled"] == 0
+            assert c.execute("SELECT COUNT(*) FROM jobs WHERE type = 'prune_root'").fetchone()[0] == 1
+        finally:
+            c.close()
+
+        wait_idle(client)
+        c = db.connect(unraid.db_path)
+        try:
+            assert c.execute("SELECT COUNT(*) FROM roots WHERE id = ?", (rid,)).fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM files WHERE root_id = ?", (rid,)).fetchone()[0] == 0
+            assert c.execute("SELECT state FROM jobs WHERE type = 'prune_root'").fetchone()[0] == "done"
+        finally:
+            c.close()
+
+
+def test_export_acquires_connection_inside_generator(unraid):
+    """M5: export() acquires its pooled connection inside gen() so an
+    un-iterated StreamingResponse never leaks a connection."""
+    import asyncio
+
+    ensure_admin(unraid)
+    w = Worker(unraid)
+    app = create_app(unraid, worker=w, start_worker=False)
+    pool = app.state.pool
+    gets = []
+    real_get = pool.get
+
+    def tracked_get():
+        gets.append(1)
+        return real_get()
+
+    pool.get = tracked_get
+    route = next(r for r in app.routes if getattr(r, "path", None) == "/export/duplicates.{fmt}")
+    resp = route.endpoint("csv")
+    assert gets == []  # not acquired before streaming starts
+
+    async def drain():
+        return [chunk async for chunk in resp.body_iterator]
+
+    chunks = asyncio.run(drain())
+    assert len(gets) == 1 and chunks
+    assert len(pool._idle) == 1
+    pool.close()

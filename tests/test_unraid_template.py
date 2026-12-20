@@ -34,6 +34,7 @@ def test_container_is_locked_down(tpl):
     for flag in ("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges"):
         assert flag in params
     assert params[params.index("--user") + 1] == "99:100"
+    assert params[params.index("--tmpfs") + 1] == "/tmp:size=256m"
     assert tpl.findtext("Privileged") == "false"
 
 

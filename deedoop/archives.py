@@ -295,7 +295,9 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip
                     checkpoint()
                 if budget:
                     budget.read(len(s))
-                return self.sink.write(bytes(s))
+                data = bytes(s)
+                pace.spend(len(data))
+                return self.sink.write(data)
 
             def read(self, size=None):
                 return b""
@@ -488,7 +490,11 @@ def read_member_bytes(path: str, member: str, limit: int = MAX_IMAGE_BYTES) -> b
         info = zf.getinfo(member)
         if info.file_size > limit:
             raise NotAnImage("too large to preview")
-        return zf.read(info)
+        with zf.open(info) as fp:
+            data = fp.read(limit + 1)
+        if len(data) > limit:
+            raise NotAnImage("too large to preview")
+        return data
 
 
 # -- photo metadata from memory -------------------------------------------------

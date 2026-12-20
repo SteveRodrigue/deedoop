@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import logging
+import os
 import sys
 
 from .config import load
@@ -32,6 +33,19 @@ def _remove_ram_leftover(db_path) -> None:
         logging.getLogger("deedoop.startup").warning("Could not remove %s: %s", left, e)
 
 
+def _load_index_pace(db_path) -> None:
+    """Load the saved busy target before db.init() so startup upgrades obey it."""
+    from . import db, indexpace
+
+    if not db.web_path(db_path).exists():
+        return
+    wconn = db.connect_web(db_path)
+    try:
+        indexpace.set_target(db.get_settings(wconn)["busy_target_pct"])
+    finally:
+        wconn.close()
+
+
 def serve() -> None:
     import uvicorn
 
@@ -44,6 +58,7 @@ def serve() -> None:
     from .worker import Worker
 
     cfg = load()
+    os.environ.setdefault("SQLITE_TMPDIR", str(cfg.config_dir))
     _remove_ram_leftover(cfg.db_path)
     info = tls.prepare(cfg)
     extra = {}
@@ -61,6 +76,7 @@ def serve() -> None:
     def prepare():
         # Opening and upgrading the database can take minutes after an update: the
         # gate answers with a waiting page meanwhile (web/startup.py).
+        _load_index_pace(cfg.db_path)
         app = create_app(cfg, worker=worker, start_worker=False, tls_info=info)
         worker.start()
         logging.getLogger("deedoop.startup").info("Ready")

@@ -45,6 +45,13 @@ def test_whole_mnt_read_write_still_works_but_is_broad(unraid, mounts):
     # Same disk, two mounts: a rename between them fails (EXDEV), so they are different folders.
     assert not wm.same_folder(f"{m}/disk1/a", f"{m}/disk2/a")
     assert wm.same_folder(f"{m}/disk1/a", f"{m}/disk1/b/c")
+    # Empty or outside-/mnt paths never fall back to /mnt even when /mnt is broadly writable.
+    assert wm.mount_of("") == ""
+    assert wm.mount_of("/etc/passwd") == ""
+    assert wm.folder_of("") is None
+    assert wm.folder_of("/etc/passwd") is None
+    assert not wm.same_folder(f"{m}/disk1/a", "")
+    assert not wm.same_folder(f"{m}/disk1/a", "/etc/passwd")
 
 
 def test_no_mount_table_means_mnt_is_one_folder(unraid, mounts):

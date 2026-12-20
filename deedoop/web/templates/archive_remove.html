@@ -36,8 +36,9 @@
   <h2>Changes are off</h2>
   <p>deedoop only reads your disks right now.
     {% if not gate.allowed %}Turn on <strong>Allow changes</strong> on the <a href="/setup#changes">Setup</a> screen.{% endif %}
-    {% if not gate.writable %}The container sees <span class="mono">/mnt</span> read-only: edit the container and set the
-      <span class="mono">/mnt</span> path to read/write.{% endif %}</p>
+    {% if not gate.writable %}The container sees <span class="mono">/mnt</span> read-only: keep
+      <span class="mono">/mnt</span> read-only and add a read/write path for each folder to clean
+      (<a href="/setup#writable">how</a>).{% endif %}</p>
 </section>
 {% endif %}
 

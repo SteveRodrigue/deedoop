@@ -60,6 +60,8 @@ CHECK_SECONDS = 0.05        # the thread's I/O counters are read at most this of
 STEPS = 5_000               # SQLite steps between two calls of the progress handler
 STRAIN_CHECK_SECONDS = 1.0  # the server's strain is looked at at most this often
 STRAIN_WAIT_SECONDS = 2.0   # and this often while index work waits for it
+PRUNE_SECONDS = 60.0        # how often exited threads are pruned from _seen and _waits
+SLEEP_SLICE = 0.1           # polling slice when stop is a plain callable
 
 _lock = threading.Lock()
 _budget: pace.Bucket | None = None
@@ -68,6 +70,7 @@ _seen: dict[int, tuple[float, tuple[int, int, int, int], int]] = {}  # native th
 _via_share: bool | None = None            # the index sits behind /mnt/user (FUSE): shfs reads the disk for us
 _waits: dict[int, collections.deque[tuple[float, float, str]]] = {}  # thread ident -> (end, seconds, why) of its waits
 WAIT_WINDOW = 300.0                       # the heartbeat looks at the waits of the last five minutes
+_last_prune = 0.0
 _strain_seen = -1e9                       # when the server's strain was last looked at
 _read = 0                                 # bytes paced work read and wrote, for the waiting page
 _written = 0
@@ -78,12 +81,13 @@ _warned = False
 log = logging.getLogger("deedoop.indexpace")
 
 
-def set_target(settings: dict) -> None:
+def set_target(settings: dict | int | None) -> None:
     """The busy target from Setup. A full-speed scan setting does not turn
     this off (``busy_target`` is 0 then): the index stays gentle."""
     global _target, _budget
+    raw = settings.get("busy_target_pct") if isinstance(settings, dict) else settings
     try:
-        pct = int(settings.get("busy_target_pct") or pace.DEFAULT_BUSY_PCT)
+        pct = int(raw or pace.DEFAULT_BUSY_PCT)
     except (TypeError, ValueError):
         pct = pace.DEFAULT_BUSY_PCT
     pct = max(pace.MIN_BUSY_PCT, min(pct, pace.MAX_BUSY_PCT))
@@ -110,16 +114,24 @@ def _drives(db_path: Path) -> list[str]:
 def _share(db_path: Path) -> bool:
     """Whether the index is a FUSE file behind /mnt/user (looked at once)."""
     global _via_share
-    if _via_share is None:
-        mnt = Path(os.environ.get("DEEDOOP_MNT", "/mnt"))
-        try:
-            _via_share = bool(pace.index_place(Path(db_path).parent, mnt, Path(db_path).name).get("shfs"))
-        except OSError:
-            _via_share = False
-    return _via_share
+    with _lock:
+        if _via_share is not None:
+            return _via_share
+    mnt = Path(os.environ.get("DEEDOOP_MNT", "/mnt"))
+    try:
+        via = bool(pace.index_place(Path(db_path).parent, mnt, Path(db_path).name).get("shfs"))
+    except OSError:
+        via = False
+    with _lock:
+        if _via_share is None:
+            _via_share = via
+        return _via_share
 
 
-def _make_budget(db_path: Path) -> pace.Bucket:
+def _make_budget(db_path: Path, target: int | None = None) -> pace.Bucket:
+    if target is None:
+        with _lock:
+            target = _target
     devices = _drives(db_path)
     if not devices:
         return pace.Bucket(FALLBACK_BPS, burst=1.0)
@@ -135,7 +147,7 @@ def _make_budget(db_path: Path) -> pace.Bucket:
         if io is None or own is None:
             return None
         return io[0] - own - io[1]  # reads parity makes for a write are not another program
-    return pace.Governor(lambda: pace.busy_ms(devices), _target, others=others)
+    return pace.Governor(lambda: pace.busy_ms(devices), target, others=others)
 
 
 def _io_so_far(tid: int) -> tuple[int, int, int, int] | None:
@@ -178,46 +190,161 @@ def _cost(before: tuple[int, int, int, int], now: tuple[int, int, int, int], fil
     return read + WRITE_WEIGHT * write
 
 
-def charge(db_path: Path | str, stop: Callable[[], bool] | None = None) -> None:
+def _is_stopped(stop: Callable[[], bool] | threading.Event | None) -> bool:
+    if stop is None:
+        return False
+    if isinstance(stop, threading.Event):
+        return stop.is_set()
+    return bool(stop())
+
+
+def _stop_event(stop: Callable[[], bool] | threading.Event | None) -> threading.Event | None:
+    if isinstance(stop, threading.Event):
+        return stop
+    owner = getattr(stop, "__self__", None)
+    if isinstance(owner, threading.Event) and getattr(stop, "__func__", None) is threading.Event.is_set:
+        return owner
+    return None
+
+
+def _sleep_interruptible(seconds: float, stop: Callable[[], bool] | threading.Event | None = None,
+                         sleep_fn: Callable[[float], None] | None = None) -> None:
+    if seconds <= 0 or _is_stopped(stop):
+        return
+    if sleep_fn is not None:
+        rem = seconds
+        while rem > 0 and not _is_stopped(stop):
+            step = min(rem, SLEEP_SLICE) if stop is not None else rem
+            sleep_fn(step)
+            rem -= step
+        return
+    ev = _stop_event(stop)
+    if ev is not None:
+        ev.wait(seconds)
+        return
+    if stop is None:
+        time.sleep(seconds)
+        return
+    deadline = time.monotonic() + seconds
+    while not _is_stopped(stop):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(rem, SLEEP_SLICE))
+
+
+def _prune_threads_locked(now: float, force: bool = False) -> None:
+    global _last_prune
+    if not force and now - _last_prune < PRUNE_SECONDS and len(_seen) <= 64 and len(_waits) <= 64:
+        return
+    _last_prune = now
+    threads = threading.enumerate()
+    live_native = {t.native_id for t in threads if t.native_id is not None}
+    live_ident = {t.ident for t in threads if t.ident is not None}
+    for tid in [k for k in _seen if k not in live_native]:
+        del _seen[tid]
+    for ident in [k for k in _waits if k not in live_ident]:
+        del _waits[ident]
+
+
+def _spend_budget(db_path: Path, cost: int, stop: Callable[[], bool] | threading.Event | None) -> tuple[float, str]:
+    global _budget
+    why = "pace"
+    waited = 0.0
+    while True:
+        if _is_stopped(stop):
+            return waited, why
+        with _lock:
+            budget = _budget
+        if budget is None:
+            # Build outside _lock: _make_budget reads _target under _lock and touches /proc & /sys.
+            made = _make_budget(db_path)
+            with _lock:
+                if _budget is None:
+                    _budget = made
+                budget = _budget
+        dt = 0.0
+        wait = 0.0
+        with _lock:  # one budget for the process: two threads share the drive's share
+            if _budget is None:
+                continue  # set_target() or reset() cleared it meanwhile
+            budget = _budget
+            if isinstance(budget, pace.Governor):
+                budget._adjust()
+                if budget.aside:
+                    why = "aside"
+                    dt = max(0.01, min(pace.GOVERN_SECONDS, budget.aside_until - budget.clock()))
+                else:
+                    budget.spent += cost
+                    wait = pace.Bucket.reserve(budget, cost)
+                    budget.window.read += cost
+                    budget.asked += cost
+            elif type(budget).spend is pace.Bucket.spend:
+                wait = budget.reserve(cost)
+            else:
+                budget.spend(cost)
+                return 0.0, why
+        sleep_fn = budget.sleep if budget.sleep is not time.sleep else None
+        if dt > 0:
+            began = time.monotonic()
+            _sleep_interruptible(dt, stop, sleep_fn=sleep_fn)
+            elapsed = time.monotonic() - began
+            waited += elapsed
+            with _lock:
+                if _budget is budget and isinstance(budget, pace.Governor):
+                    budget.window.aside += elapsed
+            continue
+        if wait > 0:
+            began = time.monotonic()
+            _sleep_interruptible(wait, stop, sleep_fn=sleep_fn)
+            elapsed = time.monotonic() - began
+            waited += elapsed
+            with _lock:
+                if _budget is budget and isinstance(budget, pace.Governor):
+                    budget.window.held += elapsed
+        return waited, why
+
+
+def charge(db_path: Path | str, stop: Callable[[], bool] | threading.Event | None = None) -> None:
     """Called from a paced connection's progress handler: pay for what this
     thread read and wrote since the last look, waiting if the budget says so,
     and wait while the whole server is strained (:func:`wait_for_calm`).
-    ``stop()`` returning True ends a wait early (the job is stopping)."""
-    global _budget, _slept
+    ``stop()`` returning True (or a set ``threading.Event``) ends a wait early."""
+    global _slept, _warned
     tid = threading.get_native_id()
     now = time.monotonic()
-    last = _seen.get(tid)
+    with _lock:
+        last = _seen.get(tid)
     if last is not None and now - last[0] < CHECK_SECONDS:
         return
     io = _io_so_far(tid)
     if io is None:
-        global _warned
-        if not _warned:
+        with _lock:
+            warned = _warned
             _warned = True
+        if not warned:
             log.warning("This kernel does not count I/O per thread: index work falls back to its batches' pace")
         wait_for_calm(stop)
         return
     files = pace.file_reads()
-    _seen[tid] = (now, io, files)
     cost = 0
-    if last is not None:
-        moved = _moved(last[1], io, files - last[2])
-        cost = moved[0] + WRITE_WEIGHT * moved[1]
-        _note(*moved, now)
-        if _share(Path(db_path)):
-            pace.note_share_reads(moved[0])
+    moved = (0, 0)
+    with _lock:
+        last = _seen.get(tid)
+        _seen[tid] = (now, io, files)
+        _prune_threads_locked(now)
+        if last is not None:
+            moved = _moved(last[1], io, files - last[2])
+            cost = moved[0] + WRITE_WEIGHT * moved[1]
+            _note_locked(*moved, now)
+    if moved[0] > 0 and _share(Path(db_path)):
+        pace.note_share_reads(moved[0])
     if cost > 0:
-        began = time.monotonic()
-        why = "pace"
-        with _lock:  # one budget for the process: two threads share the drive's share
-            if _budget is None:
-                _budget = _make_budget(Path(db_path))
-            if getattr(_budget, "aside", False):
-                why = "aside"
-            _budget.spend(cost)
-            waited = time.monotonic() - began
-            _slept += waited
-        _noted_wait(waited, why)
+        waited, why = _spend_budget(Path(db_path), cost, stop)
+        if waited > 0:
+            with _lock:
+                _slept += waited
+            _noted_wait(waited, why)
     began = time.monotonic()
     wait_for_calm(stop)
     _noted_wait(time.monotonic() - began, "strain")
@@ -227,8 +354,13 @@ def _noted_wait(seconds: float, why: str) -> None:
     """Remember this thread's wait for the heartbeat (:func:`thread_waits`)."""
     if seconds < 0.01:
         return
-    q = _waits.setdefault(threading.get_ident(), collections.deque(maxlen=2_000))
-    q.append((time.time(), seconds, why))
+    ident = threading.get_ident()
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    with _lock:
+        q = _waits.setdefault(ident, collections.deque(maxlen=2_000))
+        q.append((now_wall, seconds, why))
+        _prune_threads_locked(now_mono)
 
 
 def thread_waits(now: float | None = None) -> dict[str, dict]:
@@ -239,8 +371,11 @@ def thread_waits(now: float | None = None) -> dict[str, dict]:
     which says it rather than "still on ..." (job 32, 2026-12-17)."""
     now = time.time() if now is None else now
     out: dict[str, dict] = {}
-    for t, q in list(_waits.items()):
-        recent = [(s, why) for end, s, why in list(q) if now - end <= WAIT_WINDOW]
+    with _lock:
+        _prune_threads_locked(time.monotonic(), force=True)
+        items = [(t, list(q)) for t, q in _waits.items()]
+    for t, entries in items:
+        recent = [(s, why) for end, s, why in entries if now - end <= WAIT_WINDOW]
         if not recent:
             continue
         by: dict[str, float] = collections.defaultdict(float)
@@ -250,43 +385,49 @@ def thread_waits(now: float | None = None) -> dict[str, dict]:
     return out
 
 
-def wait_for_calm(stop: Callable[[], bool] | None = None, force: bool = False) -> None:
+def wait_for_calm(stop: Callable[[], bool] | threading.Event | None = None, force: bool = False) -> None:
     """Wait while the whole server is strained: programs stalled on the disks
     or on memory (:func:`pace.host_strain`), whatever the cause (a parity
     update, the share layer, another container). Looked at once every
     ``STRAIN_CHECK_SECONDS`` at most; a wait ends once the strain has fallen
-    below half its limit, or when ``stop()`` says so. Also called before a
+    below half its limit, or when ``stop`` says so. Also called before a
     step SQLite cannot pause, so it never starts while the server struggles."""
-    global _strain_seen, _slept
+    global _strain_seen, _slept, _calm_wait
     now = time.monotonic()
-    if not force and now - _strain_seen < STRAIN_CHECK_SECONDS:
-        return
-    _strain_seen = now
+    with _lock:
+        if not force and now - _strain_seen < STRAIN_CHECK_SECONDS:
+            return
+        _strain_seen = now
     strain = pace.host_strain()
     if not pace.strained(strain):
         return
-    global _calm_wait
     log.warning("The server is struggling (%s): index work waits until it calms down", pace.describe_strain(strain))
     began = time.monotonic()
     try:
         while pace.strained(strain, calm=True):
-            _calm_wait = (began, pace.describe_strain(strain))
-            if stop is not None and stop():
+            with _lock:
+                _calm_wait = (began, pace.describe_strain(strain))
+            if _is_stopped(stop):
                 break
-            time.sleep(STRAIN_WAIT_SECONDS)
+            _sleep_interruptible(STRAIN_WAIT_SECONDS, stop)
+            if _is_stopped(stop):
+                break
             strain = pace.host_strain()
     finally:
-        _calm_wait = None
+        with _lock:
+            _calm_wait = None
     waited = time.monotonic() - began
-    _slept += waited
+    with _lock:
+        _slept += waited
     log.warning("The server is calm again after %s: index work goes on", pace.fmt_seconds(waited))
 
 
 def slept() -> float:
-    return _slept
+    with _lock:
+        return _slept
 
 
-def _note(read: int, written: int, now: float) -> None:
+def _note_locked(read: int, written: int, now: float) -> None:
     global _read, _written
     _read += read
     _written += written
@@ -299,14 +440,19 @@ def activity() -> dict:
     log: bytes read and written, the rate over about the last minute, seconds
     waited to stay gentle, and why it waits for the server right now, if it does."""
     now = time.monotonic()
+    with _lock:
+        samples = list(_samples)
+        read = _read
+        written = _written
+        slept_total = _slept
+        wait = _calm_wait
     rate = None
-    recent = [s for s in _samples if now - s[0] <= 75]
+    recent = [s for s in samples if now - s[0] <= 75]
     if len(recent) >= 2 and recent[-1][0] > recent[0][0]:
         rate = (recent[-1][1] - recent[0][1]) / (now - recent[0][0])
-    elif _samples and now - _samples[-1][0] > 75:
+    elif samples and now - samples[-1][0] > 75:
         rate = 0.0
-    wait = _calm_wait
-    return {"read": _read, "written": _written, "rate": rate, "slept": _slept,
+    return {"read": read, "written": written, "rate": rate, "slept": slept_total,
             "calm_wait": None if wait is None else {"seconds": now - wait[0], "why": wait[1]}}
 
 
@@ -325,10 +471,12 @@ def describe_activity() -> str:
 
 def reset() -> None:
     """Forget the budget and the threads seen (tests, a new target)."""
-    global _budget, _slept, _strain_seen, _read, _written, _calm_wait, _via_share
+    global _budget, _slept, _strain_seen, _read, _written, _calm_wait, _via_share, _last_prune, _warned
     with _lock:
         _budget, _slept, _strain_seen, _read, _written, _calm_wait = None, 0.0, -1e9, 0, 0, None
         _via_share = None
+        _last_prune = 0.0
+        _warned = False
         pace._share_reads = 0
         _seen.clear()
         _waits.clear()

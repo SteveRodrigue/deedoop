@@ -33,7 +33,7 @@ from . import db
 log = logging.getLogger("deedoop.restarts")
 
 MARKER = "deedoop.running"
-HOUSEKEEPING = frozenset({"regroup", "purge"})  # always carry on: nobody asked for them
+HOUSEKEEPING = frozenset({"regroup", "purge", "prune_root"})  # always carry on: nobody asked for them
 SUPERSEDED_BY_NEW = frozenset({"scan", "benchmark"})  # a new one makes an interrupted one pointless
 
 

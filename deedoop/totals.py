@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 # Jobs whose end changes what the totals count. A benchmark reads the disks,
 # not the index; emptying the quarantine deletes files already gone from it.
-WRITES_TOTALS = frozenset({"scan", "regroup", "action", "undo", "recount"})
+WRITES_TOTALS = frozenset({"scan", "regroup", "action", "undo", "recount", "prune_root"})
 
 
 def _rows(cursor_rows) -> list[dict]:
@@ -260,8 +260,9 @@ def review_change(conn: sqlite3.Connection, method: str, key: tuple[bytes, bytes
             return (row[0] if row else None), len(changes.review_removals(conn, threshold, only=key))
         return (row[0] if row else None), len(media_similar.removals(conn, only=key))
 
-    if photos:  # every pair counted on the photo tab, whatever its files' state
-        n = len(similar.pairs_of_keys(conn, "similar_pairs", similar.FILES_WITH_IDENT, *key, "f.container_id = 0",
+    if photos:  # every present loose pair counted on the photo tab
+        n = len(similar.pairs_of_keys(conn, "similar_pairs", similar.FILES_WITH_IDENT, *key,
+                                      "f.state = 'present' AND f.container_id = 0",
                                       "AND p.pdist <= :t", {"t": threshold}))
     else:
         n = len(similar.pairs_of_keys(conn, "media_pairs", media_similar.FILES_WITH_MKEY, *key, "f.state = 'present'"))
@@ -474,15 +475,39 @@ def _media_pairs_of(conn: sqlite3.Connection, ids: set[int]) -> dict[tuple[int, 
     return out
 
 
+def _photo_pairs_of(conn: sqlite3.Connection, ids: set[int],
+                    threshold: int | None) -> dict[tuple[int, int], tuple[int, int]]:
+    """The similar-photo pairs Review counts (both files present and loose)
+    that hold one of ``ids``, each with ``(open, later)``: through the pair
+    indexes, never the whole pair table."""
+    if threshold is None or not ids:
+        return {}
+    from .similar import PAIRS_WITH_DECISION
+
+    out: dict[tuple[int, int], tuple[int, int]] = {}
+    for col in ("a", "b"):
+        for chunk in _chunks(ids):
+            params = {"t": threshold, **{f"k{i}": v for i, v in enumerate(chunk)}}
+            ph = ",".join(f":k{i}" for i in range(len(chunk)))
+            for r in conn.execute(f"SELECT a, b, decision FROM ({PAIRS_WITH_DECISION}) "  # noqa: S608 - SC5
+                                  f"WHERE {col} IN ({ph})", params):
+                out[(r[0], r[1])] = (_open(r[2]), int(r[2] == "later"))
+    return out
+
+
 class ChangeTotals:
     """Follows one change job: ``ChangeTotals(conn, ids)`` before its files are
     touched, :meth:`groups_before` before its groups are rebuilt, and
     :meth:`finish` at the end, which moves the saved totals by the difference."""
 
     def __init__(self, conn: sqlite3.Connection, file_ids: set[int]):
+        from .engine import similar_threshold
+
         self.ids = _with_members(conn, set(file_ids))
         self.files0 = _snapshot(conn, self.ids)
         self.media0 = _media_pairs_of(conn, self.ids)
+        self.photo_t = similar_threshold(db.get_settings(conn))
+        self.photos0 = _photo_pairs_of(conn, self.ids, self.photo_t)
         self.group_args: tuple | None = None
         self.groups0: list[tuple] = []
 
@@ -503,7 +528,7 @@ class ChangeTotals:
         from .engine import similar_threshold
 
         t = similar_threshold(db.get_settings(conn))
-        if read(conn, "review").value.get("t") != t:
+        if t != self.photo_t or read(conn, "review").value.get("t") != t:
             return False  # saved at another closeness: count again
         files1 = _snapshot(conn, self.ids)
         groups1 = _group_rows(conn, changed_groups(conn, *self.group_args)) if self.group_args else []
@@ -573,15 +598,23 @@ class ChangeTotals:
             errs = [r for r in v.get("errors", []) if (r["root_path"], r["dir"], r["name"]) not in touched_err]
             v["errors"] = [*errs, *now_err][:200]
 
-        # Review: the photo tab counts loose pairs whatever their files' state, so
-        # a change leaves it as it is; the songs and videos tab counts present
+        # Review: both the photo tab and the songs and videos tab count present
         # files only. The copies Review chose to remove are found from the
         # decisions (a few rows), as review() does.
+        photos1 = _photo_pairs_of(conn, self.ids, t)
         media1 = _media_pairs_of(conn, self.ids)
         removals = {"similar": len(changes.review_removals(conn, t)),
                     "media_similar": len(media_similar.removals(conn))}
 
         def review_(v: dict) -> None:
+            p = v.get("photos") or {}
+            if p:
+                p["pairs"] = max(0, int(p.get("pairs") or 0) + len(photos1) - len(self.photos0))
+                p["open"] = max(0, int(p.get("open") or 0)
+                                 + sum(x[0] for x in photos1.values()) - sum(x[0] for x in self.photos0.values()))
+                p["later"] = max(0, int(p.get("later") or 0)
+                                  + sum(x[1] for x in photos1.values()) - sum(x[1] for x in self.photos0.values()))
+                p["decided"] = max(0, p["pairs"] - p["open"])
             c = v.get("media") or {}
             if c:
                 c["pairs"] = max(0, int(c.get("pairs") or 0) + len(media1) - len(self.media0))

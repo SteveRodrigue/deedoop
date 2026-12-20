@@ -604,3 +604,127 @@ def test_7z_repeated_and_refused_names_keep_their_members(tmp_path, monkeypatch)
     got = sorted((m.path, m.size, m.error is None) for m in members)
     assert got == [("docs/a.txt", 5, True), ("docs/a.txt", 14, True), ("docs/b.txt", 2, True),
                    ("docs/odd.txt", 7, False)]
+
+
+def test_archive_members_shows_small_json_in_non_takeout_and_hides_in_takeout(unraid, conn):
+    """Small .json files are hidden in Takeout archives (sidecars/metadata)
+    but remain visible in non-Takeout archives, matching not_counted()."""
+    from deedoop import queries
+    from tests.test_web import make_client
+
+    m = unraid.mnt
+    write(m / "disk1/Photos/project.zip", make_zip({
+        "config/settings.json": b'{"theme": "dark"}',
+        "readme.txt": b"hello",
+    }))
+    write(m / "disk1/Photos/Takeout/takeout-20240301T101010Z-001.zip", make_zip({
+        "Takeout/Google Photos/Trip/IMG_0001.JPG": jpeg(photo(1)),
+        "Takeout/Google Photos/Trip/IMG_0001.JPG.json": sidecar("IMG_0001.JPG"),
+        "Takeout/Google Photos/Trip/metadata.json": b'{"title": "Trip"}',
+    }))
+    db.set_settings(conn, {"shares": ["Photos"], "archives_everywhere": True})
+    scan(unraid)
+
+    proj_id = conn.execute("SELECT id FROM files WHERE name = 'project.zip'").fetchone()[0]
+    proj_names = {r["name"] for r in queries.archive_members(conn, queries.archive_parts(conn, proj_id))}
+    assert proj_names == {"settings.json", "readme.txt"}
+
+    tk_id = conn.execute("SELECT id FROM files WHERE name = 'takeout-20240301T101010Z-001.zip'").fetchone()[0]
+    tk_names = {r["name"] for r in queries.archive_members(conn, queries.archive_parts(conn, tk_id))}
+    assert tk_names == {"IMG_0001.JPG"}
+
+    with make_client(unraid) as client:
+        r = client.get(f"/archives/{proj_id}?status=all")
+        assert r.status_code == 200 and "settings.json" in r.text
+        r = client.get(f"/archives/{tk_id}?status=all")
+        assert r.status_code == 200 and "metadata.json" not in r.text and "IMG_0001.JPG.json" not in r.text
+
+
+def test_archive_members_sql_pagination_and_summary(unraid, conn):
+    """M3: archive_members() supports SQL limit/offset/status/album while
+    preserving full list when limit is None."""
+    from deedoop import queries
+
+    r_id = conn.execute("INSERT INTO roots(path, disk, user_path, source, created_at) "
+                        "VALUES ('/mnt/disk1/P', 'disk1', '/mnt/user/P', 'share', 0)").lastrowid
+    arch_id = conn.execute(
+        "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+        "VALUES (?, '', 'takeout-20240301T101010Z-001.zip', 5000, 0, 1, 1, 1, 'zip', 1)", (r_id,)
+    ).lastrowid
+    conn.execute("INSERT INTO archives(file_id, kind, takeout_set, part, members, unpacked, indexed_at) "
+                 "VALUES (?, 'zip', 's1', 1, 5, 500, 1)", (arch_id,))
+    for i in range(5):
+        album = "Trip" if i < 3 else "Home"
+        mid = conn.execute(
+            "INSERT INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+            "VALUES (?, ?, ?, ?, 100, 0, 0, 0, 1, 'jpg', 1)",
+            (r_id, f"Takeout/Google Photos/{album}", f"img_{i}.jpg", arch_id),
+        ).lastrowid
+        conn.execute("INSERT INTO hashes(file_id, kind, value) VALUES (?, 'blake3', ?)",
+                     (mid, f"h{i}".encode().ljust(32, b"\0")))
+    parts = queries.archive_parts(conn, arch_id)
+    full = queries.archive_members(conn, parts)
+    assert len(full) == 5
+    page1 = queries.archive_members(conn, parts, limit=2, offset=0, status="new", album="Trip")
+    page2 = queries.archive_members(conn, parts, limit=2, offset=2, status="new", album="Trip")
+    assert [m["name"] for m in page1] == ["img_0.jpg", "img_1.jpg"]
+    assert [m["name"] for m in page2] == ["img_2.jpg"]
+    counts, albums, new_bytes = queries.archive_summary(conn, parts)
+    assert counts["new"] == 5 and new_bytes == 500
+    assert {a["name"]: a["members"] for a in albums} == {"Trip": 3, "Home": 2}
+
+
+def test_read_member_bytes_rejects_spoofed_zip_header_size(tmp_path, monkeypatch):
+    """M1/SC4: a zip entry whose header lies about its uncompressed size must
+    never decompress unbounded bytes; read_member_bytes reads at most limit + 1."""
+    import struct
+
+    from deedoop.archives import read_member_bytes
+    from deedoop.imaging import NotAnImage
+
+    payload = b"A" * 2048
+    raw = bytearray(make_zip({"big.txt": payload}))
+    # Patch local file header (PK\x03\x04) uncompressed size (offset +22, 4 bytes)
+    lh = raw.index(b"PK\x03\x04")
+    struct.pack_into("<I", raw, lh + 22, 10)
+    # Patch central directory header (PK\x01\x02) uncompressed size (offset +24, 4 bytes)
+    cd = raw.index(b"PK\x01\x02")
+    struct.pack_into("<I", raw, cd + 24, 10)
+
+    p = tmp_path / "spoofed.zip"
+    p.write_bytes(bytes(raw))
+    with pytest.raises((NotAnImage, zipfile.BadZipFile)):
+        read_member_bytes(str(p), "big.txt", limit=100)
+
+    # Even if a decompressed stream yields > limit bytes despite small header file_size,
+    # read_member_bytes caps its read to limit + 1 and raises NotAnImage("too large to preview").
+    ok_zip = tmp_path / "ok.zip"
+    ok_zip.write_bytes(make_zip({"big.txt": b"A" * 2048}))
+    real_getinfo = zipfile.ZipFile.getinfo
+    real_open = zipfile.ZipFile.open
+    read_sizes: list[int] = []
+
+    def spoofed_getinfo(self, name):
+        info = real_getinfo(self, name)
+        info.file_size = 10
+        return info
+
+    class SpyStream:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+
+        def read(self, n=-1):
+            read_sizes.append(n)
+            return b"A" * (n if n >= 0 else 2048)
+
+    monkeypatch.setattr(zipfile.ZipFile, "getinfo", spoofed_getinfo)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, info, *a, **k: SpyStream(real_open(self, info, *a, **k)))
+    with pytest.raises(NotAnImage, match="too large to preview"):
+        read_member_bytes(str(ok_zip), "big.txt", limit=100)
+    assert read_sizes == [101]

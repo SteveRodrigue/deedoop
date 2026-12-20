@@ -189,5 +189,88 @@ def test_a_long_upgrade_shows_its_part_activity_and_latest_log_lines(monkeypatch
     assert "read 1.5 GB and written 300.0 MB" in page and "/s over the last minute" in page
     assert "paused 10 min" in page and "waiting for the server to calm down" in page
     assert "Latest from the log" in page and "line 11 &lt;i&gt;" in page and "The server is struggling" in page
+    assert "Latest from the log" in page and "line 11 &lt;i&gt;" in page
     assert "line 4 " not in page  # the last eight lines only
     assert "ABCD" not in page
+
+
+def test_connect_temp_store_depends_on_paced(tmp_path):
+    """H4: paced work connections keep SQLite temp tables on disk (FILE=1);
+    short-lived web-pool connections keep them in MEMORY (2)."""
+    path = tmp_path / "deedoop.db"
+    db.init(path)
+    paced = db.connect(path, paced=True)
+    web_conn = db.connect(path, paced=False)
+    try:
+        assert paced.execute("PRAGMA temp_store").fetchone()[0] == 1
+        assert web_conn.execute("PRAGMA temp_store").fetchone()[0] == 2
+    finally:
+        paced.close()
+        web_conn.close()
+
+
+def test_pool_close_closes_sibling_web_connections(unraid):
+    """M5: Pool.close() must close sibling WebConn connections via Conn.close."""
+    import pytest
+
+    pool = db.Pool(unraid.db_path)
+    c = pool.get()
+    side = db.web(c)
+    c.close()  # returned to pool._idle with side attached
+    pool.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        c.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        side.execute("SELECT 1")
+
+
+def test_startup_gate_head_and_shutdown_during_prepare():
+    """M5: HEAD requests receive an empty body, and shutdown during prepare()
+    still runs _shutdown() + app.state.close_pool() once prepare() finishes."""
+    import asyncio
+
+    started = threading.Event()
+    release = threading.Event()
+    events = []
+    inner = FastAPI()
+    inner.state.close_pool = lambda: events.append("pool_closed")
+
+    def prepare():
+        started.set()
+        release.wait(10)
+        return inner
+
+    gate = StartupGate(prepare, shutdown=lambda: events.append("worker_stopped"))
+
+    async def call_head(path: str):
+        sent = []
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        async def send(msg):
+            sent.append(msg)
+        await gate({"type": "http", "method": "HEAD", "path": path}, receive, send)
+        return sent
+
+    head_health = asyncio.run(call_head("/healthz"))
+    assert head_health[0]["status"] == 200 and head_health[1]["body"] == b""
+    head_wait = asyncio.run(call_head("/"))
+    assert head_wait[0]["status"] == 503 and head_wait[1]["body"] == b""
+
+    async def run_lifespan_shutdown_early():
+        inbox = asyncio.Queue()
+        outbox = asyncio.Queue()
+        await inbox.put({"type": "lifespan.startup"})
+        task = asyncio.create_task(gate({"type": "lifespan"}, inbox.get, outbox.put))
+        msg = await outbox.get()
+        assert msg["type"] == "lifespan.startup.complete"
+        await asyncio.to_thread(started.wait, 5)
+        await inbox.put({"type": "lifespan.shutdown"})
+        msg2 = await outbox.get()
+        assert msg2["type"] == "lifespan.shutdown.complete"
+        await task
+
+    asyncio.run(run_lifespan_shutdown_early())
+    assert events == []
+    release.set()
+    assert gate.ready.wait(10)
+    assert events == ["worker_stopped", "pool_closed"]

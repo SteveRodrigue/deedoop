@@ -244,3 +244,228 @@ def test_the_heartbeat_learns_how_long_index_work_waited(monkeypatch):
     assert got == {"waited": 120.0, "why": "aside"}
     assert indexpace.thread_waits(time.time() + indexpace.WAIT_WINDOW + 1) == {}
     indexpace.reset()
+
+
+def test_startup_and_web_app_load_and_refresh_busy_target_pct(unraid, tmp_path):
+    from deedoop.__main__ import _load_index_pace
+    from deedoop.web.app import create_app
+    from tests.conftest import ensure_admin
+    from tests.test_web import SignedInClient
+
+    try:
+        # Missing web DB is a safe no-op.
+        indexpace.set_target(50)
+        _load_index_pace(tmp_path / "missing.db")
+        assert indexpace._target == 50
+
+        # Saved target is loaded before db.init() and on create_app().
+        wconn = db.connect_web(unraid.db_path)
+        try:
+            db.set_settings(wconn, {"busy_target_pct": 25})
+        finally:
+            wconn.close()
+
+        indexpace.set_target(50)
+        _load_index_pace(unraid.db_path)
+        assert indexpace._target == 25
+
+        indexpace.set_target(50)
+        ensure_admin(unraid)
+        app = create_app(unraid, start_worker=False)
+        assert indexpace._target == 25
+
+        # Saving settings in the web UI updates indexpace immediately.
+        with SignedInClient(app, unraid) as client:
+            r = client.post(
+                "/setup/settings",
+                data={
+                    "disk_mode": "single",
+                    "schedule_start": "01:00",
+                    "schedule_end": "07:00",
+                    "min_size": "1",
+                    "gentle_limit": "busy",
+                    "busy_target_pct": "70",
+                },
+                follow_redirects=False,
+            )
+            assert r.status_code == 303
+        assert indexpace._target == 70
+    finally:
+        indexpace.set_target(pace.DEFAULT_BUSY_PCT)
+        indexpace.reset()
+
+
+def test_dead_threads_are_pruned_from_seen_waits_and_queries(unraid, monkeypatch):
+    import threading
+
+    indexpace.reset()
+    try:
+        monkeypatch.setattr(indexpace, "_make_budget", lambda path: FakeBudget())
+        monkeypatch.setattr(indexpace, "PRUNE_SECONDS", 10_000.0)
+        monkeypatch.setattr(db, "QUERY_PRUNE_SECONDS", 10_000.0)
+        _fake_io(monkeypatch)
+
+        ids = {}
+
+        def worker_fn():
+            ids["native"] = threading.get_native_id()
+            ids["ident"] = threading.get_ident()
+            indexpace.charge(unraid.db_path)
+            indexpace._noted_wait(1.0, "pace")
+            db._tick()
+
+        t = threading.Thread(target=worker_fn)
+        t.start()
+        t.join(5)
+        assert not t.is_alive()
+
+        assert ids["native"] in indexpace._seen
+        assert ids["ident"] in indexpace._waits
+        assert ids["ident"] in db._queries
+
+        # Now run pruning via charge / thread_waits / activity.
+        monkeypatch.setattr(indexpace, "PRUNE_SECONDS", 0.0)
+        monkeypatch.setattr(db, "QUERY_PRUNE_SECONDS", 0.0)
+        indexpace.charge(unraid.db_path)
+        db._tick()
+        assert ids["native"] not in indexpace._seen
+        assert ids["ident"] not in indexpace._waits
+        assert ids["ident"] not in db._queries
+        assert threading.get_native_id() in indexpace._seen
+        assert threading.get_ident() in db._queries
+    finally:
+        db._queries.pop(threading.get_ident(), None)
+        indexpace.reset()
+
+
+def test_charge_releases_lock_while_sleeping_and_wakes_on_stop(unraid, monkeypatch):
+    import threading
+
+    indexpace.reset()
+    try:
+        monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
+        io = [0]
+
+        def fake_io(tid):
+            io[0] += 1_000_000
+            return (io[0], io[0], 0, 0)
+
+        monkeypatch.setattr(indexpace, "_io_so_far", fake_io)
+        monkeypatch.setattr(indexpace, "_share", lambda path: False)
+
+        in_sleep = threading.Event()
+        gov = pace.Governor(lambda: None, 50, others=lambda: 0)
+        gov.aside_until = time.monotonic() + 15.0  # 15s step-aside wait
+
+        orig_adjust = gov._adjust
+
+        def adjust_and_signal():
+            orig_adjust()
+            if gov.aside:
+                in_sleep.set()
+
+        gov._adjust = adjust_and_signal
+        monkeypatch.setattr(indexpace, "_make_budget", lambda path: gov)
+
+        stop = threading.Event()
+        err = []
+
+        def run_charge():
+            try:
+                indexpace.charge(unraid.db_path, stop=stop.is_set)  # prime _seen for this thread
+                indexpace.charge(unraid.db_path, stop=stop.is_set)
+            except Exception as e:
+                err.append(e)
+
+        t = threading.Thread(target=run_charge)
+        t.start()
+        assert in_sleep.wait(2.0), "charge() never entered step-aside sleep"
+        # Give the thread a moment to release _lock and enter ev.wait()
+        time.sleep(0.05)
+
+        # _lock must NOT be held while sleeping: set_target() and activity() complete promptly.
+        t0 = time.monotonic()
+        indexpace.set_target(30)
+        act = indexpace.activity()
+        assert time.monotonic() - t0 < 0.5
+        assert act["read"] >= 1_000_000
+
+        # Stopping interrupts the 15s step-aside wait immediately.
+        t1 = time.monotonic()
+        stop.set()
+        t.join(2.0)
+        assert not t.is_alive()
+        assert time.monotonic() - t1 < 1.0
+        assert not err
+    finally:
+        indexpace.set_target(pace.DEFAULT_BUSY_PCT)
+        indexpace.reset()
+
+
+def test_compactor_make_way_interrupts_step_aside_wait_promptly(unraid, monkeypatch):
+    import threading
+
+    from deedoop import compact
+    from deedoop.compact import Compactor
+
+    indexpace.reset()
+    try:
+        monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
+        io = [0]
+
+        def fake_io(tid):
+            io[0] += 1_000_000
+            return (io[0], io[0], 0, 0)
+
+        monkeypatch.setattr(indexpace, "_io_so_far", fake_io)
+        monkeypatch.setattr(indexpace, "_share", lambda path: False)
+
+        in_sleep = threading.Event()
+        gov = pace.Governor(lambda: None, 50, others=lambda: 0)
+        gov.aside_until = time.monotonic() + 15.0
+        orig_adjust = gov._adjust
+
+        def adjust_and_signal():
+            orig_adjust()
+            if gov.aside:
+                in_sleep.set()
+
+        gov._adjust = adjust_and_signal
+        monkeypatch.setattr(indexpace, "_make_budget", lambda path: gov)
+        monkeypatch.setattr(compact, "plan", lambda st: ("reclaim", "test"))
+
+        class SlowCompactor(Compactor):
+            def _reclaim(self, conn):
+                # Prime _seen then run a long paced query inside the real Compactor.run_once() connection.
+                conn.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 500000) "
+                             "SELECT SUM(x) FROM n").fetchall()
+                return True
+
+        comp = SlowCompactor(unraid.db_path)
+        comp.last_activity -= compact.IDLE_SECONDS + 1
+        assert comp.maybe_start()
+        assert in_sleep.wait(2.0), "compactor query never entered step-aside sleep"
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        comp.make_way()
+        comp.wait(2.0)
+        assert not comp.running()
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        indexpace.reset()
+
+
+def test_charge_with_real_make_budget_does_not_deadlock(unraid, monkeypatch):
+    """_spend_budget builds _budget via _make_budget outside _lock so _make_budget
+    reading _target under _lock can never self-deadlock."""
+    indexpace.reset()
+    try:
+        _fake_io(monkeypatch, step=64_000)
+        monkeypatch.setattr(indexpace, "_share", lambda path: False)
+        monkeypatch.setattr(indexpace, "_drives", lambda path: [])
+        indexpace.charge(unraid.db_path)  # prime _seen
+        indexpace.charge(unraid.db_path)  # triggers real _make_budget -> Bucket
+        assert indexpace._budget is not None
+    finally:
+        indexpace.reset()

@@ -347,3 +347,24 @@ def test_review_decisions_need_sign_in(unraid, conn, library):
                         headers={"accept": "text/html"}, follow_redirects=False)
         assert r.status_code == 303 and r.headers["location"].startswith("/login")
     assert conn.execute("SELECT COUNT(*) FROM media_reviews").fetchone()[0] == 0
+
+
+def test_write_groups_chunks_over_500_members(conn):
+    """M3: _write_groups must chunk IN (...) for components with >500 members."""
+    n = 600
+    conn.execute("INSERT INTO roots(id, path, disk, user_path, created_at) "
+                 "VALUES (1, '/mnt/disk1/Music', 'disk1', '/mnt/user/Music', 0)")
+    conn.executemany(
+        "INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+        "VALUES (?, 1, 'a', ?, ?, 0, 1, ?, 1, 'mp3', 1)",
+        [(i, f"{i}.mp3", 1000 + i, i) for i in range(1, n + 1)],
+    )
+    conn.executemany(
+        "INSERT INTO av(file_id, kind, duration, bitrate, probed_at) VALUES (?, 'audio', 120, 320000, 0)",
+        [(i,) for i in range(1, n + 1)],
+    )
+    edges = [{"a": i, "b": i + 1, "score": 0.95, "decision": None} for i in range(1, n)]
+    with db.Tx(conn):
+        res = media_similar._write_groups(conn, edges)
+    assert res["groups"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM group_members").fetchone()[0] == n

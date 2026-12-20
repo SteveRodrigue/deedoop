@@ -953,3 +953,323 @@ def test_restore_and_undo_buttons_on_the_pages(unraid, conn, dups, monkeypatch):
         assert f"Restore of 1 file queued: it starts when Scan #{sid} finishes" in r.text
         assert f'this starts when <a href="/log?job={sid}">Scan #{sid}</a> finishes' in r.text
         assert 'name="seq"' not in r.text  # no second restore while one waits
+
+
+def _copy_move_action(unraid, conn):
+    m = unraid.mnt
+    for d in ("disk2/Backups", "user/Backups"):
+        (m / d).mkdir(parents=True, exist_ok=True)
+    src = write(m / "disks/usb/Backup/e.jpg", b"e" * 3000)
+    db.set_settings(conn, {"shares": ["Photos", "Backups"]})
+    add_custom_root(conn, m, str(m / "disks/usb/Backup"))
+    scan(unraid)
+    rid = conn.execute("SELECT id FROM roots WHERE share IS NULL").fetchone()[0]
+    rows = queries.selection(conn, queries.BrowseFilter(loc=f"root:{rid}"))
+    rule = plans.Rule("Photos/{year}/{name}", fallback="mtime")
+    pid = plans.save(conn, f"root:{rid}", rule, {"loc": f"root:{rid}"}, plans.preview(conn, m, rows, rule))
+    allow(conn)
+    aid = changes.create_move(conn, m, pid)
+    it = changes.action_items(conn, aid)[0][0]
+    assert it["quarantine"] and it["note"] == "copy"
+    return m, aid, src, Path(it["dst_path"]), Path(it["quarantine"])
+
+
+def test_copy_move_undo_retry_after_failed_undo(unraid, conn):
+    m, aid, src, dst, q = _copy_move_action(unraid, conn)
+    assert run(unraid, aid)["done"] == 1
+    assert dst.read_bytes() == b"e" * 3000 and q.read_bytes() == b"e" * 3000 and not src.exists()
+
+    # Block src so Undo fails and overwrites note with "undo failed: ..."
+    write(src, b"occupied")
+    res = run(unraid, aid, changes.run_undo)
+    assert res == {"undone": 0, "failed": 1}
+    it = changes.action_items(conn, aid)[0][0]
+    assert it["note"].startswith(changes.UNDO_FAILED)
+    assert q.exists() and dst.exists()
+
+    # Clear src and retry Undo: must still restore from quarantine, not rename dst
+    src.unlink()
+    res = run(unraid, aid, changes.run_undo)
+    assert res == {"undone": 1, "failed": 0}
+    assert src.read_bytes() == b"e" * 3000 and not dst.exists() and not q.exists()
+    assert changes.get_action(conn, aid)["state"] == "undone"
+
+
+def test_copy_move_reconcile_missing_and_mismatched_dst(unraid, conn):
+    m, aid, src, dst, q = _copy_move_action(unraid, conn)
+    _interrupted(conn, aid)
+
+    # 1) dst does not exist yet: reset to pending with note="copy", retry still copy-moves
+    assert run(unraid, aid)["done"] == 1
+    it = changes.action_items(conn, aid)[0][0]
+    assert it["status"] == "done" and it["quarantine"] and q.exists() and dst.exists()
+    assert run(unraid, aid, changes.run_undo)["undone"] == 1
+
+    # 2) unrelated file exists at dst (even with matching size & mtime_ns): must NOT quarantine src
+    aid2 = changes.create_move(conn, m, conn.execute("SELECT plan_id FROM actions WHERE id = ?", (aid,)).fetchone()[0])
+    it2 = _interrupted(conn, aid2)
+    dst2 = Path(it2["dst_path"])
+    st = src.stat()
+    write(dst2, b"x" * st.st_size)
+    os.utime(dst2, ns=(st.st_atime_ns, st.st_mtime_ns))
+    a2 = conn.execute("SELECT * FROM actions WHERE id = ?", (aid2,)).fetchone()
+    changes.reconcile(conn, a2, m)
+    row = changes.action_items(conn, aid2)[0][0]
+    assert row["status"] == "failed" and "does not match" in row["note"]
+    assert src.read_bytes() == b"e" * 3000
+    assert not Path(it2["quarantine"]).exists()
+
+
+def test_run_purge_safety_and_lifecycle(unraid, conn, dups, photos, monkeypatch):  # noqa: F811
+    from deedoop import similar
+    from deedoop.control import Stopped
+    from deedoop.engine import similar_threshold
+
+    m = dups
+    allow(conn)
+    # 1) Skipped item (unwritable or unsafe path) keeps purged_at NULL while valid items still purge
+    other = os.urandom(300_000)
+    write(m / "disk1/Photos/keep/b.bin", other)
+    write(m / "disk2/Photos/old/b copy.bin", other)
+    scan(unraid)
+    for gid in [r[0] for r in conn.execute("SELECT id FROM groups WHERE method = 'exact'")]:
+        keep = conn.execute("SELECT MIN(gm.file_id) FROM group_members gm WHERE gm.group_id = ?", (gid,)).fetchone()[0]
+        changes.mark_group(conn, gid, keep)
+    aid = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid)
+    items = changes.action_items(conn, aid)[0]
+    assert len(items) == 2
+    # Corrupt one item's dst_path to point outside mnt (still matching quarantine dir pattern)
+    bad_q = f"/outside/{changes.QUARANTINE_DIR}/{aid}/bad.bin"
+    conn.execute("UPDATE action_items SET dst_path = ? WHERE action_id = ? AND seq = ?", (bad_q, aid, items[0]["seq"]))
+    res = run(unraid, aid, changes.run_purge)
+    assert res == {"purged": 1}
+    assert changes.get_action(conn, aid)["purged_at"] is None
+    assert not Path(items[1]["dst_path"]).exists()
+
+    # 2) Stopped mid-purge still runs dir cleanup, purged_at check, and _finish
+    write(m / "disk2/Photos/old/c copy.bin", DATA)
+    write(m / "disk2/Photos/old/d copy.bin", DATA)
+    scan(unraid)
+    gid2 = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid2, fid(conn, "a.bin"))
+    aid2 = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid2)
+    it2 = changes.action_items(conn, aid2)[0]
+    assert len(it2) == 2
+    ctl = Control()
+    calls = [0]
+    real_cp = ctl.checkpoint
+
+    def stop_on_second():
+        calls[0] += 1
+        if calls[0] == 2:
+            raise Stopped("stopped by test")
+        real_cp()
+
+    monkeypatch.setattr(ctl, "checkpoint", stop_on_second)
+    with pytest.raises(Stopped):
+        changes.run_purge(changes.RunContext(unraid.db_path, m, aid2, ctl, Status()))
+    a2 = changes.get_action(conn, aid2)
+    assert a2["purged_at"] is None
+    assert a2["counts"] == {"purged": 1, "done": 1}
+    assert not Path(it2[0]["dst_path"]).exists() and Path(it2[1]["dst_path"]).exists()
+
+    # 3) enqueue_due_purges includes 'failed' actions with quarantined items
+    conn.execute("UPDATE actions SET state = 'failed', finished_at = 1 WHERE id = ?", (aid2,))
+    conn.execute("UPDATE jobs SET state = 'done'")
+    assert changes.enqueue_due_purges(conn, 30) == 1
+
+    # 4) Similar removal purge verifies kept copy still exists and matches
+    t = similar_threshold(db.get_settings(conn))
+    pair = similar.queue(conn, t)[0]
+    similar.decide(conn, pair["a"], pair["b"], "keep_b")
+    changes.mark_reviewed(conn, t)
+    aid3 = changes.create_removal(conn, m, "quarantine")
+    run(unraid, aid3)
+    sim_it = changes.action_items(conn, aid3)[0][0]
+    Path(sim_it["keep_path"]).unlink()
+    assert run(unraid, aid3, changes.run_purge) == {"purged": 0, "kept": 1}
+    assert Path(sim_it["dst_path"]).exists()
+    assert changes.get_action(conn, aid3)["purged_at"] is None
+
+
+def test_run_purge_checks_copy_move_dst(unraid, conn):
+    m, aid, _src, dst, q = _copy_move_action(unraid, conn)
+    allow(conn, paranoid_checks=True)
+    run(unraid, aid)
+    # Missing dst keeps original in quarantine
+    bak = dst.read_bytes()
+    st = dst.stat()
+    dst.unlink()
+    assert run(unraid, aid, changes.run_purge) == {"purged": 0, "kept": 1}
+    assert q.exists() and changes.get_action(conn, aid)["purged_at"] is None
+    # Forged dst (same size/mtime, different bytes) keeps original in paranoid mode
+    write(dst, b"f" * st.st_size)
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert run(unraid, aid, changes.run_purge) == {"purged": 0, "kept": 1}
+    assert q.exists()
+    # Real dst allows purge
+    write(dst, bak)
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert run(unraid, aid, changes.run_purge) == {"purged": 1}
+    assert not q.exists() and changes.get_action(conn, aid)["purged_at"] is not None
+
+
+def test_purge_keeps_purged_at_null_while_item_is_running(unraid, conn):
+    m = unraid.mnt
+    aid = changes._new_action(conn, "remove", "quarantine", "Interrupted purge check")
+    conn.execute("UPDATE actions SET state = 'failed', finished_at = 1 WHERE id = ?", (aid,))
+    conn.execute(
+        "INSERT INTO action_items(action_id, seq, file_id, keep_id, method, src_path, src_user, dst_path, "
+        "size, mtime_ns, status) VALUES (?, 0, 1, 2, 'exact', ?, ?, ?, 10, 1, 'running')",
+        (aid, str(m / "disk1/Photos/a.bin"), str(m / "user/Photos/a.bin"),
+         str(m / f"disk1/Photos/.deedoop-quarantine/{aid}/a.bin")),
+    )
+    changes.close_action(conn, aid, "purge")
+    assert changes.get_action(conn, aid)["purged_at"] is None
+
+
+def test_hardlink_undo_moved_keep_missing_src_and_rollback_error(unraid, conn, dups, monkeypatch):
+    m = dups
+    allow(conn)
+    write(m / "disk1/Photos/again/a.bin", DATA)
+    write(m / "disk1/Photos/third/a.bin", DATA)
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    keep_id = fid(conn, "a.bin", "keep")
+    changes.mark_group(conn, gid, keep_id)
+    aid = changes.create_removal(conn, m, "hardlink", [fid(conn, "a.bin", "again"), fid(conn, "a.bin", "third")])
+    assert run(unraid, aid)["done"] == 2
+
+    # Move keep_path via Organize (_index_moved) before Undo: Undo finds keep_id at new path
+    old_keep = m / "disk1/Photos/keep/a.bin"
+    new_keep = m / "disk1/Photos/sorted/a.bin"
+    new_keep.parent.mkdir(parents=True)
+    os.rename(old_keep, new_keep)
+    changes._index_moved(conn, keep_id, str(new_keep))
+
+    # Remove one hardlinked src completely before Undo: restore still succeeds
+    third = m / "disk1/Photos/third/a.bin"
+    third.unlink()
+    assert run(unraid, aid, changes.run_undo) == {"undone": 2, "failed": 0}
+    assert (m / "disk1/Photos/again/a.bin").read_bytes() == DATA
+    assert third.read_bytes() == DATA
+
+    # When src still exists and keep_path is gone everywhere, Undo reports Skip cleanly (not Exists)
+    os.rename(new_keep, old_keep)
+    changes._index_moved(conn, keep_id, str(old_keep))
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin", "keep"))
+    aid2 = changes.create_removal(conn, m, "hardlink", [fid(conn, "a.bin", "again")])
+    assert run(unraid, aid2)["done"] == 1
+    old_keep.unlink()
+    assert run(unraid, aid2, changes.run_undo) == {"undone": 0, "failed": 1}
+    assert "kept copy is gone" in changes.action_items(conn, aid2)[0][0]["note"]
+
+    # If hardlink creation AND rollback both fail, item is marked 'failed' with quarantine path
+    write(old_keep, DATA)
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin", "keep"))
+    aid3 = changes.create_removal(conn, m, "hardlink", [fid(conn, "a.bin", "third")])
+    real_fs = changes._fs
+
+    def fail_link_and_rollback(fn, *args, **kw):
+        if fn is changes.safepath.link:
+            raise OSError(1, "link failed")
+        if fn is changes.safepath.rename_noclobber and changes.QUARANTINE_DIR in str(args[0]):
+            raise OSError(5, "rollback failed")
+        return real_fs(fn, *args, **kw)
+
+    monkeypatch.setattr(changes, "_fs", fail_link_and_rollback)
+    run(unraid, aid3)
+    it3 = changes.action_items(conn, aid3)[0][0]
+    assert it3["status"] == "failed" and it3["dst_path"] in it3["note"]
+
+
+def test_worker_undo_crash_updates_action_counts_without_breaking_normal_failures(unraid, conn, dups, monkeypatch):
+    from deedoop import worker as worker_mod
+
+    allow(conn)
+    write(dups / "disk1/Photos/again/a.bin", DATA)
+    scan(unraid)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin", "keep"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    assert run(unraid, aid)["done"] == 2
+    conn.execute("UPDATE jobs SET state = 'done' WHERE type = 'scan'")
+    conn.execute("UPDATE jobs SET state = 'done' WHERE type = 'action'")
+
+    changes.request_undo(conn, dups, aid)
+    real_undo = changes.run_undo
+
+    def dies_mid_undo(ctx):
+        # Undo first item, then die on second before finally runs
+        c = db.connect(ctx.db_path)
+        it = changes.action_items(c, aid)[0][0]
+        c.execute("UPDATE action_items SET status = 'undone', note = 'restored' WHERE action_id = ? AND seq = ?",
+                  (aid, it["seq"]))
+        c.close()
+        raise MemoryError()
+
+    monkeypatch.setattr(worker_mod.changes, "run_undo", dies_mid_undo)
+    assert worker_mod.Worker(unraid)._run_next()
+    monkeypatch.undo()
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "done" and a["can_undo"] and a["counts"] == {"undone": 1, "done": 1}
+
+    # Normal Undo failure (e.g. one item blocked) still leaves state='done' and can_undo=True
+    it2 = [i for i in changes.action_items(conn, aid)[0] if i["status"] == "done"][0]
+    write(Path(it2["src_path"]), b"blocked")
+    assert real_undo(changes.RunContext(unraid.db_path, dups, aid, Control(), Status())) == {"undone": 0, "failed": 1}
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "done" and a["can_undo"] and a["undo_failed"] == 1
+
+
+def test_list_actions_runs_in_constant_queries_and_matches_get_action(unraid, conn):
+    """L2: /changes must hydrate N actions in O(1) SQL queries, matching get_action()."""
+    import json
+
+    aids = []
+    for i in range(15):
+        kind, mode = ("move", "move") if i % 3 == 0 else ("remove", "delete" if i % 5 == 0 else "quarantine")
+        state = ("done", "stopped", "failed", "undone")[i % 4]
+        aid = conn.execute(
+            "INSERT INTO actions(kind, mode, label, state, counts, created_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (kind, mode, f"action {i}", state, json.dumps({"done": i}), 100.0 + i, 200.0 + i),
+        ).lastrowid
+        aids.append(aid)
+        if i == 0:
+            continue  # exercise an action with zero items
+        for seq in range(3):
+            status = ("done", "purged", "running")[seq % 3] if i % 2 else "done"
+            note = (changes.UNDO_FAILED + "x") if seq == 1 and i % 4 == 1 else (
+                changes.KEPT_BACK + "y" if seq == 2 and i % 4 == 2 else ""
+            )
+            quarantine = f"/mnt/q/{aid}/{seq}" if kind == "move" and seq == 0 else ""
+            dst_path = f"/mnt/dst/{aid}/{seq}" if (kind == "remove" and mode == "quarantine") or kind == "move" else ""
+            conn.execute(
+                "INSERT INTO action_items(action_id, seq, file_id, src_path, src_user, dst_path, quarantine, size, mtime_ns, status, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                (aid, seq, aid * 10 + seq, f"/mnt/src/{aid}/{seq}", f"/user/src/{aid}/{seq}", dst_path, quarantine, 1000 + seq, status, note),
+            )
+    conn.execute(
+        "INSERT INTO jobs(type, params, state, created_at) VALUES ('undo', ?, 'queued', 300.0)",
+        (json.dumps({"action_id": aids[3]}),),
+    )
+    conn.commit()
+
+    calls: list[str] = []
+    conn.set_trace_callback(calls.append)
+    try:
+        listed = changes.list_actions(conn, limit=100)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert len(listed) == 15
+    assert len(calls) <= 6, f"expected O(1) queries, got {len(calls)}: {calls}"
+    expected = [changes.get_action(conn, a["id"]) for a in listed]
+    assert listed == expected

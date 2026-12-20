@@ -56,9 +56,13 @@ class AppConfig:
         # SC2: deedoop writes nothing on /mnt outside safepath, so a cache path
         # there (or a relative one) is ignored and the default is used.
         t = self.thumbs
-        if t is None or not t.is_absolute() or t == self.mnt or self.mnt in t.parents:
+        if t is None or not t.is_absolute():
             return self.config_dir / "thumbs"
-        return t
+        norm = Path(os.path.normpath(t))
+        mnt = Path(os.path.normpath(self.mnt))
+        if norm == mnt or mnt in norm.parents:
+            return self.config_dir / "thumbs"
+        return norm
 
     @property
     def thumb_cache_bytes(self) -> int:

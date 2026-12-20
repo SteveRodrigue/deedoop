@@ -30,8 +30,14 @@ document.addEventListener("keydown", function (ev) {
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   var t = ev.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-  var b = document.querySelector('[data-review] button[data-key="' + ev.key.toLowerCase() + '"]');
-  if (b && !b.disabled) { ev.preventDefault(); b.click(); }
+  var key = ev.key.toLowerCase();
+  var btns = document.querySelectorAll("[data-review] button[data-key]");
+  for (var i = 0; i < btns.length; i++) {
+    if (btns[i].getAttribute("data-key") === key) {
+      if (!btns[i].disabled) { ev.preventDefault(); btns[i].click(); }
+      break;
+    }
+  }
 });
 
 // Small form behaviours. They live here, not in onchange="" attributes, because
@@ -168,11 +174,11 @@ document.addEventListener("error", function (ev) {
   still.hidden = false;
 }, true);
 
-// Polls (resource monitor, scan status, job bar, job log): none while the tab
+// Polls (resource monitor, scan status, job bar, job log, counts status): none while the tab
 // is hidden, so a forgotten tab reads nothing from the index (frugal rule in
 // CLAUDE.md). The resource monitor catches up as soon as the tab shows again;
 // the others on their next tick.
-var POLLS = ["res-poll", "status", "jobbar", "scan-log"];
+var POLLS = ["res-poll", "status", "jobbar", "scan-log", "counts-status"];
 document.addEventListener("htmx:beforeRequest", function (ev) {
   var elt = ev.detail && ev.detail.elt;
   if (document.hidden && elt && POLLS.indexOf(elt.id) >= 0) ev.preventDefault();

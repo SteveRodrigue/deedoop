@@ -435,3 +435,52 @@ def test_lean_pairs_list_members_when_copying(tmp_path, caplog):
         db.init(path)
     assert "30 files inside archives listed" in caplog.text and "Copying the pairs" in caplog.text
     _check_lean(path, pairs)
+
+
+def test_dev_change_keeps_media_and_av_on_fresh_and_upgraded_db(tmp_path):
+    """btrfs and ZFS hand out a new device number on mount: updating files.dev
+    must keep media and av rows, while size/mtime/inode changes still drop them."""
+    path = tmp_path / "deedoop.db"
+    db.init(path)
+    c = db.connect(path)
+    c.execute("INSERT INTO roots(id, path, disk, user_path, created_at) VALUES (1, '/mnt/disk1/P', 'disk1', '/mnt/user/P', 0)")
+    c.execute("INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+              "VALUES (1, 1, '', 'a.jpg', 100, 1, 10, 50, 1, 'jpg', 1), "
+              "       (2, 1, '', 'b.mp4', 200, 1, 10, 51, 1, 'mp4', 1)")
+    c.execute("INSERT INTO media(file_id, extracted_at) VALUES (1, 0)")
+    c.execute("INSERT INTO av(file_id, kind, probed_at) VALUES (2, 'video', 0)")
+    c.execute("UPDATE files SET dev = 99")
+    assert c.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
+    assert c.execute("SELECT COUNT(*) FROM av").fetchone()[0] == 1
+
+    # Simulate an existing DB created before this migration with the old dev triggers.
+    c.executescript("""
+        DROP TRIGGER files_changed_media;
+        CREATE TRIGGER files_changed_media AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+        WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+        BEGIN
+            DELETE FROM media WHERE file_id = NEW.id;
+        END;
+        DROP TRIGGER files_changed_av;
+        CREATE TRIGGER files_changed_av AFTER UPDATE OF size, mtime_ns, inode, dev ON files
+        WHEN NEW.id NOT IN (SELECT file_id FROM same_content)
+        BEGIN
+            DELETE FROM av WHERE file_id = NEW.id;
+        END;
+    """)
+    c.execute(f"PRAGMA user_version={len(db.MIGRATIONS) - 1}")
+    c.close()
+
+    db.init(path)
+    c = db.connect(path)
+    try:
+        assert c.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
+        c.execute("UPDATE files SET dev = 100")
+        assert c.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM av").fetchone()[0] == 1
+        c.execute("UPDATE files SET size = 101 WHERE id = 1")
+        c.execute("UPDATE files SET inode = 52 WHERE id = 2")
+        assert c.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM av").fetchone()[0] == 0
+    finally:
+        c.close()

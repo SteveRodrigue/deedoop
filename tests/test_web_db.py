@@ -71,3 +71,20 @@ def test_an_older_index_moves_its_accounts_and_settings_once(tmp_path):
     assert auth.the_admin(c)["username"] == "owner"
     assert any(r["event"] == "signin" for r in auth.recent_events(c))
     c.close()
+
+
+def test_settings_cache_invalidates_across_connections_and_same_connection(unraid):
+    c1 = db.connect(unraid.db_path)
+    c2 = db.connect(unraid.db_path)
+    try:
+        assert db.get_settings(c1)["min_size"] == db.DEFAULT_SETTINGS["min_size"]
+        db.set_settings(c2, {"min_size": 12345})
+        assert db.get_settings(c1)["min_size"] == 12345
+        db.set_settings(c1, {"min_size": 67890})
+        assert db.get_settings(c1)["min_size"] == 67890
+        s = db.get_settings(c1)
+        s["shares"].append("Mutated")
+        assert db.get_settings(c1)["shares"] == []
+    finally:
+        c1.close()
+        c2.close()

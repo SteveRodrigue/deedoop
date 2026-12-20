@@ -98,3 +98,76 @@ def test_redirect_target_rules():
     assert redirect_target(b"GET / HTTP/1.1\r\nhost: [fd00::5]:8080", "x") == "https://[fd00::5]:8080/"
     assert redirect_target(b"GET / HTTP/1.1\r\nHost: a b", "fb:1") == "https://fb:1/"
     assert redirect_target(b"GET / HTTP/1.1", "fb:1") == "https://fb:1/"
+    assert redirect_target(b"GET / HTTP/1.1\r\nHost: Tower.Local:8080", "fb:1", ("tower.local",)) == \
+        "https://Tower.Local:8080/"
+    assert redirect_target(b"GET / HTTP/1.1\r\nHost: [FD00::5]", "fb:1", ("fd00::5",)) == "https://[FD00::5]/"
+    assert redirect_target(b"GET / HTTP/1.1\r\nHost: [fd00::5]:8080", "fb:1", ("fd00::5",)) == \
+        "https://[fd00::5]:8080/"
+    assert redirect_target(b"GET / HTTP/1.1\r\nHost: evil.example", "fb:1", ("tower.local",)) is None
+    assert redirect_target(b"GET / HTTP/1.1", "fb:1", ("tower.local",)) is None
+
+
+def test_disallowed_host_gets_400_not_308(tmp_path):
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    tls.make_self_signed(cert, key, ["localhost", "127.0.0.1"])
+    port = _free_port()
+    config = uvicorn.Config(_app, host="127.0.0.1", port=port, log_level="warning", lifespan="off",
+                            http=sniffing_protocol(tls.server_context(cert, key), allowed_hosts=("tower.local",)))
+    srv = uvicorn.Server(config)
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    try:
+        for _ in range(100):
+            if srv.started:
+                break
+            time.sleep(0.05)
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/", headers={"Host": "evil.example"})
+        r = c.getresponse()
+        assert r.status == 400
+        c.close()
+
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/", headers={"Host": f"Tower.Local:{port}"})
+        r = c.getresponse()
+        assert r.status == 308
+        assert r.getheader("Location") == f"https://Tower.Local:{port}/"
+        c.close()
+    finally:
+        srv.should_exit = True
+        t.join(5)
+
+
+def test_redirect_protocol_enforces_allowed_hosts():
+    import asyncio
+
+    from deedoop.tls_port import _Redirect
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.written = bytearray()
+            self.closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def write(self, data: bytes) -> None:
+            self.written.extend(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def send(raw: bytes, allowed: tuple[str, ...]) -> bytes:
+        t = _FakeTransport()
+        proto = _Redirect("localhost:8443", allowed)
+        proto.connection_made(t)
+        proto.data_received(raw)
+        proto.connection_lost(None)
+        return bytes(t.written)
+
+    bad = asyncio.run(send(b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", ("tower.local", "fd00::5")))
+    assert bad.startswith(b"HTTP/1.1 400 Bad Request\r\n") and b"Location:" not in bad
+
+    good = asyncio.run(send(b"GET / HTTP/1.1\r\nHost: [FD00::5]:8443\r\n\r\n", ("tower.local", "fd00::5")))
+    assert good.startswith(b"HTTP/1.1 308 Permanent Redirect\r\n")
+    assert b"Location: https://[FD00::5]:8443/\r\n" in good

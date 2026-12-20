@@ -411,3 +411,71 @@ def test_locked_remove_button_names_and_links_the_blocking_job(unraid, conn, hoa
             assert "the current job" not in page and "current scan" not in page, path
         r = client.post("/setup/benchmark", follow_redirects=False)
         assert f"Scan+%23{jid}" in r.headers["location"]
+
+
+def test_partial_takeout_file_ids_are_rejected(unraid, conn, hoard):
+    from tests.test_web import make_client
+
+    m = hoard
+    allow(conn)
+    # 1) Part 1 is exact-covered; Part 2 is JSON-only (covered as part of the set).
+    # Passing only Part 1's file_id must be rejected (all parts of a set must be included).
+    parts = changes.covered_archives(conn, "exact", None)
+    assert len(parts) == 2
+    p1_id = parts[0]["file_id"]
+    assert changes.covered_archives(conn, "exact", None, [p1_id]) == []
+    with pytest.raises(changes.ChangeError, match="No archive"):
+        changes.create_archive_removal(conn, m, "quarantine", "exact", None, [p1_id])
+    with make_client(unraid) as client:
+        r = client.post("/archives/remove", data={"level": "exact", "file_id": [p1_id], "mode": "quarantine"},
+                        follow_redirects=False)
+        assert r.status_code == 303 and "error=" in r.headers["location"]
+
+    # 2) Even if Part 2 has an uncovered file/error, passing only Part 1's file_id returns [].
+    p2_id = parts[1]["file_id"]
+    conn.execute("UPDATE archives SET error = 'corrupt' WHERE file_id = ?", (p2_id,))
+    assert changes.covered_archives(conn, "exact", None, [p1_id]) == []
+    assert changes.covered_archives(conn, "exact", None, [p1_id, p2_id]) == []
+
+
+def test_exact_takeout_keeps_all_parts_when_any_part_is_uncovered(unraid, conn):
+    """At exact level too, a Takeout goes with all its parts or not at all:
+    if Part 2's loose copy changed before removal, Part 1 stays; and if Part 1
+    was skipped first, Part 2 stays too."""
+    m = unraid.mnt
+    pic = jpeg(photo(51), exif={0x010F: "Canon"})
+    doc = os.urandom(80_000)
+    write(m / "disk1/Photos/Trip/IMG_1.JPG", pic)
+    write(m / "disk1/Photos/Trip/notes.pdf", doc)
+    t = m / "disk2/Backups/Takeout"
+    p1 = write(t / "takeout-20240505T000000Z-001.zip", make_zip({GP + "IMG_1.JPG": pic}))
+    p2 = write(t / "takeout-20240505T000000Z-002.zip", make_zip({GP + "notes.pdf": doc}))
+    for share in ("Photos", "Backups"):
+        (m / "user" / share).mkdir(parents=True, exist_ok=True)
+    db.set_settings(conn, {"shares": ["Photos", "Backups"]})
+    scan(unraid)
+    allow(conn)
+
+    # Case A: Part 2's loose copy changed after confirm -> Part 1 refuses via _set_uncovered
+    aid = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    pdf = m / "disk1/Photos/Trip/notes.pdf"
+    pdf.write_bytes(os.urandom(80_000))
+    os.utime(pdf, (time.time() + 5, time.time() + 5))
+    run(unraid, aid)
+    items = changes.action_items(conn, aid)[0]
+    assert [i["status"] for i in items] == ["skipped", "skipped"]
+    assert "another part of this Takeout" in items[0]["note"]
+    assert p1.exists() and p2.exists()
+
+    # Restore notes.pdf and rescan; Case B: Part 1's loose copy changed -> Part 1 skipped, Part 2 skipped too
+    write(pdf, doc, mtime=time.time() + 10)
+    scan(unraid)
+    aid2 = changes.create_archive_removal(conn, m, "quarantine", "exact", None)
+    jpg = m / "disk1/Photos/Trip/IMG_1.JPG"
+    jpg.write_bytes(jpeg(photo(52), exif={0x010F: "Canon"}))
+    os.utime(jpg, (time.time() + 15, time.time() + 15))
+    run(unraid, aid2)
+    items2 = changes.action_items(conn, aid2)[0]
+    assert [i["status"] for i in items2] == ["skipped", "skipped"]
+    assert "another part of this Takeout" in items2[1]["note"]
+    assert p1.exists() and p2.exists()
