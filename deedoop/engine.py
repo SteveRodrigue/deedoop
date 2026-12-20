@@ -56,7 +56,7 @@ from .archive_index import (
 from .categories import group_category
 from .control import Control, JobProblem, Status, Stopped, fmt_bytes, fmt_seconds, phase_name
 from .discovery import natural_key, sync_share_roots
-from .hashing import Expected, FileChanged, full_hash, partial_hash
+from .hashing import SMALL, Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
 from .metadata import METADATA_EXTS, Reader, exiftool_available
 from .scanner import BATCH_ROWS, Excluder, walk_root
@@ -615,7 +615,7 @@ NOT_FOR_RESULTS = frozenset({
     "allow_changes", "allow_direct_delete", "quarantine_days", "paranoid_checks", "public_view", "allowed_hosts",
     "resume_after_restart", "log_detail", "pause_for_parity", "schedule_enabled", "schedule_start", "schedule_end",
 })
-SCAN_LOGIC = 1  # raise when what a phase looks for changes: the next scan then looks at every file
+SCAN_LOGIC = 2  # raise when what a phase looks for changes: the next scan then looks at every file
 
 
 def scan_signature(conn: sqlite3.Connection, settings: dict) -> str:
@@ -815,7 +815,59 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
             WHERE live.container_id = 0 {on_disk} AND live.id IN need
             ORDER BY live.disk, live.dev, live.inode
         """
+        rows = conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
+        return _with_member_twins(conn, rows, min_size, disk)
     return conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
+
+
+def _with_member_twins(conn: sqlite3.Connection, rows: list, min_size: int, disk: str | None) -> list:
+    """Add the big files on disk whose only copy of the same size is inside an
+    archive. A member has its BLAKE3 and no quick hash (since 0.47), so no
+    quick hash is shared and the search above never picks such a file: a
+    video on disk and in a Takeout showed as "not on disk yet" (2026-12-20).
+    Small files got their BLAKE3 with their quick hash already.
+
+    A rescan looks from the files it touched: new or changed files on disk
+    that a member matches by size, and new members (a new archive) that a file
+    on disk matches. A scan that looks at every file checks every big file on
+    disk that has a quick hash and no BLAKE3, against the members' sizes
+    (one look-up in the size index each)."""
+    narrowed = getattr(conn, "since", None) is not None
+    on_disk = "AND r.disk = :disk" if disk is not None else ""
+    member_of_size = ("EXISTS (SELECT 1 FROM files m WHERE m.size = d.size AND m.container_id != 0 "
+                      "AND m.state = 'present')")
+    if narrowed:
+        lone = f"""
+            SELECT d.id FROM files d WHERE d.id IN ({dirty.TOUCHED_IDS}) AND d.container_id = 0
+              AND d.state = 'present' AND d.size > :small AND {member_of_size}
+            UNION
+            SELECT d.id FROM files m CROSS JOIN files d ON d.size = m.size
+            WHERE m.id IN ({dirty.TOUCHED_IDS}) AND m.container_id != 0 AND m.state = 'present'
+              AND m.size > :small AND d.container_id = 0 AND d.state = 'present'"""
+    else:
+        # the quick-hashed files in id order (quick_ids), so the files table is read
+        # front to back, never a seek per quick hash
+        lone = f"""
+            SELECT d.id FROM quick_ids p CROSS JOIN files d ON d.id = p.file_id
+            WHERE d.container_id = 0 AND d.state = 'present' AND d.size > :small AND {member_of_size}"""
+    quick = "" if narrowed else ("quick_ids AS MATERIALIZED (SELECT file_id FROM hashes WHERE kind = 'partial' "
+                                 "ORDER BY file_id), ")
+    sql = f"""
+        WITH {quick}lone AS MATERIALIZED ({lone})
+        SELECT f.id, f.size, f.dev, f.inode, f.mtime_ns, f.dir, f.name, f.container_id, {PHYS} AS phys,
+               r.disk, r.path AS root_path
+        FROM files f JOIN roots r ON r.id = f.root_id
+        WHERE f.id IN lone AND f.state = 'present' AND r.enabled = 1 AND f.size >= :min AND f.container_id = 0
+          {on_disk}
+          AND EXISTS (SELECT 1 FROM hashes p WHERE p.file_id = f.id AND p.kind = 'partial')
+          AND NOT EXISTS (SELECT 1 FROM hashes b WHERE b.file_id = f.id AND b.kind = 'blake3')"""
+    extra = conn.execute(sql, {"min": min_size, "disk": disk, "small": SMALL}).fetchall()  # SC5: placeholders only
+    if not extra:
+        return rows
+    have = {r["id"] for r in rows}
+    out = list(rows) + [r for r in extra if r["id"] not in have]
+    out.sort(key=lambda r: (r["disk"], r["dev"], r["inode"]))
+    return out
 
 
 _DISK = "AND r.disk = ?"  # one disk's files, for that disk's job in the queue

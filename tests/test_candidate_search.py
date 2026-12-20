@@ -81,5 +81,7 @@ def test_the_files_are_read_in_id_order_not_one_seek_per_quick_hash(tmp_path):
     detail = {r[0]: r[3] for r in plan}
     walks = [r for r in plan if r[3].endswith("hashes_kind_value (kind=?)")]
     assert walks
-    assert all(detail.get(r[1]) == "MATERIALIZE dupv" for r in walks), plan
+    # dupv: the shared quick hashes; quick_ids: every quick-hashed file, sorted by
+    # id first (big files whose only twin is inside an archive, engine._with_member_twins)
+    assert all(detail.get(r[1]) in ("MATERIALIZE dupv", "MATERIALIZE quick_ids") for r in walks), plan
     assert not [r for r in plan if r[3].startswith("SCAN f")], plan  # nor a pass over the whole files table
