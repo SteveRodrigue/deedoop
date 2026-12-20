@@ -126,6 +126,7 @@ updates parity. Each read and write must earn its keep.
 - `deedoop/changes.py` removals and moves (M6); `deedoop/safepath.py` the only
   filesystem writes.
 - `deedoop/archives.py` + `deedoop/limits.py` archive reading.
+- `deedoop/backups.py` Duplicati backup sets: read through their catalogs and block names, never a row per block.
 - `deedoop/metadata.py` ExifTool and `deedoop/av.py` ffprobe/ffmpeg (the only subprocesses).
 - `deedoop/media_similar.py` re-encoded songs and videos (M8): fingerprints,
   pairs, review decisions.

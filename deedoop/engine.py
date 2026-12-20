@@ -27,6 +27,7 @@ already walked by an interrupted job are not walked again when it resumes.
 from __future__ import annotations
 
 import bisect
+import hashlib
 import itertools
 import json
 import logging
@@ -41,7 +42,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, dirty, pace, prune, scanners
+from . import backups, db, dirty, pace, prune, scanners
 from .archive_index import (
     archive_candidates,
     archive_disk,
@@ -622,8 +623,6 @@ def scan_signature(conn: sqlite3.Connection, settings: dict) -> str:
     matter, the folders, the scanners' plan and the archive reader's version.
     A scan with the same signature as the last finished one only looks at
     what changed since (dirty.py)."""
-    import hashlib
-
     data = {"settings": {k: v for k, v in settings.items() if k not in NOT_FOR_RESULTS},
             "roots": [tuple(r) for r in conn.execute("SELECT id, path, enabled FROM roots ORDER BY id")],
             "plan": sorted(scanners.plan(settings)), "methods": sorted(scanners.methods(settings)),
@@ -740,6 +739,10 @@ def archive_group(scan: Scan) -> dict:
         # only the archives with a member that shares a touched file's content
         if only := archives_with_keys(conn, ch.keys):
             refresh_coverage(conn, t, only=only)
+    if backups.hints_due(conn):
+        # only after a backup set's volume or catalog was read, or a disk file was
+        # proved to be in one (backups.py): the small backup tables, read once
+        backups.refresh_hints(conn, scan.ctx.control.checkpoint)
     out["archives"] = conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0]
     return out
 
@@ -907,11 +910,18 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
     last_flush = time.monotonic()
     last_phys: tuple | None = None
     last_values: list[tuple[str, bytes]] = []
+    # A backup catalog lists files by SHA-256 (backups.py): a file read in full
+    # anyway (a small one by the quick hash, a big one by the full hash) whose
+    # size a catalog lists gets one too, in the same read. Saved
+    # only when a catalog holds it, so a hash row is written per match, not per file.
+    catalogs = phase in ("hash_partial", "hash_full") and backups.any_catalog(conn)
 
     def flush() -> None:
         nonlocal pending, errors, last_flush
         if pending or errors:
             with db.Tx(conn):
+                if any(k == "sha256" for _fid, k, _v in pending):
+                    conn.execute("UPDATE backup_sets SET read_at = ?", (time.time(),))  # hints are due
                 conn.executemany(
                     "INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)", pending
                 )
@@ -955,15 +965,21 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
                     values = list(got.items()) + ([("img_none", err)] if err else [])
                     st.add(disk, "done_bytes", row["size"])
                 elif phase == "hash_partial":
-                    part, full = partial_hash(path, exp)
+                    also = hashlib.sha256() if catalogs and backups.wants_sha256(conn, row["size"]) else None
+                    part, full = partial_hash(path, exp, also=also)
                     values = [("partial", part)] + ([("blake3", full)] if full else [])
+                    if full and also is not None and backups.in_a_catalog(conn, also.digest()):
+                        values.append(("sha256", also.digest()))
                 else:
+                    also = hashlib.sha256() if catalogs and backups.wants_sha256(conn, row["size"]) else None
                     values = [(
                         "blake3",
                         full_hash(path, exp, threads,
                                   on_bytes=lambda n: st.add(disk, "done_bytes", n),
-                                  checkpoint=control.checkpoint),
+                                  checkpoint=control.checkpoint, also=also),
                     )]
+                    if also is not None and backups.in_a_catalog(conn, also.digest()):
+                        values.append(("sha256", also.digest()))
             except FileChanged:
                 errors.append(("changed while reading; will retry next scan", row["id"]))
                 st.log("warn", f"{path}: changed while reading; will retry next scan")

@@ -20,7 +20,7 @@
   {% if not archives and not settings.scanners.get("archive", True) %}
   <p class="flash err">The archive scanner is off. Turn it on in <a href="/setup#scanner-archive">Setup</a> to find your Google Takeout
     downloads and see what is in them.</p>
-  {% elif not archives %}
+  {% elif not archives and not backup_sets %}
   <p class="muted">No archive opened yet. Every scan looks for Google Takeout downloads on your shares, so they appear here
     after the next one. To open other zip files too, choose “Every archive” in <a href="/setup#scanner-archive">Setup</a>.</p>
   {% endif %}
@@ -74,7 +74,40 @@
     {% endfor %}
   </table>
 </section>
-{% else %}
+{% elif not backup_sets %}
 <section class="card"><p class="muted">No archives indexed yet.</p></section>
+{% endif %}
+{% if backup_sets %}
+<section class="card" id="backups">
+  <h2>Backup sets</h2>
+  <p class="small muted">Duplicati backups are read through their own catalogs: the list of files each backup version
+    holds, and the names of the blocks it stores. deedoop never offers to remove a backup volume: that would break the backup.</p>
+  <table>
+    <thead><tr><th>Backup</th><th class="num hide-phone">Files</th><th class="num hide-phone" title="Files listed twice under other paths, with the same contents">Twice in it</th>
+      <th class="num hide-phone" title="Files another backup set keeps too">In another set</th>
+      <th class="num hide-phone" title="A file on disk with the same name, size and date (probably), or the same SHA-256 (surely)">On disk</th></tr></thead>
+    {% for b in backup_sets %}
+    <tr>
+      <td><span class="path" title="{{ b.folder }}">{{ b.folder }}</span> <span class="pill">Duplicati</span>
+        {% for c in b.copies %}<span class="pill dup" title="The same blocks as {{ c.folder }}">copy of {{ c.folder }}</span>{% endfor %}
+        <div class="muted small">{{ "{:,}".format(b.versions) }} version{{ "" if b.versions == 1 else "s" }} ·
+          {{ "{:,}".format(b.volumes) }} volume{{ "" if b.volumes == 1 else "s" }} · {{ b.block_bytes | bytes }} of blocks</div>
+        {% for x in b.shares if not x.same %}
+        <div class="small">Shares about {{ x.pct }}% of its blocks ({{ x.bytes | bytes }}) with <span class="path">{{ x.folder }}</span></div>
+        {% endfor %}
+        {% if b.hints_at is none %}<div class="muted small">Hints come with the end of the next scan.</div>{% endif %}
+        <div class="small show-phone">{{ "{:,}".format(b.files or 0) }} files ({{ (b.file_bytes or 0) | bytes }}) ·
+          {{ "{:,}".format(b.twice or 0) }} twice in it · {{ "{:,}".format(b.other_sets or 0) }} in another set ·
+          on disk: {{ "{:,}".format(b.on_disk or 0) }} probably, {{ "{:,}".format(b.confirmed or 0) }} surely</div></td>
+      <td class="num hide-phone">{{ "{:,}".format(b.files or 0) }}<div class="muted small">{{ (b.file_bytes or 0) | bytes }}</div></td>
+      <td class="num hide-phone">{{ "{:,}".format(b.twice or 0) }}</td>
+      <td class="num hide-phone">{{ "{:,}".format(b.other_sets or 0) }}</td>
+      <td class="num hide-phone">{{ "{:,}".format(b.on_disk or 0) }} probably<div class="muted small">{{ "{:,}".format(b.confirmed or 0) }} surely</div></td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="small muted">"Surely" counts files deedoop read in full for another reason and found in a catalog by SHA-256.
+    Encrypted backups (volumes ending in .aes) cannot be read and are compared as plain files.</p>
+</section>
 {% endif %}
 {% endblock %}

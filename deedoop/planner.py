@@ -39,6 +39,13 @@ STATS: list[tuple[str, str | None, str]] = [
     ("reviews", "reviews", "10000 1 1"),
     ("media_reviews", "media_reviews", "5000 1 1"),
     ("scan_dirty", "scan_dirty", "10000 5000 1"),  # the keys a scan touched (dirty.py)
+    # Duplicati backups (backups.py): a few sets, a volume per 26 MB of backup,
+    # a row per backed-up file (path + SHA-256 nearly unique, sizes repeat)
+    ("backup_sets", "sqlite_autoindex_backup_sets_1", "20 1 1"),
+    ("backup_volumes", "backup_volumes_set", "100000 20000"),
+    ("backup_files", "sqlite_autoindex_backup_files_1", "1000000 200000 1 1"),
+    ("backup_files", "backup_files_hash", "1000000 2"),
+    ("backup_files", "backup_files_size", "1000000 5 2"),
     # accounts, sessions, throttling, security log and settings: the web database (db.web)
 ]
 

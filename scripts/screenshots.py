@@ -294,6 +294,73 @@ def wait_idle(client, timeout=600) -> None:
     raise SystemExit("scan did not finish")
 
 
+def duplicati_set(folder: Path, files: dict[str, bytes], stamps: tuple[str, ...], when: dict[str, str] | None = None,
+                  block: int = 64 * 1024) -> None:
+    """A Duplicati backup of ``files`` (source path -> bytes) in ``folder``, as
+    Duplicati writes one: dblocks of ``block``-sized blocks named by their
+    SHA-256, a dindex, one dlist per version (backups.py)."""
+    import base64
+    import hashlib
+    import json
+
+    manifest = json.dumps({"Version": 2, "Blocksize": block, "BlockHash": "SHA256", "FileHash": "SHA256"})
+    blocks: dict[str, bytes] = {}
+    entries: list[dict] = [{"type": "Folder", "path": "/source/"}]
+    for path, data in files.items():
+        for i in range(0, len(data), block):
+            b = data[i:i + block]
+            blocks[base64.urlsafe_b64encode(hashlib.sha256(b).digest()).decode()] = b
+        entries.append({"type": "File", "path": path, "size": len(data),
+                        "time": (when or {}).get(path, "20240101T120000Z"),
+                        "hash": base64.b64encode(hashlib.sha256(data).digest()).decode()})
+    names = sorted(blocks)
+    for n, i in enumerate(range(0, len(names), 40)):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest", manifest)
+            for k in names[i:i + 40]:
+                z.writestr(k, blocks[k])
+        put(folder / f"duplicati-b{n:032x}.dblock.zip", buf.getvalue(), 30)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("manifest", manifest)
+        put(folder / f"duplicati-i{n:032x}.dindex.zip", buf.getvalue(), 30)
+    for stamp in stamps:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest", manifest)
+            z.writestr("filelist.json", json.dumps(entries))
+        put(folder / f"duplicati-{stamp}.dlist.zip", buf.getvalue(), 30)
+
+
+def backup_sets_demo(client, work: Path) -> None:
+    """Two Duplicati backups of the photos and documents, one of them copied
+    to another disk, then a scan: the Archives screen's Backup sets card."""
+    mnt = work / "mnt"
+    photos = {f"/source/Photos/{p.parent.name}/{p.name}": p.read_bytes()
+              for p in sorted((mnt / "disk1/Photos").rglob("*.jpg"))}
+    docs = {f"/source/Documents/{p.relative_to(mnt / 'disk1/Documents')}": p.read_bytes()
+            for p in sorted((mnt / "disk1/Documents").rglob("*.pdf"))}
+    when = {k: time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(p.stat().st_mtime))
+            for k, p in [*((f"/source/Photos/{p.parent.name}/{p.name}", p) for p in (mnt / "disk1/Photos").rglob("*.jpg")),
+                         *((f"/source/Documents/{p.relative_to(mnt / 'disk1/Documents')}", p)
+                           for p in (mnt / "disk1/Documents").rglob("*.pdf"))]}
+    duplicati_set(mnt / "disk3/Backups/Duplicati/nas", {**photos, **docs},
+                  ("20250101T020000Z", "20250201T020000Z", "20250301T020000Z"), when)
+    duplicati_set(mnt / "disk2/Backups/Duplicati/photos-offsite", photos, ("20250115T030000Z",), when)
+    for f in (mnt / "disk3/Backups/Duplicati/nas").iterdir():
+        put(mnt / "disk2/Backups/Duplicati/nas-copy" / f.name, f.read_bytes(), 20)
+    c = db.connect(work / "config/deedoop.db")
+    try:
+        db.set_settings(c, {"takeout_paths": [str(mnt / "user/Backups/Duplicati")]})
+    finally:
+        c.close()
+    wait_idle(client)
+    client.post("/scan/start")
+    time.sleep(1)
+    wait_idle(client)
+
+
 def busy_scan(client, mnt: Path) -> None:
     """Start a slowed-down rescan so the status bar has something to show."""
     from deedoop.control import Control
@@ -343,7 +410,7 @@ def prepare(work: Path):
     return client
 
 
-def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
+def shoot(client, out: Path, work: Path, extra: bool = False, backups: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
     def forward(route, request):
@@ -388,6 +455,13 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             ctx.close()
             print("wrote", out / name)
 
+        if backups:  # only the Archives screen's Backup sets card (backups.py)
+            backup_sets_demo(client, work)
+            snap("backups-light.png", "/archives", "light", scroll_to="#backups")
+            snap("backups-dark.png", "/archives", "dark", scroll_to="#backups")
+            snap("backups-phone.png", "/archives", "light", PHONE, scale=2, mobile=True, scroll_to="#backups")
+            browser.close()
+            return
         snap("dashboard-light.png", "/", "light")
         busy_scan(client, work / "mnt")  # the rest show the status bar of a running scan
         snap("duplicates-dark.png", "/duplicates", "dark")
@@ -610,12 +684,13 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=ROOT / "docs/images")
     ap.add_argument("--keep", action="store_true", help="keep the demo array and print where it is")
     ap.add_argument("--extra", action="store_true", help="also shoot screens that are not in the README")
+    ap.add_argument("--backups", action="store_true", help="only the Archives screen's Backup sets card")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="deedoop-demo-", delete=not args.keep) as tmp:
         work = Path(tmp)
         client = prepare(work)
-        shoot(client, args.out, work, args.extra)
+        shoot(client, args.out, work, args.extra, args.backups)
         client.__exit__(None, None, None)
         if args.keep:
             print("demo array kept in", work)

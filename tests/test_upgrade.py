@@ -468,7 +468,9 @@ def test_dev_change_keeps_media_and_av_on_fresh_and_upgraded_db(tmp_path):
             DELETE FROM av WHERE file_id = NEW.id;
         END;
     """)
-    c.execute(f"PRAGMA user_version={len(db.MIGRATIONS) - 1}")
+    # just before the migration that dropped dev from these triggers (the last one to touch them)
+    fix = max(i for i, m in enumerate(db.MIGRATIONS) if isinstance(m, str) and "files_changed_av" in m)
+    c.execute(f"PRAGMA user_version={fix}")
     c.close()
 
     db.init(path)
