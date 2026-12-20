@@ -197,6 +197,28 @@ def test_no_compaction_during_a_check(unraid, varini, monkeypatch):
     assert not started
 
 
+def test_running_compaction_yields_when_parity_check_starts(unraid, varini, monkeypatch):
+    varini(IDLE)
+    w = _worker(unraid)
+    w._check_parity()
+    calls = []
+    monkeypatch.setattr(w.compactor, "make_way", lambda: calls.append(1))
+    monkeypatch.setattr(w.compactor, "running", lambda: True)
+
+    varini(CHECK)
+    w._check_parity()
+    assert calls == [1]
+
+    # If compaction is somehow still running while parity holds, it keeps yielding.
+    w._check_parity()
+    assert calls == [1, 1]
+
+    # When not running during subsequent polls while holding, make_way is not spammed.
+    monkeypatch.setattr(w.compactor, "running", lambda: False)
+    w._check_parity()
+    assert calls == [1, 1]
+
+
 # -- the pages ----------------------------------------------------------------------------
 
 @pytest.fixture
@@ -364,6 +386,9 @@ def test_running_benchmark_stops_when_a_check_starts(unraid, varini):
     w._check_parity()
     assert w.control.stopping and "parity check" in w.control.stop_reason
     assert not w.parity_view()["held"]
+    warn_lines = [(lvl, msg) for _, lvl, msg in w.status.recent_log(8) if "benchmark stopped" in msg]
+    assert len(warn_lines) == 1
+    assert warn_lines[0][0] == "warn" and warn_lines[0][0] in db.LOG_LEVELS["steps"]
 
 
 def test_benchmark_allowed_when_unraid_paused_its_check(client, unraid, varini):

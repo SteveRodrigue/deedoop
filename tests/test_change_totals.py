@@ -160,3 +160,87 @@ def test_removing_what_review_chose_keeps_the_review_counts_true(unraid, conn, p
         _job(unraid, conn.execute("SELECT job_id FROM actions WHERE id = ?", (aid,)).fetchone()[0])
     assert _norm(_saved(conn)) == _norm(_fresh(conn))
     assert _saved(conn)["review"]["removals"]["similar"] == 0
+
+
+def test_reconciled_items_keep_change_totals_accurate(unraid, conn, monkeypatch):
+    from pathlib import Path
+
+    m = unraid.mnt
+    a, b = os.urandom(300_000), os.urandom(200_000)
+    write(m / "disk1/Photos/a.bin", a)
+    write(m / "disk2/Photos/a copy.bin", a)
+    write(m / "disk1/Photos/b.bin", b)
+    write(m / "disk2/Photos/b copy.bin", b)
+    db.set_settings(conn, {"shares": ["Photos"], "allow_changes": True})
+    _job(unraid, db.enqueue_job(conn, "scan", None))
+
+    # 1) run_action with one item interrupted (already moved on disk, still 'running' in journal)
+    for gid in [r[0] for r in conn.execute("SELECT id FROM groups WHERE method = 'exact'")]:
+        keep = conn.execute("SELECT MIN(gm.file_id) FROM group_members gm WHERE gm.group_id = ?", (gid,)).fetchone()[0]
+        changes.mark_group(conn, gid, keep)
+    aid = changes.create_removal(conn, m, "quarantine")
+    it0 = changes.action_items(conn, aid)[0][0]
+    conn.execute("UPDATE action_items SET status = 'running' WHERE action_id = ? AND seq = ?", (aid, it0["seq"]))
+    Path(it0["dst_path"]).parent.mkdir(parents=True, exist_ok=True)
+    os.rename(it0["src_path"], it0["dst_path"])
+
+    jid = conn.execute("SELECT job_id FROM actions WHERE id = ?", (aid,)).fetchone()[0]
+    with monkeypatch.context() as mp:
+        for name in HEAVY:
+            mp.setattr(queries, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("counted the index")))
+        _job(unraid, jid)
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))
+    assert _saved(conn)["dashboard"]["stats"]["wasted"] == 0
+
+    # 2) run_undo with ctx.seqs on seq 0 while seq 1 was left 'running' (moved on disk) and reconciled to 'done'
+    jid_undo0 = changes.request_undo(conn, m, aid, [0])
+    _job(unraid, jid_undo0)
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))
+
+    # Mark seq 1 as 'running' again (moved back to quarantine on disk) and restore only seq 0
+    it1 = changes.action_items(conn, aid)[0][1]
+    assert it1["status"] == "done"
+    # Undo seq 1 cleanly first, then re-create a 2-item action with seq 1 left 'running' after disk move
+    _job(unraid, changes.request_undo(conn, m, aid))
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))
+
+    for gid in [r[0] for r in conn.execute("SELECT id FROM groups WHERE method = 'exact'")]:
+        keep = conn.execute("SELECT MIN(gm.file_id) FROM group_members gm WHERE gm.group_id = ?", (gid,)).fetchone()[0]
+        changes.mark_group(conn, gid, keep)
+    aid2 = changes.create_removal(conn, m, "quarantine")
+    items2 = changes.action_items(conn, aid2)[0]
+    # seq 0 is done, seq 1 is 'running' with file already moved to quarantine
+    conn.execute("UPDATE action_items SET status = 'done' WHERE action_id = ? AND seq = ?", (aid2, items2[0]["seq"]))
+    Path(items2[0]["dst_path"]).parent.mkdir(parents=True, exist_ok=True)
+    os.rename(items2[0]["src_path"], items2[0]["dst_path"])
+    conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (items2[0]["file_id"],))
+    conn.execute("UPDATE action_items SET status = 'running' WHERE action_id = ? AND seq = ?", (aid2, items2[1]["seq"]))
+    Path(items2[1]["dst_path"]).parent.mkdir(parents=True, exist_ok=True)
+    os.rename(items2[1]["src_path"], items2[1]["dst_path"])
+    conn.execute("UPDATE actions SET state = 'stopped', finished_at = 1 WHERE id = ?", (aid2,))
+    conn.execute("UPDATE jobs SET state = 'stopped' WHERE id = (SELECT job_id FROM actions WHERE id = ?)", (aid2,))
+    # Refresh totals to match current DB (seq 0 done, seq 1 still present in files) before partial undo
+    totals.refresh(conn, "recount", None)
+
+    jid_undo1 = changes.request_undo(conn, m, aid2, [items2[0]["seq"]])
+    with monkeypatch.context() as mp:
+        for name in HEAVY:
+            mp.setattr(queries, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("counted the index")))
+        _job(unraid, jid_undo1)
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))
+
+    # 3) run_purge with a 'running' item reconciled to 'done' updates totals too
+    _job(unraid, changes.request_undo(conn, m, aid2))
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))
+    for gid in [r[0] for r in conn.execute("SELECT id FROM groups WHERE method = 'exact'")]:
+        keep = conn.execute("SELECT MIN(gm.file_id) FROM group_members gm WHERE gm.group_id = ?", (gid,)).fetchone()[0]
+        changes.mark_group(conn, gid, keep)
+    aid3 = changes.create_removal(conn, m, "quarantine")
+    it3 = changes.action_items(conn, aid3)[0][0]
+    conn.execute("UPDATE action_items SET status = 'running' WHERE action_id = ? AND seq = ?", (aid3, it3["seq"]))
+    Path(it3["dst_path"]).parent.mkdir(parents=True, exist_ok=True)
+    os.rename(it3["src_path"], it3["dst_path"])
+    conn.execute("UPDATE actions SET state = 'done', finished_at = 1 WHERE id = ?", (aid3,))
+    conn.execute("UPDATE jobs SET state = 'done' WHERE id = (SELECT job_id FROM actions WHERE id = ?)", (aid3,))
+    _job(unraid, changes.request_purge(conn, m, aid3))
+    assert _norm(_saved(conn)) == _norm(_fresh(conn))

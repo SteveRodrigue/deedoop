@@ -21,14 +21,14 @@ import time
 import traceback
 from pathlib import Path
 
-from . import changes, db, heartbeat, indexpace, pace, parity, prune, restarts, scanners, similar, totals
+from . import changes, db, dirty, heartbeat, indexpace, pace, parity, prune, restarts, scanners, similar, totals
 from .archive_index import refresh_coverage
 from .benchmark import BenchConfig, disk_paths_for_benchmark, run_benchmark
 from .compact import Compactor
 from .config import AppConfig
 from .control import Control, JobProblem, Status, Stopped, fmt_seconds
 from .discovery import list_disks
-from .engine import ScanContext, drop_methods, regroup, run_scan, similar_threshold
+from .engine import Scan, ScanContext, drop_methods, regroup, run_scan, similar_threshold
 
 log = logging.getLogger("deedoop.worker")
 
@@ -62,7 +62,8 @@ def in_window(now: dt.datetime, start: str, end: str) -> bool:
 
 
 JOB_NAMES = {"scan": "Scan", "benchmark": "Benchmark", "action": "Change", "undo": "Undo",
-             "purge": "Emptying quarantine", "regroup": "Regrouping", "recount": "Recount"}
+             "purge": "Emptying quarantine", "regroup": "Regrouping", "recount": "Recount",
+             "prune_root": "Removing folder"}
 
 
 def _last_run(conn, job) -> dict:
@@ -182,7 +183,7 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                     recount = ["review"]
                 elif "drop" in params:
                     # A method was turned off in Setup: drop what it found.
-                    result = drop_methods(conn, s, set(params["drop"]))
+                    result = drop_methods(conn, s, set(params["drop"]), checkpoint=control.checkpoint)
                     for m in params["drop"]:
                         totals.after_review(conn, m)
                     recount = ["dashboard", "method_counts", "review"]  # files and checks did not move
@@ -190,6 +191,18 @@ def execute(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict, con
                     # The archive scanner was turned off: archive members stop
                     # counting in the exact groups, rebuilt from the index.
                     result = regroup(conn, s, status=status)
+            elif job["type"] == "prune_root":
+                root = conn.execute("SELECT * FROM roots WHERE id = ?", (params["root_id"],)).fetchone()
+                if root is not None and not root["enabled"]:
+                    status.set(phase="group", step="removing folder")
+                    n = prune.drop_root(conn, root, delete_root=True, checkpoint=control.checkpoint)
+                    s = db.get_settings(conn)
+                    changed = dirty.read(conn)
+                    if not changed.empty:
+                        scan = Scan(ScanContext(cfg.db_path, cfg.mnt, job["id"], control, status), conn, s, [],
+                                    max(1, int(s["min_size"])), changed=None if changed.full else changed)
+                        regroup(conn, s, scan=scan)
+                    result = {"dropped": n}
             elif job["type"] == "recount":
                 pass  # "Recount totals" in Setup: only the totals, below
             elif job["type"] in ("action", "undo", "purge"):
@@ -277,15 +290,20 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
     status.mirror(start, [])
     logging.getLogger("deedoop").addHandler(JobLogHandler(status))
     done = threading.Event()
+    pipe_lock = threading.Lock()
     sent = 0
+    closed = False
 
     def send(final: tuple | None = None) -> None:
         nonlocal sent
-        if control.paused != bool(status.raw().get("paused_since")):
-            status.paused(control.paused)
-        status.note(db=db.activity())  # what the heartbeat needs to say why a step is quiet
-        lines, sent = status.log_since(sent)
-        pipe.send(("done", status.raw(), lines, final) if final else ("status", status.raw(), lines, None))
+        with pipe_lock:
+            if closed or (final is None and done.is_set()):
+                return
+            if control.paused != bool(status.raw().get("paused_since")):
+                status.paused(control.paused)
+            status.note(db=db.activity())  # what the heartbeat needs to say why a step is quiet
+            lines, sent = status.log_since(sent)
+            pipe.send(("done", status.raw(), lines, final) if final else ("status", status.raw(), lines, None))
 
     def sender() -> None:
         while not done.wait(SEND_SECONDS):
@@ -299,7 +317,9 @@ def _job_process(cfg: AppConfig, bench_cfg: BenchConfig, job: dict, params: dict
         done.set()
         t.join(2)
     send(outcome)
-    pipe.close()
+    with pipe_lock:
+        closed = True
+        pipe.close()
 
 
 class Worker:
@@ -424,13 +444,15 @@ class Worker:
         while not self._quit.wait(PARITY_POLL_SECONDS):
             try:
                 self._check_parity()
+                self._check_schedule_window()
             except Exception:  # never let the watcher die
                 log.exception("checking Unraid's array state failed")
 
     def _check_parity(self) -> None:
+        was_holding = self.holding
         if self._settings_dirty:
             self._settings_dirty = False
-            conn = db.connect(self.cfg.db_path)
+            conn = db.connect_web(self.cfg.db_path)
             try:
                 self._pause_for_parity = bool(db.get_settings(conn)["pause_for_parity"])
             finally:
@@ -442,8 +464,8 @@ class Worker:
             if state.running and self.current_job is not None and self.status.value("type") == "benchmark" \
                     and not self.control.stopping:
                 # Its numbers would include Unraid's reads: stop it, whatever the Setup option says.
-                self.status.log("warning", f"Unraid started a {state.op.label.lower()}: the benchmark stopped, "
-                                           "its numbers would be wrong. Run it again when that ends.")
+                self.status.log("warn", f"Unraid started a {state.op.label.lower()}: the benchmark stopped, "
+                                        "its numbers would be wrong. Run it again when that ends.")
                 self.control.stop(f"Unraid started a {state.op.label.lower()}")
             if state.op is None:
                 self._parity_override = False  # the operation is over: the next one waits again
@@ -462,6 +484,9 @@ class Worker:
                                     if self._pause_for_parity else "Waiting for parity checks turned off: carrying on")
                     self.status.paused(False)
                     self.control.resume()
+            now_holding = self.holding
+        if now_holding and (not was_holding or self.compactor.running()):
+            self.compactor.make_way()
         if before.running and not self.holding:
             self._wake.set()  # a job that waited in the queue starts now
 
@@ -524,23 +549,41 @@ class Worker:
         self.compactor.maybe_start()
 
     def _check_schedule(self) -> None:
+        wconn = db.connect_web(self.cfg.db_path)
+        try:
+            s = db.get_settings(wconn)
+        finally:
+            wconn.close()
+        if not s["schedule_enabled"]:
+            return
+        now = dt.datetime.now()
+        if not in_window(now, s["schedule_start"], s["schedule_end"]) or self._last_schedule_day == now.date():
+            return
         conn = db.connect(self.cfg.db_path)
         try:
-            s = db.get_settings(conn)
-            if not s["schedule_enabled"]:
-                return
-            now = dt.datetime.now()
-            inside = in_window(now, s["schedule_start"], s["schedule_end"])
-            if self.current_job is not None and not inside and self._job_is_scheduled:
-                self.status.log("info", "Schedule window ended: stopping; the next window carries on")
-                self.control.stop("schedule window ended")
-                return
-            if inside and self._last_schedule_day != now.date() and db.active_job(conn) is None:
+            if db.active_job(conn) is None:
                 self._last_schedule_day = now.date()
                 self._clear_the_way()
                 db.enqueue_job(conn, "scan", {"scheduled": True})
         finally:
             conn.close()
+
+    def _check_schedule_window(self) -> None:
+        """Stop a running scheduled job when the nightly schedule window ends."""
+        with self._parity_lock:
+            if self.current_job is None or not self._job_is_scheduled or self.control.stopping:
+                return
+        wconn = db.connect_web(self.cfg.db_path)
+        try:
+            s = db.get_settings(wconn)
+        finally:
+            wconn.close()
+        if not s["schedule_enabled"] or in_window(dt.datetime.now(), s["schedule_start"], s["schedule_end"]):
+            return
+        with self._parity_lock:
+            if self.current_job is not None and self._job_is_scheduled and not self.control.stopping:
+                self.status.log("info", "Schedule window ended: stopping; the next window carries on")
+                self.control.stop("schedule window ended")
 
     _job_is_scheduled = False
 
@@ -558,7 +601,7 @@ class Worker:
                 self.control = Control(self._mp)
                 self._user_paused = self._parity_held = False
                 self.current_job = job["id"]
-            self._job_is_scheduled = bool(params.get("scheduled"))
+                self._job_is_scheduled = bool(params.get("scheduled"))
             self.status.reset(job=job["id"], type=job["type"], phase="starting")
             db.prune_logs(conn)
             self.status.log("info", f"{JOB_NAMES.get(job['type'], job['type'])} #{job['id']} "
@@ -593,26 +636,30 @@ class Worker:
                 "UPDATE jobs SET state = ?, error = ?, progress = ?, finished_at = ? WHERE id = ?",
                 (state, error, json.dumps(snap), None if state == "queued" else time.time(), job["id"]),
             )
-            if job["type"] == "action" and state != "queued":
+            if job["type"] in ("action", "undo", "purge") and state != "queued":
                 # its process may have died before recording how it ended (issue #68)
-                changes.close_action(conn, params.get("action_id"))
+                changes.close_action(conn, params.get("action_id"), job["type"])
             self.compactor.touch()  # after a quiet spell, see whether there is space to give back
             return state != "queued"
         finally:
             with self._parity_lock:
                 self.current_job = None
                 self._parity_held = False
-            self._job_is_scheduled = False
+                self._job_is_scheduled = False
             conn.close()
 
     def _watch(self, watcher: heartbeat.Watcher, stop: threading.Event) -> None:
         """Progress lines and heartbeats in the running job's log (heartbeat.py)."""
         failed = False
+        last_sched = time.monotonic() - PARITY_POLL_SECONDS
         while not stop.wait(WATCH_SECONDS):
             try:
                 if not self.isolate:  # the job runs in this process: its database activity is here
                     self.status.note(db=db.activity())
                 watcher.tick()
+                if time.monotonic() - last_sched >= PARITY_POLL_SECONDS:
+                    last_sched = time.monotonic()
+                    self._check_schedule_window()
             except Exception:  # noqa: BLE001 - the heartbeat must never stop a job
                 if not failed:
                     log.exception("the job's heartbeat failed")

@@ -55,7 +55,7 @@ ignore = ["E501"]  # long SQL lines read better unwrapped
 [tool.ruff.lint.per-file-ignores]
 # SC5: these modules build SQL from module constants and "?" placeholder lists
 # only; every user value is a bound parameter. Reviewed for M6.5 (media_index for M7, media_similar for M8).
-"deedoop/{archive_index,changes,db,engine,media_index,media_similar,plans,queries,similar}.py" = ["S608"]
+"deedoop/{archive_index,db,engine,media_index,media_similar,plans,queries,similar}.py" = ["S608"]
 # SC2: the only module allowed to rename, link or delete files on /mnt.
 "deedoop/safepath.py" = ["TID251"]
 # SC3: the only modules allowed to start a subprocess: ExifTool (metadata.py)
