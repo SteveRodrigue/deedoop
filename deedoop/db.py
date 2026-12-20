@@ -1141,6 +1141,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Jobs wait while Unraid runs a parity check, sync, rebuild or disk clear, and
     # carry on when it ends (parity.py). Needs /var/local/emhttp mounted read-only.
     "pause_for_parity": True,
+    # Disks whose big files were checked once against the sizes of the files
+    # inside archives (engine._with_member_twins, 0.50): later scans look only
+    # from new files and new archives. Not a setting anyone changes.
+    "member_twins_checked": [],
     "schedule_enabled": False,
     "schedule_start": "01:00",
     "schedule_end": "07:00",
