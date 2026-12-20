@@ -127,3 +127,21 @@ def test_pr_number_comes_from_the_merge_commit(tmp_path):
 
     assert release.release(root) == "0.25.0"
     assert "New. ([#77](https://github.com/SteveRodrigue/deedoop/pull/77))" in (root / "CHANGELOG.md").read_text()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed here (CI's release job has it)")
+def test_pr_number_prefers_squash_pr_over_referenced_issue(tmp_path):
+    root = _repo(tmp_path)
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=root, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-qm", "start")
+    frag = _frag(root, "fix.md", "---\nbump: patch\n---\nFix bug.\n\n### Fixed\n\n- Fixed.\n")
+    git("add", "-A")
+    git("commit", "-qm", "Fix #67 (#102)")
+
+    assert release.merged_pr(root, frag) == 102

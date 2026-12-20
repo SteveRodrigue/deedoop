@@ -120,8 +120,7 @@ A file removed to the quarantine stays in the index while **Undo** can still bri
 
 SQLite reuses the space deleted rows leave, but the file only gets smaller when it is compacted. deedoop does that by itself when nothing has happened for 10 minutes: no scan or other job queued or running, and no form sent.
 
-- The first time, it rewrites the whole index once. It needs about twice the index's size free next to it, and skips with a line in the container log when that space is missing. With the index on an array disk this can take a while.
-- After that it gives free space back a few megabytes at a time.
+- It gives free space back a few megabytes at a time, in short paused steps. Older indexes created without incremental auto-vacuum keep their free pages in place to reuse for later writes instead of running a full unpauseable `VACUUM`.
 - Pages keep working meanwhile. A scan, any other job or a saved form stops it at once, and it is tried again after the next quiet spell.
 
 Song and video fingerprints are kept in a table of their own instead of being copied into an index no query used, which made a music library's index about a third smaller.

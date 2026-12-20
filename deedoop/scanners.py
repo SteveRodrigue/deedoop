@@ -68,7 +68,7 @@ REGISTRY: dict[str, Scanner] = {s.key: s for s in [
     Scanner(
         key="video", label="Videos",
         finds="Same video with other tags, dates or container (for example MKV remuxed to MP4); codec, "
-              "resolution and duration in Browse; re-encoded copies (smaller or converted) for you to review.",
+              "resolution and duration in Organize and file details; re-encoded copies (smaller or converted) for you to review.",
         cost="Reads video headers; reads in full only videos that share a length and stream layout with another; "
              "decodes 12 frames of each video for re-encoded copies.",
         methods=("media", "media_similar"), tools=("ffprobe", "ffmpeg"), exts=frozenset(exts_for("video")),
@@ -78,7 +78,7 @@ REGISTRY: dict[str, Scanner] = {s.key: s for s in [
     ),
     Scanner(
         key="audio", label="Music and audio",
-        finds="Same song with other tags or cover art; artist, album and codec in Browse, with a music view; "
+        finds="Same song with other tags or cover art; artist, album and codec in Organize and file details; "
               "re-encoded copies (a FLAC and its MP3) for you to review.",
         cost="Reads audio headers; reads in full only songs that share a length and stream layout with another; "
              "decodes the first two minutes of each song for re-encoded copies.",

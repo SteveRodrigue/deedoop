@@ -122,8 +122,11 @@ def merged_pr(root: Path, path: Path) -> int | None:
                              check=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r"#(\d+)", out)
-    return int(m[1]) if m else None
+    m = re.search(r"Merge pull request #(\d+)", out) or re.search(r"\(#(\d+)\)\s*$", out)
+    if m:
+        return int(m[1])
+    nums = re.findall(r"#(\d+)", out)
+    return int(nums[-1]) if nums else None
 
 
 def bumped(version: str, bump: str) -> str:
