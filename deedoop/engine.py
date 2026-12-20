@@ -614,8 +614,9 @@ NOT_FOR_RESULTS = frozenset({
     "busy_target_pct", "step_aside", "read_limit_mbps", "hash_threads", "bench_applied", "bench_hint_dismissed",
     "allow_changes", "allow_direct_delete", "quarantine_days", "paranoid_checks", "public_view", "allowed_hosts",
     "resume_after_restart", "log_detail", "pause_for_parity", "schedule_enabled", "schedule_start", "schedule_end",
+    "member_twins_checked",
 })
-SCAN_LOGIC = 2  # raise when what a phase looks for changes: the next scan then looks at every file
+SCAN_LOGIC = 1  # raise when what a phase looks for changes: the next scan then looks at every file
 
 
 def scan_signature(conn: sqlite3.Connection, settings: dict) -> str:
@@ -769,6 +770,8 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
     disk. The copies they share it with may be on any disk. Nothing to look
     for when no file was added, changed or failed since the last scan (dirty.py)."""
     if not dirty.anything_touched(conn):
+        if phase == "hash_full" and not _twins_done(conn, disk):
+            return _with_member_twins(conn, [], min_size, disk)  # its once-only check (0.50)
         return []
     on_disk = "AND live.disk = :disk" if disk is not None else ""
     if phase == "hash_partial":
@@ -820,6 +823,33 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
     return conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
 
 
+def _twins_checked(conn: sqlite3.Connection) -> list[str]:
+    try:
+        return list(db.get_settings(conn).get("member_twins_checked") or [])
+    except sqlite3.Error:
+        return []
+
+
+def _enabled_disks(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT DISTINCT disk FROM roots WHERE enabled = 1")}
+
+
+def _twins_done(conn: sqlite3.Connection, disk: str | None, done: list[str] | None = None) -> bool:
+    """True once ``disk`` (None: every disk, as the queue searches) had its
+    once-only check. Every disk is done when "*" is noted or each enabled disk is."""
+    done = _twins_checked(conn) if done is None else done
+    if "*" in done or (disk is not None and disk in done):
+        return True
+    return disk is None and _enabled_disks(conn) <= set(done)
+
+
+def _note_twins_checked(conn: sqlite3.Connection, *disks: str | None) -> None:
+    done = _twins_checked(conn)
+    new = [d or "*" for d in disks if not _twins_done(conn, d, done) and (d or "*") not in done]
+    if new:
+        db.set_settings(conn, {"member_twins_checked": [*done, *dict.fromkeys(new)]})
+
+
 def _with_member_twins(conn: sqlite3.Connection, rows: list, min_size: int, disk: str | None) -> list:
     """Add the big files on disk whose only copy of the same size is inside an
     archive. A member has its BLAKE3 and no quick hash (since 0.47), so no
@@ -832,7 +862,9 @@ def _with_member_twins(conn: sqlite3.Connection, rows: list, min_size: int, disk
     on disk matches. A scan that looks at every file checks every big file on
     disk that has a quick hash and no BLAKE3, against the members' sizes
     (one look-up in the size index each)."""
-    narrowed = getattr(conn, "since", None) is not None
+    # A disk not checked this way yet (files hashed before 0.50) is checked in
+    # full once, then narrowed like the rest (settings: member_twins_checked).
+    narrowed = getattr(conn, "since", None) is not None and _twins_done(conn, disk)
     on_disk = "AND r.disk = :disk" if disk is not None else ""
     member_of_size = ("EXISTS (SELECT 1 FROM files m WHERE m.size = d.size AND m.container_id != 0 "
                       "AND m.state = 'present')")
@@ -862,6 +894,13 @@ def _with_member_twins(conn: sqlite3.Connection, rows: list, min_size: int, disk
           AND EXISTS (SELECT 1 FROM hashes p WHERE p.file_id = f.id AND p.kind = 'partial')
           AND NOT EXISTS (SELECT 1 FROM hashes b WHERE b.file_id = f.id AND b.kind = 'blake3')"""
     extra = conn.execute(sql, {"min": min_size, "disk": disk, "small": SMALL}).fetchall()  # SC5: placeholders only
+    if not narrowed:
+        # A disk with nothing to read is checked now; one with files to read is
+        # checked when its job reads them to the end (_hash_disk).
+        if not extra:
+            _note_twins_checked(conn, disk)
+        elif disk is None:
+            _note_twins_checked(conn, *sorted(_enabled_disks(conn) - {r["disk"] for r in extra}))
     if not extra:
         return rows
     have = {r["id"] for r in rows}
@@ -1056,6 +1095,8 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
             st.add(disk, "done_files", 1)
             maybe_flush()
         flush()
+        if phase == "hash_full":
+            _note_twins_checked(conn, disk)  # read to the end: later scans look only from what they touched
         st.disk(disk, state="hashed", current="")
     finally:
         try:
