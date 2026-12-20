@@ -253,6 +253,39 @@ ol.phases li { flex: 1; height: 8px; border-radius: 0; background: var(--line); 
 ol.phases li.done { background: var(--ok); }
 ol.phases li.now span { display: block; height: 100%; background: var(--accent); min-width: 6px; transition: width .6s; }
 .phase-progress { margin: 4px 0 8px; }
+/* The scan's stage table: one row per disk, one column per stage (_stages.html). */
+.stages-h { margin: 14px 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+table.stages { table-layout: fixed; margin: 0; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+table.stages th, table.stages td { text-align: center; padding: 7px 2px; overflow-wrap: anywhere; }
+table.stages thead th { vertical-align: bottom; position: relative; }
+table.stages .sg-disk { width: 88px; text-align: left; padding-left: 8px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+table.stages thead .sg-disk { color: var(--muted); }
+.stage-name { font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 2px 0; cursor: help;
+  min-height: 0; border-bottom: 1px dotted currentColor; border-radius: 0; }
+.stage-tip { display: none; position: absolute; z-index: 20; top: calc(100% - 4px); left: 50%; transform: translateX(-50%);
+  width: 230px; padding: 9px 11px; background: var(--card); color: var(--ink); border: 1px solid var(--accent);
+  font-weight: 400; font-size: 12.5px; line-height: 1.45; text-align: left; box-shadow: 0 6px 20px rgb(0 0 0 / .25); }
+.stage-tip.end { left: auto; right: 0; transform: none; }
+/* The explanation stays while the pointer moves onto it, so its Setup link can be clicked. */
+table.stages thead th:hover .stage-tip, table.stages thead th:focus-within .stage-tip { display: block; }
+.stage-setup { display: block; margin-top: 6px; color: var(--muted); }
+.sg-all, .sg-sub { display: block; font-size: 11.5px; font-weight: 400; color: var(--muted); }
+.sg-done .sg-check, .stages-key .sg-check { display: inline-block; width: 10px; height: 5px; margin-bottom: 3px;
+  border-left: 2px solid var(--ok); border-bottom: 2px solid var(--ok); transform: rotate(-45deg); }
+.stages-key .sg-check { margin: 0 2px 2px; }
+td.sg-run { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+td.sg-run progress { display: block; width: min(62px, 100%); height: 6px; margin: 0 auto 3px; }
+td.sg-run .spinner { display: inline-block; vertical-align: -2px; margin-right: 4px; }
+td.sg-none, td.sg-wait { color: var(--muted); }
+td.sg-failed .sg-sub { color: var(--err); font-weight: 600; }
+.stages-key { display: flex; flex-wrap: wrap; gap: 4px 18px; list-style: none; margin: 6px 0 0; padding: 0; }
+@media (max-width: 1100px) {
+  /* Too narrow for 14 columns: the table scrolls sideways, and makes room below for a stage's explanation. */
+  .stages-wrap { overflow-x: auto; }
+  .stages-wrap:focus-within { padding-bottom: 130px; }
+  table.stages { min-width: 980px; }
+  table.stages .sg-disk { position: sticky; left: 0; background: var(--card); z-index: 1; }
+}
 ol.log-tail { list-style: none; margin: 10px 0 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 0;
   font-size: 12.5px; background: var(--bg); display: grid; gap: 2px; }
 ol.log-tail li { display: flex; gap: 8px; min-width: 0; }

@@ -159,8 +159,8 @@ Exact copies are always found. Photos, videos, music and audio, and archives are
 **The status card** shows:
 
 - when the scan started and how long it has run,
-- which phase it is in (**phase 3 of 7**, with a bar for the whole scan). In parallel mode each disk has its own phase, so the scan shows a range such as **phases 2 to 5 of 7**,
-- how far that phase is, in files or bytes, for each disk and, when the busy disks share a phase, for all of them,
+- a **stage table**: one row per disk, one column per stage (Walk, Photos, Archives, Quick hash, …, Group). Each cell shows how long the disk took for that stage, a bar while it works on it, or that it had nothing for it. Point at a stage's name (or tap it on a phone) to see what it does and where Setup turns it on or off. [Scan stages and slots](scan-stages.md) explains the table and how disks share the slots,
+- for each disk at work, how far its stage is, in files or bytes,
 - a **time left for the phase**,
 - the last few log lines while a scan runs.
 

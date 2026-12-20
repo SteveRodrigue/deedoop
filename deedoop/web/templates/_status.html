@@ -10,10 +10,9 @@
       {% elif paused and parity.held %}<span class="pill warn">paused for the {{ parity.op.label | lower }}</span>
       {% elif paused %}<span class="pill warn">paused</span>
       {% else %}<span class="pill ok"><span class="spinner" aria-hidden="true"></span>running</span>{% endif %}
-      {% if pv.per_disk and pv.phase_hi != pv.phase_no %}· Phases {{ pv.phase_no }} to {{ pv.phase_hi }} of {{ pv.phase_count }}{% if pv.phase_name %}: {{ pv.phase_name }}{% endif %}
+      {% if pv.per_disk and pv.summary %}· {{ pv.summary }}
       {% elif pv.phase_no %}· Phase {{ pv.phase_no }} of {{ pv.phase_count }}: {{ pv.phase_name }}
       {% elif live.phase %}· {{ pv.phase_name }}{% endif %}
-      {% if pv.per_disk and pv.busy > 1 %}<span class="muted">· {{ pv.busy }} disks working</span>{% endif %}
       {% if live.step %}· {{ live.step }}{% endif %}
       {% if live.started %}<div class="muted small">Started {{ (active.started_at or live.started) | clock }}{% if elapsed %} · running {{ elapsed }}{% endif %}
         {% if live.mode %}· {{ "one disk at a time" if (live.slots or 1) == 1 else live.slots ~ " disks at once, each on to its next phase when it is ready" }}{% endif %}</div>{% endif %}
@@ -37,12 +36,14 @@
   <p class="muted small">Running alongside Unraid's {{ parity.op.label | lower }}, as you asked.</p>
   {% endif %}
   {% if queued_scan and active.type != "scan" %}<p class="small"><span class="pill">queued</span> Scan #{{ queued_scan }} starts as soon as this finishes.</p>{% endif %}
-  {% if pv.segments %}
+  {% if pv.grid %}
+  {% include "_stages.html" %}
+  {% elif pv.segments %}
   <ol class="phases" aria-label="Phase {{ pv.phase_no }} of {{ pv.phase_count }}">
     {% for seg in pv.segments %}<li class="{{ seg.state }}" title="{{ seg.title or seg.name }}"><span{% if seg.state == "now" and seg.pct is not none %} style="width:{{ seg.pct }}%"{% endif %}></span></li>{% endfor %}
   </ol>
   {% endif %}
-  {% if live.disks and (pv.todo or pv.done) %}
+  {% if live.disks and not pv.per_disk and (pv.todo or pv.done) %}
   <p class="phase-progress small">
     {% if pv.walk %}
       {{ "{:,}".format(pv.done) }} files walked{% if pv.todo %} of about {{ "{:,}".format(pv.todo) }} <span class="muted">(the last scan's count)</span>{% endif %}
@@ -62,7 +63,7 @@
     <span class="muted">this phase</span>
     {% if live.current and pv.unit not in ("files", "bytes") %}<br><span class="muted">{{ live.current }}</span>{% endif %}
   </p>
-  {% elif live.disks and pv.elapsed %}
+  {% elif live.disks and not pv.per_disk and pv.elapsed %}
   {# A phase with nothing to count, such as building the groups: a clock that moves, so it never looks stuck. #}
   <p class="phase-progress small">{% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}
     Working on it for {{ pv.elapsed }}{% if pv.last_took %} <span class="muted">· last scan: {{ pv.last_took }}</span>{% endif %}</p>
@@ -74,17 +75,19 @@
     {% if live.action %}· <a href="/changes/{{ live.action }}">details</a>{% endif %}
     <span class="muted small path tail" title="{{ live.current }}"><bdi>{{ live.current | tail }}</bdi></span></p>
   {% endif %}
-  {% if live.disks %}
+  {% set at_work = [] %}{% set all_disks = live.get("disks") or {} %}{% for name in live.get("disks_order") or all_disks.keys() %}{% set d = all_disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}{% if not pv.grid or d.failed or (dv and (dv.busy or dv.finding)) %}{% set _ = at_work.append(name) %}{% endif %}{% endfor %}
+  {% if all_disks and at_work %}
+  {% if pv.grid %}<h3 class="stages-h">Working now</h3>{% endif %}
   {# Fixed columns: live numbers and file names change every second, so the table must not resize with them. #}
   <div class="disks-wrap">
   <table class="disks">
     <thead><tr><th class="dc-disk">Disk</th><th class="dc-state">State</th><th class="dc-walked num hide-phone">Files walked</th><th class="dc-new num hide-phone">New / changed</th><th class="dc-progress">Progress</th><th class="dc-current hide-phone">Current</th></tr></thead>
     <tbody>
-    {% for name in live.get("disks_order", live.disks.keys()) %}{% set d = live.disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}
+    {% for name in at_work %}{% set d = live.disks.get(name, {}) %}{% set dv = (pv.disks or {}).get(name) %}
       <tr>
         <td class="disk-name" title="{{ name }}">{{ name }}</td>
         <td><span class="pill {{ 'warn' if d.failed else 'ok' if (dv and (dv.busy or dv.finding)) or d.state in ('walking','hashing','reading') }}">{% if dv and (dv.busy or dv.finding) and not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ d.state or "waiting" }}</span>
-          {% if dv and (dv.busy or dv.finding) and dv.phase_no %}<div class="muted small">Phase {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.finding %}: {{ dv.phase_name }}{% endif %}{% if dv.catch_up and not dv.finding %}, catch-up{% endif %}</div>{% endif %}</td>
+          {% if dv and (dv.busy or dv.finding) and dv.phase_no %}<div class="muted small">Stage {{ dv.phase_no }} of {{ pv.phase_count }}{% if dv.finding %}: {{ dv.phase_name }}{% endif %}{% if dv.catch_up and not dv.finding %}, catch-up{% endif %}</div>{% endif %}</td>
         <td class="num hide-phone">{{ "{:,}".format(d.walked or 0) }}{% if d.walked_bytes %}<div class="muted small">{{ d.walked_bytes | bytes }}</div>{% endif %}</td>
         <td class="num hide-phone">{{ "{:,}".format(d.new or 0) }} / {{ "{:,}".format(d.changed or 0) }}</td>
         <td>

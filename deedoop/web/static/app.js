@@ -182,6 +182,15 @@ var POLLS = ["res-poll", "status", "jobbar", "scan-log", "counts-status"];
 document.addEventListener("htmx:beforeRequest", function (ev) {
   var elt = ev.detail && ev.detail.elt;
   if (document.hidden && elt && POLLS.indexOf(elt.id) >= 0) ev.preventDefault();
+  // A stage's explanation is open in the scan card's stage table (pointer or focus
+  // on its name): skip this tick, so the swap does not close it under the reader.
+  if (elt && elt.id === "status" &&
+      elt.querySelector("table.stages thead th:hover, table.stages thead th:focus-within")) ev.preventDefault();
+});
+// Escape closes a stage's explanation opened by keyboard or a tap.
+document.addEventListener("keydown", function (ev) {
+  var a = document.activeElement;
+  if (ev.key === "Escape" && a && a.classList && a.classList.contains("stage-name")) a.blur();
 });
 document.addEventListener("visibilitychange", function () {
   var p = document.getElementById("res-poll");
