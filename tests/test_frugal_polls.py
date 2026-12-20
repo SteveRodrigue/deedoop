@@ -38,3 +38,23 @@ def test_every_poll_stops_while_the_tab_is_hidden():
         for m in re.finditer(r'id="([\w-]+)"[^>]*hx-trigger="[^"]*every ', t.read_text()):
             polled.add(m.group(1))
     assert polled and polled <= paused, polled - paused
+
+
+def test_counts_status_is_paused_when_hidden():
+    js = (HERE / "static" / "app.js").read_text()
+    paused = set(re.search(r"var POLLS = \[([^\]]*)\]", js).group(1).replace('"', "").replace(" ", "").split(","))
+    assert "counts-status" in paused
+
+
+def test_login_does_not_render_jobbar_even_when_a_job_is_running(unraid):
+    c = db.connect(unraid.db_path)
+    try:
+        c.execute("INSERT INTO jobs(type, state, params, created_at, started_at) "
+                  "VALUES ('scan', 'running', '{}', ?, ?)", (time.time(), time.time()))
+        c.commit()
+    finally:
+        c.close()
+    with make_client(unraid, signed_in=False) as client:
+        page = client.get("/login")
+        assert page.status_code == 200
+        assert 'id="jobbar"' not in page.text and "/partials/jobbar" not in page.text

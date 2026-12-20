@@ -89,3 +89,47 @@ def test_thumbnails_are_made_two_at_a_time_without_holding_page_threads(unraid, 
         for t in threads:
             t.join(10)
     assert most[0] == 2 and set(got.values()) == {200}
+
+
+def test_thumb_returns_404_for_gone_or_disabled_root(unraid, conn):
+    """/thumb/{id} must return 404 when the file or its container is gone or its root is disabled."""
+    from tests.test_archives import make_zip
+    from tests.test_images import jpeg, photo
+    from tests.test_scan_feedback import write
+
+    p = write(unraid.mnt / "disk1/Photos/a.jpg", jpeg(photo(1)))
+    z = write(unraid.mnt / "disk1/Photos/pack.zip", make_zip({"m.jpg": jpeg(photo(2))}))
+    r_id = _root(conn, "disk1", "Photos")
+    st_p, st_z = p.stat(), z.stat()
+    a_id = conn.execute(
+        "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+        "VALUES (?, '', 'a.jpg', ?, ?, 1, 1, 1, 'jpg', 1, 'present')",
+        (r_id, st_p.st_size, st_p.st_mtime_ns),
+    ).lastrowid
+    z_id = conn.execute(
+        "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+        "VALUES (?, '', 'pack.zip', ?, ?, 1, 2, 1, 'zip', 1, 'present')",
+        (r_id, st_z.st_size, st_z.st_mtime_ns),
+    ).lastrowid
+    m_id = conn.execute(
+        "INSERT INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+        "VALUES (?, '', 'm.jpg', ?, 10, 0, 0, 0, 1, 'jpg', 1, 'present')",
+        (r_id, z_id),
+    ).lastrowid
+
+    with make_client(unraid) as client:
+        assert client.get(f"/thumb/{a_id}").status_code == 200
+        assert client.get(f"/thumb/{m_id}").status_code == 200
+
+        conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (a_id,))
+        assert client.get(f"/thumb/{a_id}").status_code == 404
+        conn.execute("UPDATE files SET state = 'present' WHERE id = ?", (a_id,))
+        assert client.get(f"/thumb/{a_id}").status_code == 200
+
+        conn.execute("UPDATE files SET state = 'gone' WHERE id = ?", (z_id,))
+        assert client.get(f"/thumb/{m_id}").status_code == 404
+        conn.execute("UPDATE files SET state = 'present' WHERE id = ?", (z_id,))
+
+        conn.execute("UPDATE roots SET enabled = 0 WHERE id = ?", (r_id,))
+        assert client.get(f"/thumb/{a_id}").status_code == 404
+        assert client.get(f"/thumb/{m_id}").status_code == 404

@@ -126,18 +126,43 @@ class StartupGate:
         self.app = None
         self.error: BaseException | None = None
         self.ready = threading.Event()
+        self._lock = threading.Lock()
+        self._shutting_down = False
+        self._shutdown_ran = False
         self._step = _LastStep()
         logging.getLogger("deedoop").addHandler(self._step)
 
+    def _finish_shutdown(self, app) -> None:
+        with self._lock:
+            if self._shutdown_ran:
+                return
+            self._shutdown_ran = True
+        if self._shutdown is not None:
+            self._shutdown()
+        if app is not None:
+            state = getattr(app, "state", None)
+            close_pool = getattr(state, "close_pool", None)
+            if close_pool is not None:
+                close_pool()
+            elif (pool := getattr(state, "pool", None)) is not None:
+                pool.close()
+
     def _run(self) -> None:
+        app = None
         try:
-            self.app = self._prepare()
+            app = self._prepare()
         except BaseException as e:  # noqa: BLE001 - shown in the log and on the page's status
             self.error = e
             log.exception("deedoop could not open its database")
         finally:
             logging.getLogger("deedoop").removeHandler(self._step)
+            with self._lock:
+                shutting_down = self._shutting_down
+                if not shutting_down:
+                    self.app = app
             self.ready.set()
+        if shutting_down and app is not None:
+            self._finish_shutdown(app)
 
     def start(self) -> None:
         threading.Thread(target=self._run, name="deedoop-startup", daemon=True).start()
@@ -151,15 +176,17 @@ class StartupGate:
             return
         if scope["type"] != "http":
             return
+        is_head = scope.get("method") == "HEAD"
         path = scope.get("path", "")
         if path == "/healthz":  # up and working on it: Docker should not call it unhealthy
-            body, status = (b"failed" if self.error else b"starting"), (500 if self.error else 200)
+            body = b"" if is_head else (b"failed" if self.error else b"starting")
+            status = 500 if self.error else 200
             await send({"type": "http.response.start", "status": status,
                         "headers": [(b"content-type", b"text/plain")]})
             await send({"type": "http.response.body", "body": body})
             return
         await send({"type": "http.response.start", "status": 503, "headers": HEADERS})
-        await send({"type": "http.response.body", "body": self.page().encode()})
+        await send({"type": "http.response.body", "body": b"" if is_head else self.page().encode()})
 
     def page(self) -> str:
         if self.error is not None:
@@ -226,8 +253,11 @@ class StartupGate:
                 self.start()
                 await send({"type": "lifespan.startup.complete"})
             elif msg["type"] == "lifespan.shutdown":
-                if self.app is not None and self._shutdown is not None:
-                    self._shutdown()
+                with self._lock:
+                    self._shutting_down = True
+                    app = self.app
+                if app is not None:
+                    self._finish_shutdown(app)
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 

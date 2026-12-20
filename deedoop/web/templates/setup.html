@@ -61,7 +61,7 @@
     <thead><tr><th>Folder</th><th>Disk</th><th class="num">Files indexed</th><th></th></tr></thead>
     {% for r in custom %}
     <tr><td>{{ r.path }}</td><td>{{ r.disk }}</td><td class="num" id="count-root-{{ r.id }}">{{ "{:,}".format(root_counts.get(r.id, 0)) if counted else "–" }}</td>
-      <td><form method="post" action="/setup/root/{{ r.id }}/remove">{% include "_csrf.html" %}<button class="secondary small">Remove</button></form></td></tr>
+      <td>{% if r.enabled %}<form method="post" action="/setup/root/{{ r.id }}/remove">{% include "_csrf.html" %}<button class="secondary small">Remove</button></form>{% else %}<span class="pill">removing</span>{% endif %}</td></tr>
     {% endfor %}
   </table>
   {% endif %}

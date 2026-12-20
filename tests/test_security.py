@@ -259,11 +259,75 @@ def test_sc7_a_chunked_body_is_cut_off_at_the_limit_too(unraid):
 
 
 def test_allowed_host_names(unraid):
-    _set(unraid, allowed_hosts=["tower.local"])
+    _set(unraid, allowed_hosts=["tower.local", "fd00::1"])
     with make_client(unraid, signed_in=False) as client:
         assert client.get("/login").status_code == 400  # Host: testserver
         assert client.get("/login", headers={"host": "tower.local:8080"}).status_code == 200
+        assert client.get("/login", headers={"host": "Tower.Local:8080"}).status_code == 200
+        assert client.get("/login", headers={"host": "[fd00::1]"}).status_code == 200
+        assert client.get("/login", headers={"host": "[FD00::1]:8080"}).status_code == 200
+        assert client.get("/login", headers={"host": "[fd00::2]"}).status_code == 400
         assert client.get("/healthz").status_code == 200
+
+
+def test_h9_reverse_proxy_headers_parse_all_headers_and_fail_closed():
+    from starlette.requests import Request
+
+    from deedoop.web.security import Network
+
+    net = Network(("10.0.0.1", "172.16.0.0/12"))
+
+    def req(headers: list[tuple[bytes, bytes]], peer: str = "10.0.0.1", scheme: str = "http") -> Request:
+        return Request({"type": "http", "scheme": scheme, "path": "/", "headers": headers, "client": (peer, 12345)})
+
+    # Multiple X-Forwarded-For headers: rightmost untrusted valid IP wins.
+    r = req([(b"x-forwarded-for", b"198.51.100.1"), (b"x-forwarded-for", b"203.0.113.5, 172.16.0.2")])
+    assert net.client_ip(r) == "203.0.113.5"
+
+    # Spoofed non-IP hop fails closed to the peer address, never trusting further left.
+    r = req([(b"x-forwarded-for", b"198.51.100.1"), (b"x-forwarded-for", b"evil.example")])
+    assert net.client_ip(r) == "10.0.0.1"
+    r = req([(b"x-forwarded-for", b"198.51.100.1, not-an-ip, 172.16.0.2")])
+    assert net.client_ip(r) == "10.0.0.1"
+
+    # Multiple X-Forwarded-Proto headers: rightmost token wins (case-insensitive).
+    assert not net.is_https(req([(b"x-forwarded-proto", b"https"), (b"x-forwarded-proto", b"http")]))
+    assert net.is_https(req([(b"x-forwarded-proto", b"http"), (b"x-forwarded-proto", b"HTTPS")]))
+    assert not net.is_https(req([(b"x-forwarded-proto", b"https, http")]))
+    assert net.is_https(req([(b"x-forwarded-proto", b"http, https")]))
+
+
+def test_m2_same_origin_case_insensitive_and_scheme_aware(unraid):
+    from dataclasses import replace
+
+    with make_client(unraid) as client:
+        r = client.post("/setup/access", data={"public_view": "1"},
+                        headers={"host": "Tower.Local:8080", "origin": "http://tower.local:8080"})
+        assert r.status_code == 200
+
+    # HTTPS scheme via direct URL
+    ensure_admin(unraid)
+    with TestClient(create_app(unraid, start_worker=False), base_url="https://testserver") as client:
+        sign_in(client, unraid)
+        r = client.post("/setup/access", data={"public_view": "1"},
+                        headers={"host": "testserver", "origin": "http://testserver"})
+        assert r.status_code == 403
+        r = client.post("/setup/access", data={"public_view": "1"},
+                        headers={"host": "testserver", "origin": "https://testserver"})
+        assert r.status_code == 200
+
+    # HTTPS scheme via trusted proxy X-Forwarded-Proto
+    proxied = replace(unraid, trusted_proxies=("10.0.0.1",))
+    with TestClient(create_app(proxied, start_worker=False), client=("10.0.0.1", 50000)) as client:
+        sign_in(client, proxied)
+        r = client.post("/setup/access", data={"public_view": "1"},
+                        headers={"host": "testserver", "x-forwarded-proto": "https",
+                                 "origin": "http://testserver"})
+        assert r.status_code == 403
+        r = client.post("/setup/access", data={"public_view": "1"},
+                        headers={"host": "testserver", "x-forwarded-proto": "https",
+                                 "origin": "https://testserver"})
+        assert r.status_code == 200
 
 
 # -- sign-in, sessions, lockout -----------------------------------------------------------
@@ -305,6 +369,39 @@ def test_wrong_password_is_throttled_per_address(conn):
             auth.authenticate(conn, "admin", "wrong password!", "10.0.0.5")
     wait = auth.lockout_remaining(conn, "10.0.0.5")
     assert auth.IP_LOCK_FIRST * 2 - 5 < wait <= auth.IP_LOCK_FIRST * 2
+    # Successful sign-in resets both until and strikes so future lockouts start at IP_LOCK_FIRST again.
+    db.web(conn).execute("UPDATE lockouts SET until = 0")
+    assert auth.authenticate(conn, "admin", TEST_PASSWORD, "10.0.0.5")
+    row = db.web(conn).execute("SELECT until, strikes FROM lockouts WHERE ip = '10.0.0.5'").fetchone()
+    assert row["until"] == 0 and row["strikes"] == 0
+    for _ in range(auth.IP_MAX_FAILURES):
+        with pytest.raises(auth.AuthError):
+            auth.authenticate(conn, "admin", "wrong password!", "10.0.0.5")
+    wait = auth.lockout_remaining(conn, "10.0.0.5")
+    assert auth.IP_LOCK_FIRST - 5 < wait <= auth.IP_LOCK_FIRST
+
+
+def test_h9_authenticate_rejects_if_locked_before_commit(unraid, monkeypatch):
+    c1 = db.connect(unraid.db_path)
+    c2 = db.connect(unraid.db_path)
+    try:
+        auth.create_admin(c1, "admin", TEST_PASSWORD)
+        real_verify = auth.verify_password
+
+        def lock_during_verify(pw_hash, password):
+            ok = real_verify(pw_hash, password)
+            db.web(c2).execute(
+                "INSERT INTO lockouts(ip, until, strikes) VALUES (?, ?, 1)",
+                ("10.0.0.99", time.time() + 600),
+            )
+            return ok
+
+        monkeypatch.setattr(auth, "verify_password", lock_during_verify)
+        with pytest.raises(auth.AuthError, match="from this address"):
+            auth.authenticate(c1, "admin", TEST_PASSWORD, "10.0.0.99")
+    finally:
+        c1.close()
+        c2.close()
 
 
 def test_account_slows_down_after_many_failures_from_many_addresses(conn):
@@ -395,6 +492,25 @@ def test_first_run_account_form_needs_a_ticket_from_a_right_code(unraid):
         assert "two passwords are different" in r.text and 'name="ticket"' in r.text  # stays on step 2
         r = client.post("/first-run", data={"ticket": new, **account}, follow_redirects=False)
         assert r.status_code == 303
+
+
+def test_h9_first_run_still_locks_out_ip_after_many_global_failures(unraid):
+    """H9: >20 global failures for '(setup code)' must not short-circuit per-IP lockout on /first-run."""
+    c = db.connect(unraid.db_path)
+    try:
+        for i in range(auth.ACCOUNT_MAX_FAILURES + 2):
+            auth.record_failure(c, f"10.9.0.{i + 1}", "(setup code)")
+    finally:
+        c.close()
+
+    with TestClient(create_app(unraid, start_worker=False)) as client:
+        code = client.app.state.setup_code.current()
+        for _ in range(auth.IP_MAX_FAILURES):
+            r = client.post("/first-run", data={"code": "AAAA-BBBB-CCCC-DDDD"}, follow_redirects=False)
+            assert r.status_code == 303 and "Wrong" not in r.headers["location"]
+        # Even the right setup code is now refused for this locked-out IP.
+        r = client.post("/first-run", data={"code": code}, follow_redirects=False)
+        assert r.status_code == 303 and "Too+many+wrong+setup+codes" in r.headers["location"]
 
 
 def test_dangerous_settings_ask_for_the_password_again(unraid):
@@ -640,6 +756,15 @@ def test_safepath_never_follows_a_swapped_folder(tmp_path):
         safepath.rename_noclobber(str(share / "dir-old/a.jpg"), str(q / "b.jpg"))
     safepath.rename_noclobber(str(share / "dir-old/a.jpg"), str(q / "a.jpg"))
     assert (q / "a.jpg").read_bytes() == b"a"
+    with safepath.open_read(str(q / "a.jpg")) as f:
+        assert f.read() == b"a"
+    with pytest.raises(safepath.UnsafePath):
+        safepath.open_read(str(share / "dir/a.jpg"))
+    (q / "leaf-link").symlink_to(q / "a.jpg")
+    with pytest.raises(safepath.UnsafePath):
+        safepath.open_read(str(q / "leaf-link"))
+    with pytest.raises(safepath.UnsafePath):
+        safepath.open_read(str(q))
     for bad in ("relative", "/a/../b", "/a//b", "/a/./b"):
         with pytest.raises(safepath.UnsafePath):
             safepath.check(bad)
@@ -921,7 +1046,7 @@ def test_sc5_no_sql_lists_built_from_numbers():
 
 def test_sc2_a_move_without_hardlinks_never_overwrites(tmp_path, monkeypatch):
     """Issue #72: where link() fails (a filesystem without hardlinks), the move
-    used a plain rename, which overwrote a file that appeared after the check."""
+    uses renameat2(RENAME_NOREPLACE), which never overwrites a file that appeared."""
     import errno
 
     from deedoop import safepath
@@ -930,19 +1055,280 @@ def test_sc2_a_move_without_hardlinks_never_overwrites(tmp_path, monkeypatch):
     dst.parent.mkdir()
     src.write_bytes(b"original")
 
-    def no_links_and_a_race(*a, **k):
-        dst.write_bytes(b"someone else's file")  # appears right after the check
-        raise OSError(errno.EPERM, "Operation not permitted")
+    real_fn = safepath._libc_renameat2()
+    if not real_fn:
+        pytest.skip("libc renameat2 unavailable on this platform")
 
-    monkeypatch.setattr(safepath.os, "link", no_links_and_a_race)
+    def race_before_rename(*args):
+        dst.write_bytes(b"someone else's file")  # appears right before syscall
+        return real_fn(*args)
+
+    monkeypatch.setattr(safepath.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no")))
+    monkeypatch.setattr(safepath, "_libc_renameat2", lambda: race_before_rename)
     with pytest.raises(safepath.Exists):
         safepath.rename_noclobber(str(src), str(dst))
     assert dst.read_bytes() == b"someone else's file" and src.read_bytes() == b"original"
 
     dst.unlink()
-    monkeypatch.setattr(safepath.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EPERM, "no")))
-    safepath.rename_noclobber(str(src), str(dst))  # no race: it moves
+    monkeypatch.setattr(safepath, "_libc_renameat2", lambda: real_fn)
+    safepath.rename_noclobber(str(src), str(dst))  # no race: it moves via renameat2
     assert dst.read_bytes() == b"original" and not src.exists()
+
+
+def test_sc2_rename_noclobber_prefers_renameat2_and_fallback(monkeypatch):
+    """M1/M5: rename_noclobber tries renameat2(RENAME_NOREPLACE) first; falls
+    back to link+unlink only on ENOSYS/EINVAL/EOPNOTSUPP or missing renameat2,
+    never on EEXIST or other errors."""
+    import ctypes
+    import errno
+    from contextlib import contextmanager
+
+    from deedoop import safepath
+
+    @contextmanager
+    def fake_parent(p):
+        yield (10 if "src" in p else 20), p.rsplit("/", 1)[-1]
+
+    monkeypatch.setattr(safepath, "parent", fake_parent)
+    calls = []
+
+    def fail_if_called(*a, **k):
+        raise AssertionError("link/unlink should not run when renameat2 handles or refuses it")
+
+    monkeypatch.setattr(safepath.os, "link", fail_if_called)
+    monkeypatch.setattr(safepath.os, "unlink", fail_if_called)
+
+    # 1. Atomic renameat2 succeeds on first try without calling link/unlink.
+    def ok_rename(sfd, sname, dfd, dname, flags):
+        calls.append((sfd, sname, dfd, dname, flags))
+        return 0
+
+    monkeypatch.setattr(safepath, "_libc_renameat2", lambda: ok_rename)
+    safepath.rename_noclobber("/src/a.jpg", "/dst/a.jpg")
+    assert calls == [(10, b"a.jpg", 20, b"a.jpg", safepath._RENAME_NOREPLACE)]
+
+    # 2. EEXIST from renameat2 raises Exists (FileExistsError) and never falls back.
+    def eexist_rename(*_a):
+        ctypes.set_errno(errno.EEXIST)
+        return -1
+
+    monkeypatch.setattr(safepath, "_libc_renameat2", lambda: eexist_rename)
+    with pytest.raises(FileExistsError):
+        safepath.rename_noclobber("/src/a.jpg", "/dst/a.jpg")
+
+    # 3. EXDEV from renameat2 raises OSError and never falls back.
+    def exdev_rename(*_a):
+        ctypes.set_errno(errno.EXDEV)
+        return -1
+
+    monkeypatch.setattr(safepath, "_libc_renameat2", lambda: exdev_rename)
+    with pytest.raises(OSError) as exc_info:
+        safepath.rename_noclobber("/src/a.jpg", "/dst/a.jpg")
+    assert exc_info.value.errno == errno.EXDEV
+
+    # 4. Fallback to link+unlink when renameat2 is None or returns ENOSYS / EINVAL / EOPNOTSUPP.
+    monkeypatch.setattr(safepath.os, "stat", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
+    fallback_errnos = [None, errno.ENOSYS, errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)]
+    for err in fallback_errnos:
+        ops = []
+        monkeypatch.setattr(safepath.os, "link", lambda *a, _ops=ops, **k: _ops.append(("link", a, k)))
+        monkeypatch.setattr(safepath.os, "unlink", lambda *a, _ops=ops, **k: _ops.append(("unlink", a, k)))
+        if err is None:
+            monkeypatch.setattr(safepath, "_libc_renameat2", lambda: None)
+        else:
+            def err_rename(*_a, _err=err):
+                ctypes.set_errno(_err)
+                return -1
+
+            monkeypatch.setattr(safepath, "_libc_renameat2", lambda _fn=err_rename: _fn)
+        safepath.rename_noclobber("/src/a.jpg", "/dst/a.jpg")
+        assert [op[0] for op in ops] == ["link", "unlink"], err
+
+
+def test_sc2_open_read_rejects_symlinks_and_non_regular(monkeypatch):
+    """M1/SC2: open_read opens via parent() with O_NOFOLLOW, verifies S_ISREG,
+    closes fd on failure, and returns a binary file reader on success."""
+    import errno
+    import io
+    import stat
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from deedoop import safepath
+
+    @contextmanager
+    def fake_parent(p):
+        yield 42, p.rsplit("/", 1)[-1]
+
+    monkeypatch.setattr(safepath, "parent", fake_parent)
+
+    closed = []
+    real_close = safepath.os.close
+    real_fstat = safepath.os.fstat
+    real_fdopen = safepath.os.fdopen
+    monkeypatch.setattr(safepath.os, "close", lambda fd: closed.append(fd) if fd == 77 else real_close(fd))
+
+    # 1. Leaf symlink (ELOOP) -> UnsafePath
+    def open_eloop(name, flags, dir_fd=None):
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+
+    monkeypatch.setattr(safepath.os, "open", open_eloop)
+    with pytest.raises(safepath.UnsafePath):
+        safepath.open_read("/mnt/disk1/link.jpg")
+
+    # 2. Non-regular file (e.g., directory/FIFO) -> closes fd and raises UnsafePath
+    seen_flags = []
+
+    def open_ok(name, flags, dir_fd=None):
+        seen_flags.append((name, flags, dir_fd))
+        return 77
+
+    monkeypatch.setattr(safepath.os, "open", open_ok)
+    monkeypatch.setattr(
+        safepath.os, "fstat",
+        lambda fd: SimpleNamespace(st_mode=stat.S_IFDIR | 0o755) if fd == 77 else real_fstat(fd),
+    )
+    with pytest.raises(safepath.UnsafePath):
+        safepath.open_read("/mnt/disk1/subdir")
+    assert closed == [77]
+    assert seen_flags[0][0] == "subdir" and seen_flags[0][2] == 42
+
+    # 3. Regular file -> returns binary reader without closing fd prematurely
+    closed.clear()
+    monkeypatch.setattr(
+        safepath.os, "fstat",
+        lambda fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o644) if fd == 77 else real_fstat(fd),
+    )
+    monkeypatch.setattr(
+        safepath.os, "fdopen",
+        lambda fd, mode: (io.BytesIO(b"hello") if mode == "rb" else None) if fd == 77 else real_fdopen(fd, mode),
+    )
+    with safepath.open_read("/mnt/disk1/photo.jpg") as f:
+        assert f.read() == b"hello"
+    assert closed == []
+
+
+def test_sc2_copy_verified_uses_open_read_and_nofollow_copystat(tmp_path, monkeypatch):
+    """M1/SC2: _copy_verified opens src and tmp through safepath.open_read and
+    calls shutil.copystat with follow_symlinks=False."""
+    import blake3
+
+    from deedoop.control import Control
+
+    src = tmp_path / "src.bin"
+    dst = tmp_path / "dst.bin"
+    payload = b"hello world" * 100
+    src.write_bytes(payload)
+    st = src.stat()
+
+    opened_read: list[str] = []
+    copystat_calls: list[tuple] = []
+
+    monkeypatch.setattr(changes.safepath, "open_read", lambda p: opened_read.append(p) or open(p, "rb"))
+    monkeypatch.setattr(changes.safepath, "open_new", lambda p: open(p, "wb"))
+    monkeypatch.setattr(changes.safepath, "rename_noclobber", lambda s, d: Path(s).replace(d))
+    monkeypatch.setattr(changes, "_hash_file", lambda *a: blake3.blake3(payload).digest())
+    real_copystat = changes.shutil.copystat
+
+    def spy_copystat(s, d, *, follow_symlinks=True):
+        copystat_calls.append((s, d, follow_symlinks))
+        return real_copystat(s, d, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(changes.shutil, "copystat", spy_copystat)
+    changes._copy_verified(str(src), str(dst), st.st_size, st.st_mtime_ns, Control())
+
+    assert dst.read_bytes() == payload
+    assert opened_read == [str(src), str(dst) + ".deedoop-partial"]
+    assert copystat_calls == [(str(src), str(dst) + ".deedoop-partial", False)]
+
+
+def test_sc2_media_file_streams_via_open_read_and_supports_ranges(unraid, conn, monkeypatch):
+    """M1: /media/{id} validates containment with safepath.inside, opens via
+    safepath.open_read (rejecting symlinks), and serves Range requests from the
+    opened fd without re-opening by path."""
+    from deedoop import safepath
+
+    m = unraid.mnt
+    p = write(m / "disk1/Photos/song.mp3", b"0123456789" * 20)
+    st = p.stat()
+    rid = conn.execute(
+        "INSERT INTO roots(path, disk, share, user_path, source, created_at) VALUES (?, 'disk1', 'Photos', ?, 'share', 0)",
+        (str(m / "disk1/Photos"), str(m / "user/Photos")),
+    ).lastrowid
+    fid = conn.execute(
+        "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+        "VALUES (?, '', 'song.mp3', ?, ?, 1, 1, 1, 'mp3', 1, 'present')",
+        (rid, st.st_size, st.st_mtime_ns),
+    ).lastrowid
+    conn.commit()
+
+    with make_client(unraid) as client:
+        r = client.get(f"/media/{fid}")
+        assert r.status_code == 200 and r.content == b"0123456789" * 20
+        assert r.headers["accept-ranges"] == "bytes"
+
+        r = client.get(f"/media/{fid}", headers={"Range": "bytes=10-19"})
+        assert r.status_code == 206 and r.content == b"0123456789"
+        assert r.headers["content-range"] == "bytes 10-19/200"
+
+        r = client.get(f"/media/{fid}", headers={"Range": "bytes=190-"})
+        assert r.status_code == 206 and r.content == b"0123456789"
+
+        r = client.get(f"/media/{fid}", headers={"Range": "bytes=-15"})
+        assert r.status_code == 206 and r.content == b"567890123456789"
+
+        r = client.get(f"/media/{fid}", headers={"Range": "bytes=500-600"})
+        assert r.status_code == 416 and r.headers["content-range"] == "bytes */200"
+
+        # Symlink (leaf or intermediate parent) rejected by safepath.open_read -> 404
+        monkeypatch.setattr(safepath, "open_read", lambda *_a: (_ for _ in ()).throw(safepath.UnsafePath("symlink")))
+        assert client.get(f"/media/{fid}").status_code == 404
+
+
+def test_m5_video_still_uses_unique_temp_file_and_open_read(unraid, conn, monkeypatch):
+    """M1/M5: /poster/{id} checks safepath.open_read and writes via mkstemp + replace."""
+    import tempfile
+
+    from deedoop import av, safepath
+
+    m = unraid.mnt
+    p = write(m / "disk1/Photos/clip.avi", b"fake-avi-bytes")
+    st = p.stat()
+    rid = conn.execute(
+        "INSERT INTO roots(path, disk, share, user_path, source, created_at) VALUES (?, 'disk1', 'Photos', ?, 'share', 0)",
+        (str(m / "disk1/Photos"), str(m / "user/Photos")),
+    ).lastrowid
+    fid = conn.execute(
+        "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+        "VALUES (?, '', 'clip.avi', ?, ?, 1, 2, 1, 'avi', 1, 'present')",
+        (rid, st.st_size, st.st_mtime_ns),
+    ).lastrowid
+    conn.commit()
+
+    seen_mkstemp: list[tuple[str | None, str | None]] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*a, **kw):
+        seen_mkstemp.append((kw.get("prefix"), kw.get("suffix")))
+        return real_mkstemp(*a, **kw)
+
+    monkeypatch.setattr(tempfile, "mkstemp", spy_mkstemp)
+    monkeypatch.setattr(av, "poster", lambda *_a: b"\xff\xd8\xff\xd9")
+
+    with make_client(unraid) as client:
+        r = client.get(f"/poster/{fid}")
+        assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+        assert seen_mkstemp == [(f".{fid}-{st.st_mtime_ns}-{st.st_size}.jpg.", ".tmp")]
+
+        # Swapped symlink before poster generation -> 404
+        fid2 = conn.execute(
+            "INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run, state) "
+            "VALUES (?, '', 'clip2.avi', ?, ?, 1, 3, 1, 'avi', 1, 'present')",
+            (rid, st.st_size, st.st_mtime_ns),
+        ).lastrowid
+        conn.commit()
+        monkeypatch.setattr(safepath, "open_read", lambda *_a: (_ for _ in ()).throw(safepath.UnsafePath("symlink")))
+        assert client.get(f"/poster/{fid2}").status_code == 404
 
 
 def test_sc8_unraid_var_ini_keeps_only_the_resync_fields(tmp_path, monkeypatch):
@@ -982,3 +1368,43 @@ def test_sc1_the_get_check_also_watches_the_web_database(unraid):
     before = _db_fingerprint(unraid)
     _set(unraid, min_size=4321)
     assert _db_fingerprint(unraid) != before
+
+
+def test_h8_passive_polls_do_not_extend_session_idle(unraid):
+    """H8: background polls pass touch=False so they never bump last_seen or defeat SESSION_IDLE."""
+    with make_client(unraid) as client:
+        c = db.connect(unraid.db_path)
+        try:
+            stale = time.time() - 120
+            db.web(c).execute("UPDATE sessions SET last_seen = ?", (stale,))
+            for path in ("/partials/resources", "/partials/jobbar", "/partials/status", "/log?partial=1"):
+                assert client.get(path).status_code == 200
+            seen = db.web(c).execute("SELECT last_seen FROM sessions").fetchone()[0]
+            assert seen == pytest.approx(stale)
+
+            # A normal page GET still refreshes last_seen.
+            assert client.get("/setup").status_code == 200
+            refreshed = db.web(c).execute("SELECT last_seen FROM sessions").fetchone()[0]
+            assert refreshed > stale
+
+            # Once SESSION_IDLE elapses, passive polls still reject and purge the expired session.
+            db.web(c).execute("UPDATE sessions SET last_seen = ?", (time.time() - auth.SESSION_IDLE - 5,))
+            r = client.get("/partials/status", headers={"hx-request": "true"})
+            assert r.status_code == 401
+            assert db.web(c).execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        finally:
+            c.close()
+
+    # Direct auth.load_session(..., touch=False) check.
+    c = db.connect(unraid.db_path)
+    try:
+        uid = auth.the_admin(c)["id"]
+        tok = auth.new_session(c, uid, "1.2.3.4", "test")
+        stale = time.time() - 120
+        db.web(c).execute("UPDATE sessions SET last_seen = ?", (stale,))
+        assert auth.load_session(c, tok, touch=False) is not None
+        assert db.web(c).execute("SELECT last_seen FROM sessions").fetchone()[0] == pytest.approx(stale)
+        assert auth.load_session(c, tok, touch=True) is not None
+        assert db.web(c).execute("SELECT last_seen FROM sessions").fetchone()[0] > stale
+    finally:
+        c.close()
