@@ -72,18 +72,19 @@ def test_the_files_are_read_in_id_order_not_one_seek_per_quick_hash(tmp_path):
     of the index was fetched in quick-hash order (a seek each, on a hard
     disk). Now the quick-hash index is only walked to find the shared ones."""
     c = _index(tmp_path / "i.db", 0)
-    plan: list[tuple] = []
+    plans: list[list[tuple]] = []  # one per query: plan ids repeat from one query to the next
     real = c.execute
 
     class Spy:
         def execute(self, sql, args=()):
-            plan.extend(real("EXPLAIN QUERY PLAN " + sql, args).fetchall())
+            plans.append([tuple(r) for r in real("EXPLAIN QUERY PLAN " + sql, args).fetchall()])
             return real(sql, args)
     engine._candidates(Spy(), "hash_full", 100)  # type: ignore[arg-type]
-    detail = {r[0]: r[3] for r in plan}
-    walks = [r for r in plan if r[3].endswith("hashes_kind_value (kind=?)")]
+    plan = [r for p in plans for r in p]
+    walks = [(p, r) for p in plans for r in p if r[3].endswith("hashes_kind_value (kind=?)")]
     assert walks
     # dupv: the shared quick hashes; quick_ids: every quick-hashed file, sorted by
     # id first (big files whose only twin is inside an archive, engine._with_member_twins)
-    assert all(detail.get(r[1]) in ("MATERIALIZE dupv", "MATERIALIZE quick_ids") for r in walks), plan
+    assert all({x[0]: x[3] for x in p}.get(r[1]) in ("MATERIALIZE dupv", "MATERIALIZE quick_ids")
+               for p, r in walks), plan
     assert not [r for r in plan if r[3].startswith("SCAN f")], plan  # nor a pass over the whole files table
