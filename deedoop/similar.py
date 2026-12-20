@@ -407,13 +407,15 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
         def saved(k: int, label: str = label, found: int = found) -> None:
             say(current=f"{label}: {k:,} of {found:,} pairs")
         t2 = time.monotonic()
-        adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, shown, a_from, a_to, on_batch=saved)
+        timings = [0.0, 0.0]  # [waiting for the index, writing to disk]
+        adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, shown, a_from, a_to, on_batch=saved, timings=timings)
         t3 = time.monotonic()
         written = [written[0] + adds, written[1] + dels, written[2] + upds]
         if t3 - t0 >= RANGE_LOG_SECONDS or (first and hi >= n):
             # where the time goes, for a slow disk (scan #30: hours with no way to tell)
             note("info", f"Finding similar photos: photos {start + 1:,} to {hi:,} compared in {fmt_seconds(t1 - t0)}, "
-                         f"{found:,} pairs; saved in {fmt_seconds(t3 - t2)}: {adds:,} added, {dels:,} removed, "
+                         f"{found:,} pairs; saved in {fmt_seconds(t3 - t2)} ({fmt_seconds(timings[0])} waiting for the "
+                         f"index, {fmt_seconds(timings[1])} writing to disk): {adds:,} added, {dels:,} removed, "
                          f"{upds:,} changed")
         total += len(a)
         if hi < min(n, lo + step):
@@ -449,7 +451,8 @@ _INSERT = """
 
 def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.ndarray, dd: np.ndarray,
                  sz: np.ndarray, shown: np.ndarray, a_from: int | None, a_to: int | None,
-                 on_batch: Callable[[int], None] | None = None) -> tuple[int, int, int]:
+                 on_batch: Callable[[int], None] | None = None,
+                 timings: list[float] | None = None) -> tuple[int, int, int]:
     """Make the stored pairs with ``a_from <= a < a_to`` (None: no bound) be
     exactly these, sorted by (a, b), writing only the difference (frugal rule).
     ``shown``: the pairs Review shows, saved with their sort keys.
@@ -478,7 +481,9 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
         counts[1] += len(dels)
         counts[2] += len(upds)
         if dels or upds or adds:
+            t_wait0 = time.monotonic()
             with db.Tx(conn):
+                t_in = time.monotonic()
                 if dels:
                     conn.executemany("DELETE FROM similar_pairs WHERE a = ? AND b = ?", dels)
                 if upds:
@@ -490,6 +495,11 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
                         conn.executemany(_INSERT, keyed)
                     if bare:
                         conn.executemany(_INSERT_BARE, bare)
+                t_commit0 = time.monotonic()
+            t_commit1 = time.monotonic()
+            if timings is not None:
+                timings[0] += t_in - t_wait0
+                timings[1] += t_commit1 - t_commit0
         adds.clear(), dels.clear(), upds.clear()
         if on_batch is not None:
             on_batch(used)
