@@ -301,7 +301,7 @@ def _same_or_read(ctx, conn, row, path, at, base, disk, settings) -> bool:
     found: dict[str, bytes] = {}
     try:
         for m in stream_archive(path, Expected(row["size"], row["mtime_ns"]), control.checkpoint, at,
-                                skip=saver.position, found=found):
+                                skip=saver.position, found=found, defer=lambda sizes: unique_sizes(conn, sizes, row["id"])):
             saver.add(m)
             if saver.due():
                 _patiently(saver.save_partway, st, path)
@@ -508,6 +508,27 @@ def _save_hashes(conn: sqlite3.Connection, file_id: int, values: dict[str, bytes
     with db.Tx(conn):
         conn.executemany("INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, ?, ?)",
                          [(file_id, k, v) for k, v in values.items()])
+
+
+def unique_sizes(conn: sqlite3.Connection, sizes: set[int], archive_id: int) -> set[int]:
+    """The ``sizes`` no file in the index has (a zip's members of those sizes
+    are listed, not read: archives.may_defer). Counted from the size index
+    alone, 500 sizes a query. The archive's own members from an older read
+    (a re-read) are not counted, so a re-read lists what the first read did."""
+    todo = sorted(sizes)
+    held: dict[int, int] = {}
+    for i in range(0, len(todo), 500):
+        chunk = todo[i:i + 500]
+        held.update(conn.execute(
+            f"SELECT size, COUNT(*) FROM files WHERE state = 'present' AND size IN ({','.join('?' * len(chunk))}) "  # noqa: S608
+            "GROUP BY size", chunk).fetchall())  # SC5: placeholders only
+    if held:
+        # its own older rows, through the members-only index (one archive's members)
+        for size, n in conn.execute("SELECT size, COUNT(*) FROM files WHERE container_id = ? AND container_id != 0 "
+                                    "AND state = 'present' GROUP BY size", (archive_id,)):
+            if size in held:
+                held[size] -= n
+    return {s for s in sizes if held.get(s, 0) <= 0}
 
 
 def members_from_index(conn: sqlite3.Connection, top: int) -> list[Member]:
@@ -837,9 +858,12 @@ _LOOSE_SIMILAR = """EXISTS (SELECT 1 FROM similar_pairs sp JOIN files f4 ON f4.i
                                       WHERE rv.decision = 'not_dup'
                                         AND rv.key_a = MIN(x.value, y.value) AND rv.key_b = MAX(x.value, y.value)))"""
 
+# A member with no BLAKE3 and no error was listed, not read: no other file has
+# its size, so it is new (archives.may_defer).
 MEMBER_STATUS = f"""
     CASE
-      WHEN m.error IS NOT NULL OR hb.value IS NULL THEN 'unreadable'
+      WHEN m.error IS NOT NULL THEN 'unreadable'
+      WHEN hb.value IS NULL THEN 'new'
       WHEN {_LOOSE_HAS.format(kind='blake3', val='hb.value')} THEN 'exact'
       WHEN hi.value IS NOT NULL AND {_LOOSE_HAS.format(kind='img_exact', val='hi.value')} THEN 'image'
       WHEN hi.value IS NOT NULL AND {{similar}} THEN 'similar'
