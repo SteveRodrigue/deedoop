@@ -9,6 +9,7 @@ from ... import changes, db, plans, queries
 from ... import summaries as summaries_mod
 from ...categories import CATEGORIES
 from ..context import PLAN_LIMIT, AppContext, Page, _q, _q_params
+from ..security import safe_next
 
 
 def _plan_inputs(c, loc, dir, q, kind, year, camera, no_gps, no_date, dups):
@@ -136,7 +137,9 @@ def router(ctx: AppContext) -> APIRouter:
             res = plans.recheck(c, plan_id)
         finally:
             c.close()
-        return RedirectResponse(f"/plans/{plan_id}?checked={res['stale']}", status_code=303)
+        # Fixed local page; safe_next makes that plain to static analysis (SC7).
+        return RedirectResponse(safe_next(f"/plans/{int(plan_id)}?checked={int(res['stale'])}", "/plans"),
+                                status_code=303)
 
     @r.post("/plans/{plan_id}/delete")
     def plan_delete(plan_id: int):
@@ -169,17 +172,20 @@ def router(ctx: AppContext) -> APIRouter:
 
     @r.post("/plans/{plan_id}/apply")
     def plan_apply(request: Request, plan_id: int, confirm: str = Form("")):
+        # Fixed local page; safe_next makes that plain to static analysis (SC7).
+        page = safe_next(f"/plans/{int(plan_id)}", "/plans")
         if not confirm:
-            return RedirectResponse(f"/plans/{plan_id}?error=" + _q("Tick the box to confirm"), status_code=303)
+            return RedirectResponse(safe_next(f"{page}?error=" + _q("Tick the box to confirm"), "/plans"),
+                                    status_code=303)
         c = ctx.conn()
         try:
             aid = changes.create_move(c, ctx.cfg.mnt, plan_id)
             ctx.who(request, c, aid)
         except changes.ChangeError as e:
-            return RedirectResponse(f"/plans/{plan_id}?error=" + _q(str(e)), status_code=303)
+            return RedirectResponse(safe_next(f"{page}?error=" + _q(str(e)), "/plans"), status_code=303)
         finally:
             c.close()
         ctx.worker.wake()
-        return RedirectResponse(f"/changes/{aid}", status_code=303)
+        return RedirectResponse(safe_next(f"/changes/{int(aid)}", "/changes"), status_code=303)
 
     return r

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ... import av, db, media_similar, queries, review_sort, scanners, similar, totals
-from ..context import AppContext, _q, _with_msg, threshold_of
+from ..context import AppContext, _with_msg, threshold_of
 
 
 def router(ctx: AppContext) -> APIRouter:
@@ -100,7 +100,9 @@ def router(ctx: AppContext) -> APIRouter:
                 ok = similar.decide(c, a, b, decision)
         finally:
             c.close()
-        return RedirectResponse(f"/review?done={_q(decision) if ok else ''}", status_code=303)
+        # SC7: the redirect carries only a name from our own list, never the posted text.
+        done = next((d for d in similar.DECISIONS if d == decision), "") if ok else ""
+        return RedirectResponse(f"/review?done={done}", status_code=303)
 
     @r.post("/review/undo")
     def review_undo(a: int = Form(...), b: int = Form(...)):
