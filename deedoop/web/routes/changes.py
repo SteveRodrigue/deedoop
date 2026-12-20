@@ -24,17 +24,18 @@ def _undo_queued_msg(c, what: str) -> str:
 
 
 def _restore(ctx: AppContext, action_id: int, seqs: list[int]):
+    page = safe_next(f"/changes/{int(action_id)}", "/changes")
     c = ctx.conn()
     try:
         jid = changes.request_undo(c, ctx.cfg.mnt, action_id, seqs)
         n = len(json.loads(c.execute("SELECT params FROM jobs WHERE id = ?", (jid,)).fetchone()[0])["seqs"])
         msg = _undo_queued_msg(c, f"Restore of {n:,} file{'s' if n != 1 else ''}")
     except changes.ChangeError as e:
-        return RedirectResponse(_with_msg(f"/changes/{action_id}", str(e), "error"), status_code=303)
+        return RedirectResponse(_with_msg(page, str(e), "error"), status_code=303)
     finally:
         c.close()
     ctx.worker.wake()
-    return RedirectResponse(_with_msg(f"/changes/{action_id}", msg), status_code=303)
+    return RedirectResponse(_with_msg(page, msg), status_code=303)
 
 
 def router(ctx: AppContext) -> APIRouter:
@@ -137,19 +138,20 @@ def router(ctx: AppContext) -> APIRouter:
     @r.post("/changes/{action_id}/purge")
     def change_purge(request: Request, action_id: int, confirm: str = Form(""),
                      password: Annotated[str, Form(max_length=auth.MAX_PASSWORD)] = ""):
+        # Fixed local page; safe_next makes that plain to static analysis (SC7).
+        page = safe_next(f"/changes/{int(action_id)}", "/changes")
         if not confirm:
-            return RedirectResponse(_with_msg(f"/changes/{action_id}", "Tick the box to confirm", "error"),
-                                    status_code=303)
+            return RedirectResponse(_with_msg(page, "Tick the box to confirm", "error"), status_code=303)
         c = ctx.conn()
         try:
             if err := ctx.confirm(request, c, password):
-                return RedirectResponse(_with_msg(f"/changes/{action_id}", err, "error"), status_code=303)
+                return RedirectResponse(_with_msg(page, err, "error"), status_code=303)
             changes.request_purge(c, ctx.cfg.mnt, action_id)
         except changes.ChangeError as e:
-            return RedirectResponse(_with_msg(f"/changes/{action_id}", str(e), "error"), status_code=303)
+            return RedirectResponse(_with_msg(page, str(e), "error"), status_code=303)
         finally:
             c.close()
         ctx.worker.wake()
-        return RedirectResponse(_with_msg(f"/changes/{action_id}", "Emptying the quarantine"), status_code=303)
+        return RedirectResponse(_with_msg(page, "Emptying the quarantine"), status_code=303)
 
     return r
