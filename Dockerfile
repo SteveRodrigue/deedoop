@@ -36,6 +36,9 @@ COPY tests ./tests
 COPY Dockerfile ./
 COPY unraid ./unraid
 COPY docs/install-unraid.md ./docs/
+# The scan card's stage table links to this guide (tests/test_stage_table.py checks it and its pictures).
+COPY docs/scan-stages.md ./docs/
+COPY docs/images/scan-stages-dark.png docs/images/scan-slots.png ./docs/images/
 # The release script and its fragments (tests/test_release.py checks them).
 COPY scripts/release.py ./scripts/
 COPY changelog.d ./changelog.d
