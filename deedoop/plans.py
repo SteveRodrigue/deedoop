@@ -76,7 +76,8 @@ STATUS = {
     "skipped": "Skipped",
 }
 _TOKEN_RE = re.compile(r"\{([a-z_]+)\}")
-_BAD = re.compile(r'[\x00-\x1f/\\]')
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_BAD = re.compile(r"[\x00-\x1f\x7f/\\]")
 
 
 class RuleError(ValueError):
@@ -91,6 +92,8 @@ class Rule:
 
     def check(self, shares: set[str]) -> tuple[str, list[str]]:
         """The destination share and the template's parts after it."""
+        if _CTRL_RE.search(self.template):
+            raise RuleError("Control characters are not allowed in a rule")
         t = self.template.strip()
         for prefix in ("/mnt/user/", "/mnt/user0/"):
             if t.startswith(prefix):
@@ -105,6 +108,8 @@ class Rule:
             raise RuleError("Unbalanced braces in the file name part")
         if any(p in (".", "..") for p in parts):
             raise RuleError("“.” and “..” are not allowed in a rule")
+        if any("{folder}" in p and p != "{folder}" for p in parts):
+            raise RuleError("{folder} must be its own folder part in a rule")
         share = parts[0]
         if share != "{share}" and share not in shares:
             raise RuleError(f"There is no share called {share}. Shares: " + ", ".join(sorted(shares)))
@@ -129,9 +134,34 @@ class Item:
     extra: dict = field(default_factory=dict)
 
 
-def _clean(v: str) -> str:
+def _utf8_trunc(s: str, max_bytes: int) -> str:
+    """Truncate ``s`` so its UTF-8 encoding is at most ``max_bytes`` bytes."""
+    if max_bytes <= 0:
+        return ""
+    b = s.encode("utf-8")
+    if len(b) <= max_bytes:
+        return s
+    return b[:max_bytes].decode("utf-8", "ignore")
+
+
+def _clean(v: str, max_bytes: int = 120) -> str:
     v = _BAD.sub("_", str(v)).strip().strip(".")
-    return v[:120] or "_"
+    return _utf8_trunc(v, max_bytes).strip().strip(".") or "_"
+
+
+def _clean_filename(v: str, max_bytes: int = 255) -> str:
+    """Clean a filename segment, preserving its extension within ``max_bytes`` UTF-8 bytes."""
+    s = _BAD.sub("_", str(v)).strip()
+    stem, dot, ext = s.rpartition(".")
+    if not dot or not stem or not ext:
+        return _utf8_trunc(s.strip("."), max_bytes).strip().strip(".") or "_"
+    ext_part = "." + ext.strip(".")
+    ext_bytes = len(ext_part.encode("utf-8"))
+    if ext_bytes >= max_bytes:
+        return _utf8_trunc(s.strip("."), max_bytes).strip().strip(".") or "_"
+    stem_clean = stem.strip().strip(".")
+    stem_part = _utf8_trunc(stem_clean, max_bytes - ext_bytes).strip().strip(".") or "_"
+    return stem_part + ext_part
 
 
 def _date_of(r) -> tuple[dt.date | None, str]:
@@ -158,8 +188,11 @@ def render(parts: list[str], share: str, r, fallback: str) -> tuple[list[str] | 
         if fallback == "skip":
             return None, "no date taken"
         if fallback == "mtime":
-            d = dt.datetime.fromtimestamp(r["mtime_ns"] / 1e9).date()
-            note = "date from the file's modified time"
+            try:
+                d = dt.datetime.fromtimestamp(r["mtime_ns"] / 1e9).date()
+                note = "date from the file's modified time"
+            except (OverflowError, OSError, ValueError, TypeError):
+                return None, "invalid modified time"
     values = {
         "name": name, "stem": stem, "ext": ext.lower(),
         "year": f"{d.year:04d}" if d else "Undated",
@@ -180,21 +213,34 @@ def render(parts: list[str], share: str, r, fallback: str) -> tuple[list[str] | 
         if p == "{folder}":
             out.extend(_clean(x) for x in r["dir"].split("/") if x)  # keeps the subfolders
             continue
-        v = _TOKEN_RE.sub(lambda m: _clean(values[m.group(1)]) if values[m.group(1)] else "", p)
+        v = _TOKEN_RE.sub(
+            lambda m: (_clean_filename(values[m.group(1)]) if m.group(1) == "name" else _clean(values[m.group(1)]))
+            if values[m.group(1)] else "",
+            p,
+        )
         if v:
             out.append(v)
     if not out:
         return None, "the rule gives an empty path"
+    if any(s in (".", "..") or "/" in s or "\x00" in s for s in out):
+        return None, "the rule gives an invalid path"
+    if len(out[-1].encode("utf-8")) > 255:
+        out[-1] = _clean_filename(out[-1], 255)
     if d is None and needs_date:
         note = "no date taken"
     return out, note
 
 
 def _numbered(name: str, n: int) -> str:
+    suffix = f" ({n})"
     stem, dot, ext = name.rpartition(".")
     if not dot or not stem:
-        return f"{name} ({n})"
-    return f"{stem} ({n}).{ext}"
+        return _utf8_trunc(name, 255 - len(suffix)) + suffix
+    ext_part = "." + ext
+    budget = 255 - len(suffix) - len(ext_part.encode("utf-8"))
+    if budget < 1:
+        return _utf8_trunc(name, 255 - len(suffix)) + suffix
+    return (_utf8_trunc(stem, budget) or "_") + suffix + ext_part
 
 
 def preview(conn: sqlite3.Connection, mnt: Path, rows: list[sqlite3.Row], rule: Rule) -> list[Item]:
@@ -361,11 +407,11 @@ def recheck(conn: sqlite3.Connection, plan_id: int) -> dict:
            FROM plan_items pi LEFT JOIN files f ON f.id = pi.file_id WHERE pi.plan_id = ?""",
         (plan_id,),
     ).fetchall()
-    stale = [(r["file_id"],) for r in rows
+    stale = [(plan_id, r["file_id"]) for r in rows
              if r["state"] != "present" or (r["fsize"], r["fmtime"]) != (r["size"], r["mtime_ns"])]
     with db.Tx(conn):
         conn.execute("UPDATE plan_items SET stale = 0 WHERE plan_id = ?", (plan_id,))
-        conn.executemany(f"UPDATE plan_items SET stale = 1 WHERE plan_id = {int(plan_id)} AND file_id = ?", stale)
+        conn.executemany("UPDATE plan_items SET stale = 1 WHERE plan_id = ? AND file_id = ?", stale)
         conn.execute("UPDATE plans SET checked_at = ? WHERE id = ?", (time.time(), plan_id))
     return {"items": len(rows), "stale": len(stale)}
 

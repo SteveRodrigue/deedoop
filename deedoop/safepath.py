@@ -18,9 +18,11 @@ import ctypes
 import ctypes.util
 import errno
 import os
+import stat
 from contextlib import contextmanager
 
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
 
 
 class UnsafePath(OSError):
@@ -73,26 +75,29 @@ def rename_noclobber(src: str, dst: str) -> None:
     """Move ``src`` to ``dst`` without ever overwriting ``dst``."""
     with parent(src) as (sfd, sname), parent(dst) as (dfd, dname):
         try:
+            _rename_noreplace(sfd, sname, dfd, dname, dst)
+            return
+        except FileExistsError:
+            raise
+        except OSError as e:
+            if e.errno not in _FALLBACK_ERRNOS:
+                raise
+        # Older kernels or filesystems without RENAME_NOREPLACE: link() fails
+        # if dst exists, so it never overwrites; then unlink src (issue #72).
+        try:
             os.stat(dname, dir_fd=dfd, follow_symlinks=False)
             raise Exists(dst)
         except FileNotFoundError:
             pass
         try:
-            # link() fails if dst appeared meanwhile, so it never overwrites.
             os.link(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
         except FileExistsError:
             raise Exists(dst) from None
-        except OSError:
-            # A filesystem without hardlinks: a rename that the kernel refuses
-            # when dst exists. A plain rename would overwrite a file that
-            # appeared since the check above, so without one nothing moves
-            # (issue #72).
-            _rename_noreplace(sfd, sname, dfd, dname, dst)
-            return
         os.unlink(sname, dir_fd=sfd)
 
 
 _RENAME_NOREPLACE = 1
+_FALLBACK_ERRNOS = frozenset((errno.ENOSYS, errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)))
 _renameat2 = None
 
 
@@ -104,7 +109,7 @@ def _libc_renameat2():
             fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
             fn.restype = ctypes.c_int
             _renameat2 = fn
-        except (OSError, AttributeError):
+        except (OSError, AttributeError, TypeError):
             _renameat2 = False  # an older C library: no such call
     return _renameat2
 
@@ -117,7 +122,7 @@ def _rename_noreplace(sfd: int, sname: str, dfd: int, dname: str, dst: str) -> N
         e = ctypes.get_errno()
         if e == errno.EEXIST:
             raise Exists(dst)
-        if e in (errno.EINVAL, errno.ENOSYS):
+        if e in _FALLBACK_ERRNOS:
             raise OSError(e, "this filesystem cannot move a file without the risk of overwriting another")
         raise OSError(e, os.strerror(e))
 
@@ -156,6 +161,24 @@ def rmdir(path: str) -> None:
         os.rmdir(name, dir_fd=fd)
 
 
+def open_read(path: str):
+    """Open an existing regular file for reading without following any symlink."""
+    with parent(path) as (dfd, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC, dir_fd=dfd)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafePath(f"not a regular file or is a symbolic link: {path}") from None
+            raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UnsafePath(f"not a regular file: {path}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def open_new(path: str, mode: int = 0o600):
     """Open a new file for writing; fails if anything is already there.
 
@@ -163,6 +186,6 @@ def open_new(path: str, mode: int = 0o600):
     changes.py copies the original's mode with ``shutil.copystat``), so a
     half-written copy is never readable by others."""
     with parent(path) as (fd, name):
-        nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        nfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC,
                       mode, dir_fd=fd)
     return os.fdopen(nfd, "wb")

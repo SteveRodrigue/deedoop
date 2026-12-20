@@ -40,6 +40,8 @@ PUBLIC_PATHS = frozenset({"/login", "/first-run", "/healthz", "/favicon.ico"})
 PUBLIC_PREFIXES = ("/static/",)
 # Non-GET routes that work signed out (they create the session).
 SIGNIN_PATHS = frozenset({"/login", "/first-run"})
+# Background polls must not extend SESSION_IDLE or write last_seen on every tick.
+PASSIVE_POLL_PATHS = frozenset({"/partials/resources", "/partials/jobbar", "/partials/status", "/partials/counts-status"})
 MAX_BODY = 1 << 20  # forms here are small; nothing uploads files
 
 _LOCAL_PATH = re.compile(r"^/(?:[A-Za-z0-9_.~%?-][^\\]*)?$")
@@ -85,31 +87,76 @@ class Network:
         peer = request.client.host if request.client else ""
         if not self.trusted(peer):
             return peer
-        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        hops = [
+            h.strip()
+            for hdr in request.headers.getlist("x-forwarded-for")
+            for h in hdr.split(",")
+            if h.strip()
+        ]
         for h in reversed(hops):  # the rightmost address our proxies did not add
-            if not self.trusted(h):
-                return h[:64]
+            try:
+                addr = ipaddress.ip_address(h)
+            except ValueError:
+                return peer
+            if not self.trusted(str(addr)):
+                return str(addr)
         return peer
 
     def is_https(self, request: Request) -> bool:
         if request.url.scheme == "https":
             return True
         peer = request.client.host if request.client else ""
-        return self.trusted(peer) and request.headers.get("x-forwarded-proto", "").lower() == "https"
+        if not self.trusted(peer):
+            return False
+        protos = [
+            p.strip().lower()
+            for hdr in request.headers.getlist("x-forwarded-proto")
+            for p in hdr.split(",")
+            if p.strip()
+        ]
+        return bool(protos) and protos[-1] == "https"
 
 
 # -- the guard -------------------------------------------------------------------
 
 
-def _same_origin(request: Request) -> bool:
+def _host_name(host: str) -> str:
+    """Extract the lowercased hostname or IP from a Host header (with optional :port)."""
+    h = host.strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        if end == -1:
+            return ""
+        rest = h[end + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return ""
+        return h[1:end]
+    if h.count(":") == 1:
+        name, port = h.split(":", 1)
+        return name if port.isdigit() else ""
+    if ":" in h:
+        return ""
+    return h
+
+
+def _same_origin(request: Request, proxy: Network | None = None) -> bool:
     """When the browser says where a request came from, it must be here."""
-    host = request.headers.get("host", "")
+    host = request.headers.get("host", "").lower()
+    expected_scheme = "https" if (proxy.is_https(request) if proxy is not None else request.url.scheme == "https") else "http"
     origin = request.headers.get("origin")
     if origin is not None:
-        return origin != "null" and urlsplit(origin).netloc == host
+        if origin == "null" or not host:
+            return False
+        parsed = urlsplit(origin)
+        return parsed.scheme.lower() == expected_scheme and parsed.netloc.lower() == host
     referer = request.headers.get("referer")
     if referer is not None:
-        return urlsplit(referer).netloc == host
+        if not host:
+            return False
+        parsed = urlsplit(referer)
+        return parsed.scheme.lower() == expected_scheme and parsed.netloc.lower() == host
     return True  # no header (old browsers, curl): the CSRF token still applies
 
 
@@ -132,6 +179,15 @@ def _to_login(request: Request) -> HTTPException:
 
 LOG_SIGNED_OUT = 20    # security log lines from one signed-out address ...
 LOG_WINDOW = 600.0     # ... in this many seconds
+
+
+def _is_passive_poll(request: Request) -> bool:
+    if request.method not in SAFE_METHODS:
+        return False
+    path = request.url.path
+    if path in PASSIVE_POLL_PATHS:
+        return True
+    return path == "/log" and request.query_params.get("partial", "").lower() in ("1", "true", "on", "yes")
 
 
 class Guard:
@@ -181,17 +237,17 @@ class Guard:
         """Session, host and origin checks. True when the request still needs its CSRF token checked."""
         conn = self.connect()
         try:
-            sess = auth.load_session(conn, request.cookies.get(auth.COOKIE))
+            sess = auth.load_session(conn, request.cookies.get(auth.COOKIE), touch=not _is_passive_poll(request))
             settings = db.get_settings(conn)
             request.state.session = sess
             request.state.public_view = bool(settings["public_view"])
             request.state.client_ip = ip = self.network.client_ip(request)
             path = request.url.path
 
-            hosts = [h.lower() for h in settings["allowed_hosts"]]
+            hosts = [h.lower().strip("[]") for h in settings["allowed_hosts"] if h.strip()]
             if hosts and path != "/healthz":
-                host = request.headers.get("host", "").rsplit(":", 1)[0].strip("[]").lower()
-                if host not in hosts:
+                host = _host_name(request.headers.get("host", ""))
+                if not host or host not in hosts:
                     raise HTTPException(400, "Unknown host name. Add it under Setup > Access.")
 
             if request.method in SAFE_METHODS:
@@ -199,7 +255,7 @@ class Guard:
                     raise _to_login(request)
                 return False
 
-            if not _same_origin(request):
+            if not _same_origin(request, self.network):
                 if sess is not None or self._note_signed_out(ip):
                     auth.event(conn, "csrf", sess.username if sess else "", ip, f"{request.method} {path}: other origin")
                 raise HTTPException(403, "This form came from another site, so deedoop refused it.")

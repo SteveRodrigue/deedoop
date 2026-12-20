@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import os
+import tempfile
 from pathlib import Path
 
 import blake3
@@ -232,9 +233,19 @@ def make_thumbnail(src: str, dest: Path, size: int = 320) -> Path:
             if im.mode not in ("RGB", "L"):
                 im = im.convert("RGB")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(".tmp")
-            im.save(tmp, "JPEG", quality=80, optimize=True)
-            tmp.replace(dest)
+            fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+            try:
+                try:
+                    tf = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with tf:
+                    im.save(tf, "JPEG", quality=80, optimize=True)
+                Path(tmp).replace(dest)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
             return dest
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as e:
         raise NotAnImage(str(e)) from e

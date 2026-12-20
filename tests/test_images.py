@@ -196,3 +196,35 @@ def test_metadata_refreshes_when_file_changes(unraid, conn):
     os.utime(p, (time.time() + 10, time.time() + 10))
     scan(unraid)
     assert conn.execute("SELECT taken_at FROM media").fetchone()[0] == "2001-02-03 04:05:06"
+
+
+def test_make_thumbnail_uses_unique_temp_files(tmp_path, monkeypatch):
+    import tempfile
+
+    from deedoop.imaging import make_thumbnail
+
+    src = tmp_path / "photo.jpg"
+    src.write_bytes(jpeg(photo(14)))
+    dest = tmp_path / "thumbs" / "123-1-1.jpg"
+    seen: list[tuple[str | None, str | None]] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        seen.append((kwargs.get("prefix"), kwargs.get("suffix")))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", spy_mkstemp)
+    assert make_thumbnail(str(src), dest) == dest
+    assert dest.exists() and dest.read_bytes().startswith(b"\xff\xd8")
+    assert seen == [(f".{dest.name}.", ".tmp")]
+    assert [p.name for p in dest.parent.iterdir()] == [dest.name]
+
+    # Failure during replace cleans up the temp file
+    from pathlib import Path
+
+    dest2 = tmp_path / "thumbs" / "124-1-1.jpg"
+    monkeypatch.setattr(Path, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(NotAnImage, match="disk full"):
+        make_thumbnail(str(src), dest2)
+    assert not dest2.exists()
+    assert [p.name for p in dest.parent.iterdir()] == [dest.name]
