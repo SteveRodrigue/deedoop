@@ -57,7 +57,9 @@ def test_the_search_finds_exactly_what_the_whole_index_pass_found(tmp_path, seed
     c = _index(tmp_path / "i.db", seed)
     old = c.execute(_OLD.format(on_disk="AND live.disk = :disk" if disk else ""),
                     {"min": 100, "disk": disk}).fetchall()
-    new = engine._candidates(c, "hash_full", 100, disk=disk)
+    # members listed but not read (no BLAKE3 here) come on top, read from their
+    # zip (engine._with_waiting_members, tests/test_archive_unique_sizes.py)
+    new = [r for r in engine._candidates(c, "hash_full", 100, disk=disk) if not r["container_id"]]
     assert old or (disk == "disk3" and seed % 2 == 0), "the case needs files to find"  # disk3 off: none
     assert sorted(map(dict, new), key=lambda r: r["id"]) == sorted(map(dict, old), key=lambda r: r["id"])
     order = [(r["disk"], r["dev"], r["inode"]) for r in new]

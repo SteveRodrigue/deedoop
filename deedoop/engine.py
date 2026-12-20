@@ -37,6 +37,7 @@ import sqlite3
 import threading
 import time
 import warnings
+import zipfile
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -53,11 +54,13 @@ from .archive_index import (
     pair_sidecars,
     refresh_coverage,
 )
+from .archives import hash_members
 from .categories import group_category
 from .control import Control, JobProblem, Status, Stopped, fmt_bytes, fmt_seconds, phase_name
 from .discovery import natural_key, sync_share_roots
 from .hashing import SMALL, Expected, FileChanged, full_hash, partial_hash
 from .imaging import IMAGE_HASH_EXTS, MAX_IMAGE_BYTES, NotAnImage, read_and_hash_image, read_image_bytes
+from .limits import ArchiveTooLarge
 from .metadata import METADATA_EXTS, Reader, exiftool_available
 from .scanner import BATCH_ROWS, Excluder, walk_root
 from .similar import DEFAULT_THRESHOLD, MAX_DISTANCE, rebuild_pairs, rebuild_similar_groups, similar_hashes
@@ -819,7 +822,7 @@ def _candidates(conn: sqlite3.Connection, phase: str, min_size: int, disk: str |
             ORDER BY live.disk, live.dev, live.inode
         """
         rows = conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
-        return _with_member_twins(conn, rows, min_size, disk)
+        return _with_waiting_members(conn, _with_member_twins(conn, rows, min_size, disk), disk)
     return conn.execute(sql, {"min": min_size, "disk": disk}).fetchall()  # SC5: placeholders only
 
 
@@ -906,6 +909,86 @@ def _with_member_twins(conn: sqlite3.Connection, rows: list, min_size: int, disk
     have = {r["id"] for r in rows}
     out = list(rows) + [r for r in extra if r["id"] not in have]
     out.sort(key=lambda r: (r["disk"], r["dev"], r["inode"]))
+    return out
+
+
+# A member listed but not read (archives.may_defer) is read once another file
+# has its size. In a rescan only the sizes of the touched files can have
+# become shared; a size held by more than this many files was shared before
+# (its members were read then), so it is not looked through.
+WAITING_SIZE_FILES = 64
+
+
+def _with_waiting_members(conn: sqlite3.Connection, rows: list, disk: str | None) -> list:
+    """Add the archive members that were listed without being read (no other
+    file had their size) and now share their size with another file: the
+    full-hash step reads them from their zip (``a_*``: the zip's own row)."""
+    on_disk = "AND r.disk = :disk" if disk is not None else ""
+    if getattr(conn, "since", None) is not None:
+        # the touched files' sizes, each looked up in the size index (at most
+        # WAITING_SIZE_FILES + 1 entries a size), then those sizes' members
+        pick = f"""
+            sizes AS MATERIALIZED (SELECT DISTINCT t.size FROM files t
+                                   WHERE t.id IN ({dirty.TOUCHED_IDS}) AND t.state = 'present' AND t.size > 0),
+            few AS MATERIALIZED (SELECT size FROM sizes WHERE (SELECT COUNT(*) FROM (
+                                     SELECT 1 FROM files o WHERE o.size = sizes.size AND o.state = 'present'
+                                     LIMIT {WAITING_SIZE_FILES + 1})) BETWEEN 2 AND {WAITING_SIZE_FILES}),
+            pick AS MATERIALIZED (SELECT m.id FROM few CROSS JOIN files m ON m.size = few.size
+                                  WHERE m.state = 'present' AND m.container_id != 0 AND m.error IS NULL)"""
+        where = "m.id IN pick"
+    else:
+        # every shared size, from the size index alone; then one pass over the
+        # files table in id order (not a seek per file of a shared size)
+        pick = """
+            sizes AS MATERIALIZED (SELECT size FROM files WHERE state = 'present' AND size > 0
+                                   GROUP BY size HAVING COUNT(*) > 1)"""
+        where = "m.container_id != 0 AND m.state = 'present' AND m.error IS NULL AND m.size IN sizes"
+    whole = "" if getattr(conn, "since", None) is not None else " NOT INDEXED"
+    sql = f"""
+        WITH {pick}
+        SELECT m.id, m.size, a.dev, a.inode, m.mtime_ns, m.dir, m.name, m.container_id, 'm' || m.id AS phys,
+               r.disk, r.path AS root_path, a.root_id AS a_root, a.dir AS a_dir, a.name AS a_name,
+               a.size AS a_size, a.mtime_ns AS a_mtime
+        FROM files m{whole} JOIN files a ON a.id = m.container_id JOIN roots r ON r.id = a.root_id
+        WHERE {where} AND a.container_id = 0 AND a.state = 'present' AND r.enabled = 1 {on_disk}
+          AND NOT EXISTS (SELECT 1 FROM hashes b WHERE b.file_id = m.id AND b.kind = 'blake3')"""
+    waiting = conn.execute(sql, {"disk": disk}).fetchall()  # SC5: placeholders only
+    if not waiting:
+        return rows
+    out = list(rows) + waiting
+    out.sort(key=lambda r: (r["disk"], r["dev"], r["inode"], r["id"]))
+    return out
+
+
+def _inner_path(row) -> str:
+    return f"{row['dir']}/{row['name']}" if row["dir"] else row["name"]
+
+
+def _same_in_twins(conn: sqlite3.Connection, row) -> list[int]:
+    """The same member, still unread, in zips with the same bytes as ``row``'s
+    (archive_index.copy_twin copied it from there): read once, its hash goes to
+    each. Same bytes as find_same knows them: same size and BLAKE3, or same
+    size, quick hash and zip signature."""
+    twins = [r[0] for r in conn.execute(
+        """SELECT t.id FROM files t
+           WHERE t.size = ? AND t.state = 'present' AND t.container_id = 0 AND t.id != ?
+             AND (EXISTS (SELECT 1 FROM hashes x JOIN hashes y ON y.file_id = t.id AND y.kind = x.kind
+                          AND y.value = x.value WHERE x.file_id = ? AND x.kind = 'blake3')
+                  OR (EXISTS (SELECT 1 FROM hashes x JOIN hashes y ON y.file_id = t.id AND y.kind = x.kind
+                              AND y.value = x.value WHERE x.file_id = ? AND x.kind = 'zip_sig')
+                      AND EXISTS (SELECT 1 FROM hashes x JOIN hashes y ON y.file_id = t.id AND y.kind = x.kind
+                                  AND y.value = x.value WHERE x.file_id = ? AND x.kind = 'partial')))""",
+        (row["a_size"], row["container_id"], *(row["container_id"],) * 3))]
+    out = []
+    for t in twins:
+        hit = conn.execute(
+            """SELECT m.id FROM files t JOIN files m ON m.root_id = t.root_id AND m.dir = ? AND m.name = ?
+                                                     AND m.container_id = t.id
+               WHERE t.id = ? AND m.size = ? AND m.error IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM hashes b WHERE b.file_id = m.id AND b.kind = 'blake3')""",
+            (row["dir"], row["name"], t, row["size"])).fetchone()
+        if hit:
+            out.append(hit[0])
     return out
 
 
@@ -1031,6 +1114,52 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
 
     st.disk(disk, state={"hash_partial": "hashing", "hash_image": "reading photos",
                          "hash_similar": "reading photos"}.get(phase, "reading"))
+    # archive members listed but not read until now (_with_waiting_members)
+    waiting = [r for r in rows if r["container_id"]] if phase == "hash_full" else []
+    if waiting:
+        rows = [r for r in rows if not r["container_id"]]
+
+    def read_waiting() -> None:
+        done: set[int] = set()
+        for _aid, group in itertools.groupby(waiting, key=lambda r: r["container_id"]):
+            todo = []
+            for r in group:
+                if r["id"] in done:
+                    st.add(disk, "done_files", 1)  # read with its twin already
+                else:
+                    todo.append(r)
+            if not todo:
+                continue
+            control.checkpoint()
+            a = todo[0]
+            path = os.path.join(a["root_path"], a["a_dir"], a["a_name"])
+            st.disk(disk, current=path)
+            try:
+                got = hash_members(path, Expected(a["a_size"], a["a_mtime"]),
+                                   {_inner_path(r): r["size"] for r in todo}, control.checkpoint,
+                                   on_bytes=lambda n: st.add(disk, "done_bytes", n))
+            except FileChanged:
+                st.log("warn", f"{path}: changed since it was indexed; the next scan reads it again")
+                continue
+            except (OSError, zipfile.BadZipFile, ArchiveTooLarge, ValueError) as e:
+                st.log("warn", f"{path}: cannot read the files inside that now share a size with another file "
+                               f"({type(e).__name__}: {e})")
+                continue
+            for r in todo:
+                value = got[_inner_path(r)]
+                if isinstance(value, bytes):
+                    pending.append((r["id"], "blake3", value))
+                    for twin in _same_in_twins(conn, r):
+                        if twin not in done:
+                            pending.append((twin, "blake3", value))
+                            done.add(twin)
+                else:
+                    errors.append((value, r["id"]))
+                    st.log("warn", f"{path}: {_inner_path(r)}: {value}")
+                done.add(r["id"])
+                st.add(disk, "done_files", 1)
+            maybe_flush()
+
     try:
         for row in rows:
             control.checkpoint()
@@ -1094,6 +1223,7 @@ def _hash_disk(ctx: ScanContext, disk: str, phase: str, rows: list[sqlite3.Row],
             last_phys, last_values = phys, values
             st.add(disk, "done_files", 1)
             maybe_flush()
+        read_waiting()
         flush()
         if phase == "hash_full":
             _note_twins_checked(conn, disk)  # read to the end: later scans look only from what they touched

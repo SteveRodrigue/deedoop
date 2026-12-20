@@ -298,6 +298,13 @@ Folded under "Other folders of archives to open" you can list folders, such as o
 
 **Archives are read in place: nothing is extracted to disk.** Each file inside is hashed like a loose file, so it joins the duplicate report, and an archive inside an archive is opened one level deep.
 
+**A zip's files are unzipped only when they can be a copy.** A zip lists every file it holds with its size at the end of the file. A file whose size no other file has (not on disk, not in another archive, not twice in the same zip) can't be a copy of anything yet. So it is listed in the index and counted as "not on disk yet", but it is not unzipped or hashed. Once a file of that size turns up anywhere, the next scan's full-hash step reads just that file from the zip, and it is compared like any other.
+
+- Photos, JSON files and archives inside an archive are always read. A recompressed or re-tagged photo has another size, and the JSON gives photos their dates.
+- A zip that holds the same path twice is read whole.
+- Tar and 7z files are still read whole: they have no table of contents to read first.
+- A file that is listed but not read never counts as a copy, so it can never make an archive removable.
+
 **Each archive is read as few times as possible:**
 
 - It is opened once per scan, even when several of these rules pick it, and not again until its size, date or inode changes. When an archive is opened again for another reason, the scan log says why.

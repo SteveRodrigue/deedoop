@@ -458,11 +458,12 @@ def test_a_gone_archive_with_nothing_to_compare_is_read_again(unraid, conn, monk
 
 
 def test_same_size_other_bytes_is_not_a_move(unraid, conn, monkeypatch):
-    one = write(unraid.mnt / "disk1/Photos/one.zip", make_zip({"x.txt": b"aaaa"}))
+    # photos are read even when no other file has their size (archives.may_defer)
+    one = write(unraid.mnt / "disk1/Photos/one.zip", make_zip({"x.jpg": b"aaaa"}))
     db.set_settings(conn, SETTINGS)
     scan(unraid)
     one.unlink()
-    write(unraid.mnt / "disk2/Photos/one.zip", make_zip({"x.txt": b"bbbb"}))
+    write(unraid.mnt / "disk2/Photos/one.zip", make_zip({"x.jpg": b"bbbb"}))
     opened = _opens(monkeypatch)
     scan(unraid)
     assert [n for n, _ in opened] == ["one.zip"]

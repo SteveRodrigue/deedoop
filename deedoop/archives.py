@@ -101,6 +101,7 @@ class Member:
     children: list[Member] = field(default_factory=list)
     nested_kind: str | None = None
     odd_name: bool = False  # the name in the archive was not valid UTF-8; ``path`` is names.readable()
+    deferred: bool = False  # listed, not read: no other file has its size (may_defer)
 
     @classmethod
     def named(cls, raw: str, size: int, mtime_ns: int) -> Member:
@@ -139,6 +140,43 @@ def _keep_limit(name: str, size: int, depth: int) -> int:
     if ext == "json" and size <= JSON_LIMIT:
         return JSON_LIMIT
     return 0
+
+
+def may_defer(name: str, size: int) -> bool:
+    """A member that can wait until another file has its size: not a photo (a
+    recompressed or re-tagged copy has another size, so photos are always
+    read), not Takeout JSON, not an archive to open, not empty."""
+    ext = ext_of(name)
+    return size > 0 and ext not in IMAGE_HASH_EXTS and ext != "json" and not archive_kind(name)
+
+
+# Given the sizes of the members that may wait, the ones no file in the index
+# has (archive_index.unique_sizes). Read from the zip's table of contents
+# before anything is decompressed.
+Defer = Callable[[set[int]], set[int]]
+
+
+def _deferred_zip(infos: list, defer: Defer | None) -> set[int]:
+    """Which members of a zip (by place in ``infos``) are listed without being
+    read: their size is not shared, inside the zip or in the index. A zip with
+    a path twice or an odd name is read whole: a later read finds a member by
+    its name."""
+    if defer is None:
+        return set()
+    names: dict[str, int] = {}
+    sizes: dict[int, int] = {}
+    for info in infos:
+        name = info.filename.lstrip("/")
+        names[name] = names.get(name, 0) + 1
+        sizes[info.file_size] = sizes.get(info.file_size, 0) + 1
+    if any(n > 1 for n in names.values()):
+        return set()
+    maybe = {i for i, info in enumerate(infos)
+             if sizes[info.file_size] == 1 and is_clean(info.filename) and may_defer(info.filename, info.file_size)}
+    if not maybe:
+        return set()
+    lone = defer({infos[i].file_size for i in maybe})
+    return {i for i in maybe if infos[i].file_size in lone}
 
 
 def _finish(m: Member, sink: Sink, depth: int, checkpoint, budget: Budget | None = None) -> Member:
@@ -193,14 +231,13 @@ def _pump(src, sink: Sink, checkpoint, budget: Budget | None) -> None:
 # -- readers -----------------------------------------------------------------
 
 
-def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
+def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip: int = 0,
+              defer: Defer | None = None) -> Iterator[Member]:
     with zipfile.ZipFile(fileobj) as zf:
-        n = 0
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            n += 1
-            if n <= skip:  # saved by an earlier read: nothing to decompress
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        wait = _deferred_zip(infos, defer if depth == 0 else None)
+        for n, info in enumerate(infos):
+            if n < skip:  # saved by an earlier read: nothing to decompress
                 continue
             try:
                 ts = calendar.timegm((*info.date_time, 0, 0, 0))
@@ -209,6 +246,14 @@ def _iter_zip(fileobj, depth: int, checkpoint, budget: Budget | None = None, ski
             if budget:
                 budget.member()
             m = Member.named(info.filename.lstrip("/"), info.file_size, ts * 1_000_000_000)
+            if n in wait:
+                # Its size is its own: it cannot be a copy of anything yet. Listed
+                # now, read by the full-hash step once a file of that size turns up
+                # (engine._deferred_members). Its size is the table of contents'
+                # claim (SC4): a member that waits is never counted as a copy.
+                m.deferred = True
+                yield m
+                continue
             sink = Sink(_keep_limit(m.name, info.file_size, depth))
             try:
                 with zf.open(info) as f:
@@ -349,12 +394,13 @@ def _strip_dot_slash(name: str) -> str:
 
 
 def iter_members(fileobj, kind: str, depth: int = 0, checkpoint: Callable | None = None,
-                 budget: Budget | None = None, skip: int = 0) -> Iterator[Member]:
+                 budget: Budget | None = None, skip: int = 0, defer: Defer | None = None) -> Iterator[Member]:
     """The files inside, in archive order. ``skip`` leaves out the first ones
     (an earlier read saved them): a zip does not decompress them at all, a tar
-    streams past them without hashing."""
+    streams past them without hashing. ``defer``: a zip's members whose size
+    nothing else has are listed without being read (may_defer)."""
     if kind == "zip":
-        yield from _iter_zip(fileobj, depth, checkpoint, budget, skip)
+        yield from _iter_zip(fileobj, depth, checkpoint, budget, skip, defer)
     elif kind == "tar":
         yield from _iter_tar(fileobj, depth, checkpoint, budget, skip)
     elif kind == "7z":
@@ -455,7 +501,7 @@ def zip_signature_of(path: str, exp: Expected) -> bytes:
 
 def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
                    on_position: Callable[[int], None] | None = None, skip: int = 0,
-                   found: dict | None = None) -> Iterator[Member]:
+                   found: dict | None = None, defer: Defer | None = None) -> Iterator[Member]:
     """Each top-level member of the archive at ``path`` (read-only), as soon as
     it is read, after the first ``skip``. ``on_position(bytes)`` hears how far
     into the file the reading is, for the progress of a big archive. Raises
@@ -479,7 +525,7 @@ def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
                 if checkpoint:
                     checkpoint()
                 on_position(src.tell())
-        yield from iter_members(src, kind, 0, step, Budget(st.st_size), skip)
+        yield from iter_members(src, kind, 0, step, Budget(st.st_size), skip, defer)
         if found is not None:
             if isinstance(src, _HashingReader):
                 src.rest()  # the padding after the last file
@@ -497,6 +543,52 @@ def read_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
                  on_position: Callable[[int], None] | None = None) -> list[Member]:
     """Every member of the archive at ``path`` at once (see stream_archive)."""
     return list(stream_archive(path, exp, checkpoint, on_position))
+
+
+def hash_members(path: str, exp: Expected, wanted: dict[str, int], checkpoint: Callable | None = None,
+                 on_bytes: Callable[[int], None] | None = None) -> dict[str, bytes | str]:
+    """The BLAKE3 of some top-level members of a zip, by path: those listed
+    without being read (Member.deferred) once a file of their size turned up.
+    Each value is the digest, or why it could not be read. Only these members
+    are decompressed, within the archive's budget (SC4); the zip is paced by
+    what is read from disk (PacedFile). Raises FileChanged if the zip is not
+    the one indexed."""
+    if archive_kind(os.path.basename(path)) != "zip":
+        raise ValueError(f"not a zip: {path}")
+    out: dict[str, bytes | str] = {}
+    fd = _open(path)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns or not stat.S_ISREG(st.st_mode):
+            raise FileChanged()
+        pace.spend(0, files=1)
+        budget = Budget(st.st_size)
+        with zipfile.ZipFile(PacedFile(f)) as zf:
+            for info in zf.infolist():
+                name = info.filename.lstrip("/")
+                if info.is_dir() or name not in wanted or name in out:
+                    continue
+                budget.member()
+                sink = Sink(0)
+                try:
+                    with zf.open(info) as fp:
+                        _pump(fp, sink, checkpoint, budget)
+                except (RuntimeError, zipfile.BadZipFile, NotImplementedError, OSError, EOFError, ValueError) as e:
+                    out[name] = _why(e)
+                    continue
+                if sink.n != wanted[name]:
+                    out[name] = f"holds {sink.n:,} bytes, not the {wanted[name]:,} its table of contents says"
+                    continue
+                out[name] = sink.b3.digest()
+                if on_bytes:
+                    on_bytes(sink.n)
+        st = os.fstat(f.fileno())
+        if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
+            raise FileChanged()
+        _drop_cache(f.fileno())
+    for name in wanted.keys() - out.keys():
+        out[name] = "no longer inside the archive"
+    return out
 
 
 def zip_repeated_names(path: str) -> int:
