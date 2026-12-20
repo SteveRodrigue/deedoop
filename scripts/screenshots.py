@@ -312,7 +312,7 @@ def busy_scan(client, mnt: Path) -> None:
     deadline = time.time() + 120
     while time.time() < deadline:
         s = client.get("/partials/jobbar").text
-        if "Phase" in s and "%" in s:
+        if "working" in s and "%" in s:
             time.sleep(3)  # let the rate and ETA settle
             return
         time.sleep(0.5)
@@ -370,7 +370,7 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
             return ctx, ctx.new_page()
 
         def snap(name: str, url: str, theme: str, viewport=DESKTOP, scale=1, mobile=False, scroll_to="",
-                 click="", clip=None):
+                 click="", clip=None, focus=""):
             ctx, pg = page(theme, viewport, scale, mobile)
             pg.goto(BASE + url)
             pg.wait_for_load_state("networkidle")
@@ -381,6 +381,8 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
                     " const top = h && getComputedStyle(h).position === 'sticky' ? h.offsetHeight : 0;"
                     " window.scrollTo(0, e.getBoundingClientRect().top + window.scrollY - top - 12); }")
                 pg.wait_for_load_state("networkidle")
+            if focus:  # keyboard focus opens a stage's explanation, as a hover or a tap does
+                pg.locator(focus).focus()
             pg.evaluate("document.fonts.ready")
             pg.screenshot(path=str(out / name), clip=clip)
             ctx.close()
@@ -392,10 +394,14 @@ def shoot(client, out: Path, work: Path, extra: bool = False) -> None:
         snap("similar-light.png", "/duplicates?method=similar", "light")
         snap("phone-dark.png", "/duplicates?method=similar", "dark", PHONE, scale=2, mobile=True,
              scroll_to="details.group")
-        if extra:  # the per-disk progress table of the running scan, fixed columns
-            snap("disks-table-light.png", "/", "light", scroll_to="table.disks")
-            snap("disks-table-dark.png", "/", "dark", scroll_to="table.disks")
-            snap("disks-table-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="table.disks")
+        # docs/scan-stages.md: the scan card's stage table, one stage's explanation open
+        snap("scan-stages-dark.png", "/", "dark", scroll_to="#status", focus="table.stages .stage-name >> nth=1")
+        if extra:  # the scan card's stage table and the table of the disks at work
+            snap("stages-light.png", "/", "light", scroll_to="#status")
+            snap("stages-dark.png", "/", "dark", scroll_to="#status")
+            snap("stages-phone.png", "/", "light", PHONE, scale=2, mobile=True, scroll_to="table.stages")
+            snap("stages-tip-phone.png", "/", "dark", PHONE, scale=2, mobile=True, scroll_to="table.stages",
+                 focus="table.stages .stage-name >> nth=0")
             # A locked Remove button names the running job and links to its log.
             snap("job-wait-light.png", "/archives/remove", "light", scroll_to="#job-wait")
             snap("job-wait-dark.png", "/archives/remove", "dark", scroll_to="#job-wait")

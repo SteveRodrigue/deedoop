@@ -238,6 +238,14 @@ class Status:
                 f" ({fmt_seconds(aside)} of it waiting for other programs to leave the disk)" if aside >= 60 else ""))
             return took
 
+    def disk_empty(self, name: str, phase: str) -> None:
+        """The disk had nothing for this phase (no archives, no photos): the
+        stage table shows it as such, not as waiting."""
+        with self._lock:
+            d = self._data.setdefault("disks", {}).setdefault(name, {})
+            if phase not in d.setdefault("empty", []):
+                d["empty"].append(phase)
+
     def add(self, name: str, key: str, n: int) -> None:
         with self._lock:
             d = self._data.setdefault("disks", {}).setdefault(name, {})
@@ -406,6 +414,127 @@ def phase_name(phase: str) -> str:
     return PHASE_NAMES.get(phase, phase.replace("_", " ").capitalize())
 
 
+# The scan card's stage table: a short column title and what the stage does
+# (shown when the title is hovered or tapped).
+STAGES = {
+    "walk": ("Walk", "Lists every file and folder on the disk, and notes what is new, changed or gone since the "
+                     "last scan."),
+    "hash_image": ("Photos", "Reads each photo and hashes only the picture, so copies that differ only in their "
+                             "EXIF tags still match."),
+    "hash_similar": ("Photo prints", "Makes a small visual fingerprint of each photo, to find resized or "
+                                     "recompressed copies."),
+    "probe": ("Media info", "Reads video and audio headers (length, codecs, streams) with ffprobe. Nothing is "
+                            "decoded."),
+    "archives": ("Archives", "Looks inside zip, tar and 7z files and hashes each file in them, without extracting "
+                             "anything."),
+    "sidecars": ("Takeout JSON", "Reads Google Takeout's .json files and pairs them with their photos."),
+    "metadata": ("Metadata", "Reads dates, cameras and tags with ExifTool, for Organize and the file pages."),
+    "hash_partial": ("Quick hash", "Hashes a few blocks of each file that has the same size as a file on any disk. "
+                                   "It compares across disks, so a disk can get a short catch-up when another "
+                                   "disk adds files."),
+    "hash_full": ("Full hash", "Reads whole files whose quick hash matched another file, to prove they are exact "
+                               "copies. It compares across disks."),
+    "hash_stream": ("Streams", "Hashes the audio and video streams, so the same recording with other tags "
+                               "matches. It compares across disks."),
+    "fp_video": ("Video prints", "Makes a 12-frame fingerprint of each video, to find re-encoded copies."),
+    "fp_audio": ("Song prints", "Makes an audio fingerprint of each song, to find re-encoded copies and other "
+                                "versions."),
+    "group": ("Group", "Builds the duplicate groups and similar pairs from every disk. It starts once every disk "
+                       "has finished every stage before it."),
+}
+# Where Setup turns a stage on or off; the others always run (they are how exact copies are found).
+STAGE_SETUP = {
+    "hash_image": ("scanner-photo", "the Photos scanner"),
+    "hash_similar": ("scanner-photo", "similar photos, on the Photos scanner"),
+    "probe": ("scanners", "the Videos and Music scanners"),
+    "hash_stream": ("scanners", "the Videos and Music scanners"),
+    "archives": ("scanner-archive", "the archive scanner"),
+    "sidecars": ("scanner-archive", "the archive scanner"),
+    "metadata": ("metadata-switch", "Read dates, cameras and GPS"),
+    "fp_video": ("similar-media", "Re-encoded songs and videos"),
+    "fp_audio": ("similar-media", "Re-encoded songs and videos"),
+}
+CROSS_DISK_STAGES = frozenset({"hash_partial", "hash_full", "hash_stream"})  # engine.CROSS_DISK
+GROUP_PHASES = ("group", "similar", "media_pairs", "done")  # the scan's last, whole-array stage
+
+
+def stage_title(phase: str) -> str:
+    return STAGES.get(phase, (phase_name(phase), ""))[0]
+
+
+def stage_grid(live: dict, plan: list[str], views: dict | None = None) -> dict:
+    """The scan card's table: one row per disk, one column per stage.
+
+    Read only from the job's progress in memory (nothing from the index), so a
+    poll costs the same as before. A cell is ``done`` (with the time the disk
+    took), ``none`` (the disk had nothing for it), ``run`` (the disk works on
+    it now, with its share done), ``find`` (looking through the index for its
+    files), ``failed``, or ``wait``. The last column, Group, is the one stage
+    that needs every disk: ``ready`` once a disk is through the others.
+    """
+    disks: dict = live.get("disks") or {}
+    times: dict = live.get("disk_times") or {}
+    views = views or {}
+    queue = bool(live.get("per_disk"))
+    grouping = not queue and (live.get("phase") or "") in GROUP_PHASES
+    stages = [{"key": p, "title": stage_title(p), "about": STAGES.get(p, ("", ""))[1],
+               "all_disks": p in CROSS_DISK_STAGES, "setup": STAGE_SETUP.get(p)} for p in plan]
+    rows = []
+    for name in live.get("disks_order") or list(disks):
+        d = disks.get(name) or {}
+        v = views.get(name) or {}
+        took, empty = times.get(name) or {}, set(d.get("empty") or ())
+        failed_at = plan[d["pos"]] if d.get("failed") and isinstance(d.get("pos"), int) and d["pos"] < len(plan) else ""
+        cells = []
+        for p in plan:
+            if p == "group":
+                if grouping:
+                    cell = {"state": "done" if live.get("phase") == "done" else "run", "pct": live.get("pct")}
+                elif d.get("failed"):
+                    cell = {"state": "wait"}
+                else:
+                    through = queue and not v.get("busy") and not v.get("finding") and d.get("state") == "finished"
+                    cell = {"state": "ready" if through else "wait"}
+            elif p == failed_at:
+                cell = {"state": "failed"}
+            elif v.get("busy") and v.get("phase") == p:
+                todo = v.get("todo") or 0
+                of = "" if not todo else f"of {fmt_bytes(todo)}" if v.get("unit") == "bytes" else f"of {todo:,}"
+                cell = {"state": "run", "pct": v.get("pct"), "catch_up": v.get("catch_up"), "of": of}
+            elif v.get("finding") and v.get("phase") == p:
+                cell = {"state": "find"}
+            elif p in took:
+                cell = {"state": "done", "took": fmt_seconds(took[p])}
+            elif p in empty or (grouping and not d.get("failed")):
+                cell = {"state": "none"}
+            else:
+                cell = {"state": "wait"}
+            cells.append(cell)
+        rows.append({"disk": name, "size": d.get("walked_bytes", 0), "cells": cells})
+    return {"stages": stages, "rows": rows}
+
+
+def stage_summary(live: dict, views: dict) -> str:
+    """One line over the table: who works on what, who waits for Group."""
+    disks = live.get("disks_order") or list(live.get("disks") or {})
+    working: dict[str, list[str]] = {}
+    for name in disks:
+        v = views.get(name) or {}
+        if v.get("busy") or v.get("finding"):
+            working.setdefault(stage_title(v.get("phase") or ""), []).append(name)
+    ready = [n for n in disks if (live.get("disks") or {}).get(n, {}).get("state") == "finished"
+             and not (views.get(n) or {}).get("busy")]
+    parts = [f"{sum(len(v) for v in working.values())} of {len(disks)} disks working"]
+    parts += [f"{_names(ns)} in {stage}" for stage, ns in working.items()]
+    if ready:
+        parts.append(f"{_names(ready)} {'is' if len(ready) == 1 else 'are'} ready for Group")
+    return " · ".join(parts)
+
+
+def _names(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
 def fmt_seconds(sec: float) -> str:
     """'45 s', '12 min', '2 h 05 min'."""
     s = int(round(max(0.0, sec)))
@@ -565,6 +694,9 @@ def queue_view(live: dict, now: float, last: dict | None = None) -> dict:
         segments.append({"name": phase_name(p), "state": state, "pct": round(100 * through / n, 1) if n else 0,
                          "title": f"{phase_name(p)}: {through} of {n} disks done" if k < end else phase_name(p)})
     out["segments"] = segments
+    out["grid"] = stage_grid(live, plan, views)
+    out["working_stages"] = list(dict.fromkeys(stage_title(v["phase"]) for v in working if v.get("phase")))
+    out["summary"] = stage_summary(live, views)
     return out
 
 
@@ -617,4 +749,6 @@ def progress_view(live: dict, now: float, last_walked: int = 0, last_times: dict
     no = out["phase_no"]
     out["segments"] = [{"name": phase_name(p), "state": "done" if i + 1 < no else "now" if i + 1 == no else "todo",
                         "pct": out["pct"] if i + 1 == no else None} for i, p in enumerate(plan)]
+    if plan and live.get("disks") and key == "group":
+        out["grid"] = stage_grid({**live, "pct": out["pct"]}, plan)  # every disk through the queue: Group runs
     return out

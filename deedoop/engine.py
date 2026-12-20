@@ -247,6 +247,7 @@ def run_queue(scan: Scan, steps: list[Step]) -> list[BaseException]:
         step = steps[i]
         rows = candidates(disk, step)
         if not rows:
+            st.disk_empty(disk, step.phase)
             return 0, False
         byte_phase = step.phase in BYTE_PHASES
         todo_bytes = sum(r["size"] for r in rows) if byte_phase else 0

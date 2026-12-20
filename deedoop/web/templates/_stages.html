@@ -1,0 +1,39 @@
+{# The scan's stage table: one row per disk, one column per stage (control.stage_grid).
+   A stage's name shows what it does on hover, keyboard focus or a tap: CSS only (no inline script, SC6). #}
+<h3 class="stages-h">Stages</h3>
+<div class="stages-wrap">
+<table class="stages">
+  <thead><tr>
+    <th scope="col" class="sg-disk">Disk</th>
+    {% for s in pv.grid.stages %}
+    <th scope="col"><button type="button" class="stage-name" aria-describedby="stage-{{ s.key }}">{{ s.title }}</button>
+      <span class="stage-tip{% if loop.revindex <= 3 %} end{% endif %}" role="tooltip" id="stage-{{ s.key }}"><strong>{{ s.title }}</strong> {{ s.about }}
+        <span class="stage-setup">{% if s.setup %}Turn it on or off in <a href="/setup#{{ s.setup[0] }}">Setup: {{ s.setup[1] }}</a>.{% else %}Always runs.{% endif %}</span></span>
+      {% if s.all_disks %}<span class="sg-all">all disks</span>{% endif %}</th>
+    {% endfor %}
+  </tr></thead>
+  <tbody>
+  {% for r in pv.grid.rows %}
+    <tr>
+      <th scope="row" class="sg-disk" title="{{ r.disk }}">{{ r.disk }}{% if r.size %}<span class="sg-sub">{{ r.size | bytes }}</span>{% endif %}</th>
+      {% for c in r.cells %}{% set s = pv.grid.stages[loop.index0] %}
+      {% if c.state == "done" %}<td class="sg-done" title="{{ s.title }}: done{% if c.took %} in {{ c.took }}{% endif %}"><span class="sg-check" aria-hidden="true"></span><span class="sg-sub">{{ c.took or "done" }}</span></td>
+      {% elif c.state == "run" %}<td class="sg-run" title="{{ s.title }}: working{% if c.catch_up %} (catch-up){% endif %}">{% if c.pct is not none %}<progress max="100" value="{{ c.pct }}"></progress><strong>{{ c.pct }}%</strong>{% else %}{% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}<strong>working</strong>{% endif %}<span class="sg-sub">{{ "catch-up" if c.catch_up else c.of }}</span></td>
+      {% elif c.state == "find" %}<td class="sg-run" title="{{ s.title }}: looking through the index for its files">{% if not paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}<span class="sg-sub">finding files</span></td>
+      {% elif c.state == "none" %}<td class="sg-none" title="{{ s.title }}: nothing to read on {{ r.disk }} (none of that kind, or nothing new since the last scan)">—</td>
+      {% elif c.state == "ready" %}<td class="sg-wait" title="{{ r.disk }} is through every other stage"><span class="sg-sub">ready</span></td>
+      {% elif c.state == "failed" %}<td class="sg-failed" title="{{ s.title }}: stopped by an error (see below)"><span class="sg-sub">error</span></td>
+      {% else %}<td class="sg-wait" title="{{ s.title }}: not started"><span aria-hidden="true">·</span><span class="sr-only">not started</span></td>{% endif %}
+      {% endfor %}
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<ul class="muted small stages-key">
+  <li><span class="sg-check" aria-hidden="true"></span> done, with the time it took</li>
+  <li>— nothing to read (none of that kind, or nothing new since the last scan)</li>
+  <li><span aria-hidden="true">·</span> not started</li>
+  <li>Point at a stage's name to see what it does. How to read this table, and how disks share the slots:
+    <a href="https://github.com/SteveRodrigue/deedoop/blob/main/docs/scan-stages.md">Scan stages and slots</a></li>
+</ul>
