@@ -279,3 +279,98 @@ def test_orphan_members_go_in_small_transactions_level_by_level(unraid, conn, mo
     assert out["members"] >= 5  # the inner one goes with m0.zip or in the next round
     assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) >= 3  # 2 + 2 + 1
     assert count(conn, "SELECT COUNT(*) FROM files WHERE container_id != 0") == 0
+
+
+def test_drop_root_marks_scan_dirty_and_drop_orphans_does_not(unraid, conn):
+    """drop_root() notes dropped files in scan_dirty (keys + flags) before
+    deleting them, so groups, archive coverage, and totals refresh on scan;
+    drop_orphans() leaves scan_dirty empty."""
+    from deedoop import dirty, engine, totals
+    from tests.conftest import scan
+    from tests.test_archives import make_zip
+
+    m = unraid.mnt
+    write(m / "disk1/Photos/keep.bin", b"k" * 2000)
+    write(m / "disk1/Photos/pack.zip", make_zip({"only.bin": b"u" * 500}))
+    write(m / "disks/usb/Backup/dup.bin", b"d" * 2000)
+    write(m / "disks/usb/Backup/only_usb.bin", b"u" * 500)
+    write(m / "disks/usb/stay.txt", b"mounted")
+    select(conn, "Photos")
+    db.set_settings(conn, {"archives_everywhere": True})
+    add_custom_root(conn, m, str(m / "disks/usb/Backup"))
+    scan(unraid)
+
+    keep_id = fid(conn, "keep.bin")
+    dup_id = fid(conn, "dup.bin")
+    only_usb_id = fid(conn, "only_usb.bin")
+    mem_id = conn.execute("SELECT id FROM files WHERE name = 'only.bin' AND container_id != 0").fetchone()[0]
+    h_dup, h_only = b"x" * 32, b"u" * 32
+    with db.Tx(conn):
+        conn.execute("UPDATE files SET inode = 20001 WHERE id = ?", (dup_id,))
+        conn.execute("UPDATE files SET inode = 20002 WHERE id = ?", (only_usb_id,))
+        conn.executemany("INSERT OR REPLACE INTO hashes(file_id, kind, value) VALUES (?, 'blake3', ?)",
+                         [(keep_id, h_dup), (dup_id, h_dup), (only_usb_id, h_only), (mem_id, h_only)])
+        dirty.clear(conn)
+    engine.regroup(conn, db.get_settings(conn))
+    totals.refresh(conn, "scan", None)
+    assert count(conn, "SELECT COUNT(*) FROM groups WHERE method = 'exact' AND wasted > 0") == 1
+    assert tuple(conn.execute("SELECT cov_exact, cov_new FROM archives").fetchone()) == (1, 0)
+    assert totals.read(conn, "dashboard").value["stats"]["groups"] == 1
+
+    # Vanish the custom root while disk1/Photos is completely unchanged.
+    (m / "disks/usb/Backup/dup.bin").unlink()
+    (m / "disks/usb/Backup/only_usb.bin").unlink()
+    (m / "disks/usb/Backup").rmdir()
+    out = scan(unraid)
+    assert not out.get("unchanged")
+    assert out["groups"] == 0
+    assert count(conn, "SELECT COUNT(*) FROM groups WHERE method = 'exact' AND wasted > 0") == 0
+    assert tuple(conn.execute("SELECT cov_exact, cov_new FROM archives").fetchone()) == (0, 1)
+    assert totals.read(conn, "dashboard").value["stats"]["groups"] == 0
+    assert count(conn, "SELECT COUNT(*) FROM scan_dirty") == 0
+
+    # Direct drop_root() on a root with photo/media/archive rows populates scan_dirty;
+    # drop_orphans() afterwards does not.
+    r_id = conn.execute("INSERT INTO roots(path, disk, user_path, source, created_at) "
+                        "VALUES ('/mnt/disks/usb2', 'usb2', '/mnt/disks/usb2', 'custom', 0)").lastrowid
+    f_id = conn.execute("INSERT INTO files(root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+                        "VALUES (?, '', 'p.jpg', 10, 0, 1, 30001, 1, 'jpg', 1)", (r_id,)).lastrowid
+    conn.execute("INSERT INTO hashes(file_id, kind, value) VALUES (?, 'blake3', x'aa'), (?, 'phash', x'bb')", (f_id, f_id))
+    root = conn.execute("SELECT * FROM roots WHERE id = ?", (r_id,)).fetchone()
+    assert prune.drop_root(conn, root) == 1
+    d = dirty.read(conn)
+    assert {dirty.FILES, dirty.PHOTO_PAIRS} <= d.flags
+    assert b"\xaa" in d.keys["blake3"]
+
+    with db.Tx(conn):
+        dirty.clear(conn)
+    conn.execute("INSERT INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, "
+                 "last_seen_run) VALUES (?, '', 'orphan.jpg', 999999, 1, 0, 0, 0, 1, 'jpg', 1)", (r_id,))
+    assert prune.drop_orphans(conn)["members"] == 1
+    assert count(conn, "SELECT COUNT(*) FROM scan_dirty") == 0
+
+
+def test_delete_ids_batches_archive_member_children(unraid, conn, monkeypatch):
+    """M3: _delete_ids deletes child archive members (and nested children) in
+    chunks of ``batch`` before deleting parent archive rows."""
+    r_id = conn.execute("INSERT INTO roots(path, disk, user_path, source, created_at) "
+                        "VALUES ('/mnt/disk1/Z', 'disk1', '/mnt/user/Z', 'custom', 0)").lastrowid
+    ins = ("INSERT INTO files(root_id, dir, name, container_id, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+           "VALUES (?, '', ?, ?, 100, 0, 1, ?, 1, ?, 1)")
+    a1 = conn.execute(ins, (r_id, "a1.zip", 0, 1, "zip")).lastrowid
+    a2 = conn.execute(ins, (r_id, "a2.zip", 0, 2, "zip")).lastrowid
+    nested = conn.execute(ins, (r_id, "inner.zip", a1, 0, "zip")).lastrowid
+    for i in range(4):
+        conn.execute(ins, (r_id, f"m1_{i}.jpg", a1, 0, "jpg"))
+        conn.execute(ins, (r_id, f"m2_{i}.jpg", a2, 0, "jpg"))
+    for i in range(3):
+        conn.execute(ins, (r_id, f"g_{i}.jpg", nested, 0, "jpg"))
+
+    monkeypatch.setattr(prune._delete_ids, "__defaults__", (2,))
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    dropped = prune._delete_ids(conn, [a1, a2], batch=2, mark_dirty=False)
+    conn.set_trace_callback(None)
+    assert dropped == 2
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) >= 7
+    assert count(conn, "SELECT COUNT(*) FROM files WHERE root_id = ?", r_id) == 0

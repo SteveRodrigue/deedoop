@@ -204,7 +204,13 @@ def add_custom_root(conn: sqlite3.Connection, mnt: Path, path_str: str) -> int:
     return int(cur.lastrowid)
 
 
-def remove_root(conn: sqlite3.Connection, root_id: int) -> None:
-    """Forget a root and everything indexed under it. Touches only the index."""
+def remove_root(conn: sqlite3.Connection, root_id: int) -> bool:
+    """Remove a root from the index. Empty roots are deleted immediately
+    (returns True); roots with indexed files are disabled so the worker can
+    prune them in batches (returns False)."""
     with Tx(conn):
+        if conn.execute("SELECT 1 FROM files WHERE root_id = ? LIMIT 1", (root_id,)).fetchone():
+            conn.execute("UPDATE roots SET enabled = 0 WHERE id = ?", (root_id,))
+            return False
         conn.execute("DELETE FROM roots WHERE id = ?", (root_id,))
+        return True

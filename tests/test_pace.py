@@ -260,6 +260,9 @@ def test_thumbnail_cache_can_move_but_never_onto_mnt(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEDOOP_THUMB_CACHE_MB", "lots")
     cfg = config.load()
     assert cfg.thumbs_dir == tmp_path / "config/thumbs" and cfg.thumb_cache_bytes == 1024 << 20
+    # ".." segments cannot escape into /mnt.
+    monkeypatch.setenv("DEEDOOP_THUMBS", str(tmp_path / "other" / ".." / "mnt" / "disk1" / "thumbs"))
+    assert config.load().thumbs_dir == tmp_path / "config/thumbs"
 
 
 # -- the in-app guide ----------------------------------------------------------------------

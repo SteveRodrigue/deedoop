@@ -293,6 +293,7 @@ def near_pairs(hashes: np.ndarray, max_distance: int = MAX_DISTANCE,
 
 _LOAD_BATCH = 10_000
 _WRITE_BATCH = 10_000
+_TX_PAIRS = 50_000
 
 
 def _load(conn: sqlite3.Connection) -> dict[str, np.ndarray]:
@@ -405,17 +406,14 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
 
         def saved(k: int, label: str = label, found: int = found) -> None:
             say(current=f"{label}: {k:,} of {found:,} pairs")
-        with db.Tx(conn):  # this range's pairs that came or went, nothing else
-            t2 = time.monotonic()
-            adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, shown, a_from, a_to, on_batch=saved)
-            t3 = time.monotonic()
-        t4 = time.monotonic()
+        t2 = time.monotonic()
+        adds, dels, upds = _write_range(conn, a, b, pd, dd, sz, shown, a_from, a_to, on_batch=saved)
+        t3 = time.monotonic()
         written = [written[0] + adds, written[1] + dels, written[2] + upds]
-        if t4 - t0 >= RANGE_LOG_SECONDS or (first and hi >= n):
+        if t3 - t0 >= RANGE_LOG_SECONDS or (first and hi >= n):
             # where the time goes, for a slow disk (scan #30: hours with no way to tell)
             note("info", f"Finding similar photos: photos {start + 1:,} to {hi:,} compared in {fmt_seconds(t1 - t0)}, "
-                         f"{found:,} pairs; saved in {fmt_seconds(t4 - t1)} ({fmt_seconds(t2 - t1)} waiting for the "
-                         f"index, {fmt_seconds(t4 - t3)} writing to disk): {adds:,} added, {dels:,} removed, "
+                         f"{found:,} pairs; saved in {fmt_seconds(t3 - t2)}: {adds:,} added, {dels:,} removed, "
                          f"{upds:,} changed")
         total += len(a)
         if hi < min(n, lo + step):
@@ -425,8 +423,7 @@ def rebuild_pairs(conn: sqlite3.Connection, progress: Callable[..., None] | None
         lo, first = hi, False
         say(done=lo if lo < n else n - 1)  # the last one is counted once the work below is done too
     if finder is None:
-        with db.Tx(conn):
-            _write_range(conn, *(np.empty(0, dtype=np.int64),) * 5, np.empty(0, dtype=bool), None, None)
+        _write_range(conn, *(np.empty(0, dtype=np.int64),) * 5, np.empty(0, dtype=bool), None, None)
     say(done=n, current="")
     if finder is not None:
         note("info", f"Finding similar photos: {total:,} pairs among {n:,} photos in "
@@ -480,17 +477,19 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
         counts[0] += len(adds)
         counts[1] += len(dels)
         counts[2] += len(upds)
-        if dels:
-            conn.executemany("DELETE FROM similar_pairs WHERE a = ? AND b = ?", dels)
-        if upds:
-            conn.executemany("UPDATE similar_pairs SET pdist = ?, ddist = ? WHERE a = ? AND b = ?", upds)
-        if adds:
-            keyed = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3], "sz": r[4]} for r in adds if r[5]]
-            bare = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3]} for r in adds if not r[5]]
-            if keyed:
-                conn.executemany(_INSERT, keyed)
-            if bare:
-                conn.executemany(_INSERT_BARE, bare)
+        if dels or upds or adds:
+            with db.Tx(conn):
+                if dels:
+                    conn.executemany("DELETE FROM similar_pairs WHERE a = ? AND b = ?", dels)
+                if upds:
+                    conn.executemany("UPDATE similar_pairs SET pdist = ?, ddist = ? WHERE a = ? AND b = ?", upds)
+                if adds:
+                    keyed = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3], "sz": r[4]} for r in adds if r[5]]
+                    bare = [{"a": r[0], "b": r[1], "pd": r[2], "dd": r[3]} for r in adds if not r[5]]
+                    if keyed:
+                        conn.executemany(_INSERT, keyed)
+                    if bare:
+                        conn.executemany(_INSERT_BARE, bare)
         adds.clear(), dels.clear(), upds.clear()
         if on_batch is not None:
             on_batch(used)
@@ -506,7 +505,7 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
             have = (row[0], row[1])
             while w is not None and w[:2] < have:
                 adds.append(w)
-                if len(adds) >= _WRITE_BATCH:
+                if len(adds) + len(dels) + len(upds) >= _TX_PAIRS:
                     flush()  # these sort before ``have``: behind the next page too
                 w = next(wants, None)
             if w is not None and w[:2] == have:
@@ -515,14 +514,19 @@ def _write_range(conn: sqlite3.Connection, a: np.ndarray, b: np.ndarray, pd: np.
                 w = next(wants, None)
             else:
                 dels.append(have)
+            if len(adds) + len(dels) + len(upds) >= _TX_PAIRS:
+                flush()
         if page:
             after = (page[-1][0], page[-1][1])
-        flush()
+        if on_batch is not None:
+            on_batch(used)
+        if len(adds) + len(dels) + len(upds) >= _TX_PAIRS:
+            flush()
         if len(page) < _WRITE_BATCH:
             break
     while w is not None:
         adds.append(w)
-        if len(adds) >= _WRITE_BATCH:
+        if len(adds) >= _TX_PAIRS:
             flush()
         w = next(wants, None)
     flush()
@@ -638,6 +642,7 @@ PAIRS_WITH_DECISION = f"""
       ON rv.key_a = MIN({IDENT.format(f="sp.a")}, {IDENT.format(f="sp.b")})
      AND rv.key_b = MAX({IDENT.format(f="sp.a")}, {IDENT.format(f="sp.b")})
     WHERE sp.pdist <= :t AND fa.container_id = 0 AND fb.container_id = 0
+      AND fa.state = 'present' AND fb.state = 'present'
 """
 
 
@@ -759,12 +764,15 @@ def _insert_groups(conn: sqlite3.Connection, comps: dict[int, list[int]], open_b
     for root, members in comps.items():
         if len(members) < 2:
             continue
-        marks = ",".join("?" * len(members))
-        info = conn.execute(
-            f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, md.width, md.height, md.taken_at
-                FROM files f LEFT JOIN media md ON md.file_id = f.id WHERE f.id IN ({marks})""",
-            members,
-        ).fetchall()
+        info = []
+        for i in range(0, len(members), 500):
+            chunk = members[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            info.extend(conn.execute(
+                f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, md.width, md.height, md.taken_at
+                    FROM files f LEFT JOIN media md ON md.file_id = f.id WHERE f.id IN ({marks})""",  # noqa: S608 - SC5: placeholders only
+                chunk,
+            ))
         phys = {(r["dev"], r["inode"]): r for r in info}
         keeper = max(info, key=keeper_rank)
         w = sum(r["size"] for r in phys.values()) - keeper["size"]

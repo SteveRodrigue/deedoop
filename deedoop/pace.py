@@ -220,10 +220,14 @@ class Bucket:
         self.rate, self.burst, self.clock, self.sleep = rate, burst, clock, sleep
         self.t = clock() - burst
 
-    def spend(self, n: int, files: int = 0, rate: int | None = None) -> None:
+    def reserve(self, n: int, files: int = 0, rate: int | None = None) -> float:
+        """Advance the bucket by ``n`` bytes and return seconds to wait."""
         now = self.clock()
         self.t = max(self.t, now - self.burst) + n / (rate or self.rate)
-        if (wait := self.t - now) > 0:
+        return max(0.0, self.t - now)
+
+    def spend(self, n: int, files: int = 0, rate: int | None = None) -> None:
+        if (wait := self.reserve(n, files, rate)) > 0:
             self.sleep(wait)
 
 

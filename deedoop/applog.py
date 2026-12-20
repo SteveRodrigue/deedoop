@@ -22,7 +22,8 @@ import threading
 KEEP = 500
 MESSAGE_MAX = 4000  # a stack trace after a stall is long; it still has to fit
 SOURCES = ("deedoop.compact", "deedoop.db", "deedoop.startup", "deedoop.worker", "deedoop.prune",
-           "deedoop.parity", "deedoop.pace", "deedoop.tls", "deedoop.queue")
+           "deedoop.parity", "deedoop.pace", "deedoop.indexpace", "deedoop.restarts", "deedoop.tls",
+           "deedoop.queue")
 
 
 def _level(no: int) -> str:

@@ -23,8 +23,10 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
+from . import dirty
 from .db import Tx
 
 log = logging.getLogger("deedoop.prune")
@@ -46,11 +48,36 @@ _PARK = " AND id NOT IN (SELECT file_id FROM archives)"
 _PARKED = _GONE.replace("root_id = ? AND ", "") + " AND id IN (SELECT file_id FROM archives)"  # noqa: S608 - SC5: fixed text, no values
 
 
-def _delete_ids(conn: sqlite3.Connection, ids: list[int], batch: int = BATCH) -> int:
+def _find_children(conn: sqlite3.Connection, parent_ids: list[int], limit: int) -> list[int]:
+    """Return up to ``limit`` direct archive-member children of ``parent_ids``."""
+    out: list[int] = []
+    for i in range(0, len(parent_ids), 500):
+        part = parent_ids[i:i + 500]
+        marks = ",".join("?" * len(part))
+        rows = conn.execute(
+            f"SELECT id FROM files WHERE container_id != 0 AND container_id IN ({marks}) LIMIT ?",  # noqa: S608 - SC5: placeholders only
+            (*part, limit - len(out)),
+        ).fetchall()
+        out.extend(r[0] for r in rows)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _delete_ids(conn: sqlite3.Connection, ids: list[int], batch: int = BATCH, *, mark_dirty: bool = True,
+                checkpoint: Callable[[], None] | None = None) -> int:
     done = 0
     for i in range(0, len(ids), batch):
         chunk = ids[i:i + batch]
+        # Delete child archive members in batches first so deleting archives
+        # never cascades millions of member deletes in one transaction.
+        while children := _find_children(conn, chunk, batch):
+            _delete_ids(conn, children, batch, mark_dirty=mark_dirty, checkpoint=checkpoint)
+        if checkpoint is not None:
+            checkpoint()
         with Tx(conn):
+            if mark_dirty:
+                dirty.note_files(conn, chunk)
             conn.executemany("DELETE FROM files WHERE id = ?", [(x,) for x in chunk])
         done += len(chunk)
     return done
@@ -103,15 +130,16 @@ def _holds_something(path: Path) -> bool:
         return False
 
 
-def drop_root(conn: sqlite3.Connection, root: sqlite3.Row, batch: int = BATCH) -> int:
-    """Forget the files of a vanished root, a batch at a time, except undoable
-    removals. A share's root goes too (it comes back if the share folder does);
-    a custom folder stays in Setup, as the admin added it. Returns the files on
-    disk dropped."""
+def drop_root(conn: sqlite3.Connection, root: sqlite3.Row, batch: int = BATCH, *, delete_root: bool = False,
+              checkpoint: Callable[[], None] | None = None) -> int:
+    """Forget the files of a vanished or removed root, a batch at a time,
+    except undoable removals. A share's root (or any root when ``delete_root``
+    is True) goes too once empty; a vanished custom folder stays in Setup, as
+    the admin added it. Returns the files on disk dropped."""
     ids = [r[0] for r in conn.execute(_ALL, (root["id"],))]
-    n = _delete_ids(conn, ids, batch)
-    if root["source"] == "share" and not conn.execute("SELECT 1 FROM files WHERE root_id = ? LIMIT 1",
-                                                      (root["id"],)).fetchone():
+    n = _delete_ids(conn, ids, batch, checkpoint=checkpoint)
+    if (root["source"] == "share" or delete_root) and not conn.execute(
+            "SELECT 1 FROM files WHERE root_id = ? LIMIT 1", (root["id"],)).fetchone():
         with Tx(conn):
             conn.execute("DELETE FROM roots WHERE id = ?", (root["id"],))
     return n
@@ -128,7 +156,7 @@ def drop_orphans(conn: sqlite3.Connection) -> dict[str, int]:
     while ids := [r[0] for r in conn.execute(
             """SELECT id FROM files WHERE container_id != 0
                  AND NOT EXISTS (SELECT 1 FROM files c WHERE c.id = files.container_id)""")]:
-        out["members"] += _delete_ids(conn, ids)
+        out["members"] += _delete_ids(conn, ids, mark_dirty=False)
     # A decision is stored against the photos' image-data hash (or content hash),
     # and for songs and videos against their key, so it survives renames and moves.
     with Tx(conn):

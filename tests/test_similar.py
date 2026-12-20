@@ -253,3 +253,55 @@ def test_a_decision_leaves_other_groups_alone(conn):
     rebuilt = {r[0] for r in conn.execute("SELECT key FROM groups WHERE method = 'similar' AND built_at > 0")}
     assert rebuilt == {"s5"}  # 5-6 stays a group; 7 is on its own now
     assert conn.execute("SELECT COUNT(*) FROM groups WHERE method = 'similar' AND built_at = 0").fetchone()[0] == 2
+
+
+def test_gone_photos_are_excluded_from_review_and_similar_groups(conn):
+    """Quarantined/gone photos must not appear in Review queue, counts, or similar groups."""
+    _graph(conn, n=3, pairs=((1, 2), (2, 3)))
+    assert {(r["a"], r["b"]) for r in similar.queue(conn, 8)} == {(1, 2), (2, 3)}
+    assert similar.counts(conn, 8)["pairs"] == 2
+
+    conn.execute("UPDATE files SET state = 'gone' WHERE id = 1")
+    assert [(r["a"], r["b"]) for r in similar.queue(conn, 8)] == [(2, 3)]
+    assert similar.counts(conn, 8)["pairs"] == 1
+    assert similar.counts(conn, 8)["open"] == 1
+
+    similar.rebuild_similar_groups(conn, 8)
+    members = {r[0] for r in conn.execute("SELECT file_id FROM group_members")}
+    assert members == {2, 3}
+
+
+def test_insert_groups_chunks_over_500_members(conn):
+    """M3: a component with >500 photos must chunk IN (...) without OperationalError."""
+    n = 600
+    conn.execute("INSERT INTO roots(id, path, disk, user_path, created_at) "
+                 "VALUES (1, '/mnt/disk1/Photos', 'disk1', '/mnt/user/Photos', 0)")
+    conn.executemany(
+        "INSERT INTO files(id, root_id, dir, name, size, mtime_ns, dev, inode, nlink, ext, last_seen_run) "
+        "VALUES (?, 1, 'p', ?, ?, 0, 1, ?, 1, 'jpg', 1)",
+        [(i, f"{i}.jpg", 1000 + i, i) for i in range(1, n + 1)],
+    )
+    conn.executemany(
+        "INSERT INTO hashes VALUES (?, 'img_exact', ?)",
+        [(i, i.to_bytes(4, "big") * 4) for i in range(1, n + 1)],
+    )
+    conn.executemany(
+        "INSERT INTO similar_pairs(a, b, pdist, ddist) VALUES (?, ?, 1, 0)",
+        [(i, i + 1) for i in range(1, n)],
+    )
+    res = similar.rebuild_similar_groups(conn, 8)
+    assert res["groups"] == 1 and res["files"] == n
+    assert conn.execute("SELECT COUNT(*) FROM group_members").fetchone()[0] == n
+
+
+def test_clear_pairs_batches_without_rowid_table(conn):
+    """H6: engine._clear_pairs deletes WITHOUT ROWID pair tables in bounded batches."""
+    from deedoop import engine
+
+    _graph(conn, n=6, pairs=[(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)])
+    trace: list[str] = []
+    conn.set_trace_callback(trace.append)
+    engine._clear_pairs(conn, "similar_pairs", batch=2)
+    conn.set_trace_callback(None)
+    assert conn.execute("SELECT COUNT(*) FROM similar_pairs").fetchone()[0] == 0
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in trace) == 3

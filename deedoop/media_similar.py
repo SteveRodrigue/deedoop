@@ -179,11 +179,11 @@ def fingerprint_one(path: str, kind: str, size: int, mtime_ns: int, duration: fl
     with the reason."""
     hk = "afp" if kind == "audio" else "vfp"
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
         if (st.st_size, st.st_mtime_ns) != (size, mtime_ns):
             return [(hk + "_none", b"changed since the scan; will retry next scan")]
         fp = av.audio_fingerprint(path) if kind == "audio" else video_fingerprint(path, duration)
-        st = os.stat(path)
+        st = os.lstat(path)
         if (st.st_size, st.st_mtime_ns) != (size, mtime_ns):
             return [(hk + "_none", b"changed while reading; will retry next scan")]
     except (RuntimeError, ValueError) as e:
@@ -577,13 +577,16 @@ def _write_groups(conn: sqlite3.Connection, edges: list) -> dict:
     for root, members in comps.items():
         if len(members) < 2:
             continue
-        marks = ",".join("?" * len(members))
-        info = conn.execute(
-            f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, av.kind, av.vcodec, av.acodec, av.width, av.height,
-                       av.bitrate, av.duration AS seconds, av.tags AS tag_count
-                FROM files f JOIN av ON av.file_id = f.id WHERE f.id IN ({marks})""",
-            members,
-        ).fetchall()
+        info = []
+        for i in range(0, len(members), 500):
+            chunk = members[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            info.extend(conn.execute(
+                f"""SELECT f.id, f.size, f.ext, f.dev, f.inode, av.kind, av.vcodec, av.acodec, av.width, av.height,
+                           av.bitrate, av.duration AS seconds, av.tags AS tag_count
+                    FROM files f JOIN av ON av.file_id = f.id WHERE f.id IN ({marks})""",  # noqa: S608 - SC5: placeholders only
+                chunk,
+            ))
         if len(info) < 2:
             continue
         phys = {(r["dev"], r["inode"]): r for r in info}

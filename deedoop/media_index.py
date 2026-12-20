@@ -244,11 +244,11 @@ def hash_one(path: str, size: int, mtime_ns: int) -> tuple[str, bytes]:
     """``('stream', hash)``, or ``('stream_none', reason)`` when the file
     cannot be read or changed while it was read."""
     try:
-        before = os.stat(path)
+        before = os.lstat(path)
         if (before.st_size, before.st_mtime_ns) != (size, mtime_ns):
             return "stream_none", b"changed since the scan; will retry next scan"
         value = av.stream_hash(path, size)
-        after = os.stat(path)
+        after = os.lstat(path)
         if (after.st_size, after.st_mtime_ns) != (size, mtime_ns):
             return "stream_none", b"changed while reading; will retry next scan"
         return "stream", value
