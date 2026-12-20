@@ -184,7 +184,9 @@ def _pump(src, sink: Sink, checkpoint, budget: Budget | None) -> None:
             break
         if budget:
             budget.read(len(b))
-        pace.spend(len(b))  # decompressed bytes: at least as many as were read from disk
+        # No pace.spend here: the disk is paced by what PacedFile reads from it,
+        # not by what it decompresses to (a 26 MB zip of compressed blocks
+        # charged its unpacked size, and the index paid for it once more).
         sink.write(b)
 
 
@@ -295,9 +297,7 @@ def _iter_7z(fileobj, depth: int, checkpoint, budget: Budget | None = None, skip
                     checkpoint()
                 if budget:
                     budget.read(len(s))
-                data = bytes(s)
-                pace.spend(len(data))
-                return self.sink.write(data)
+                return self.sink.write(bytes(s))  # the disk is paced by PacedFile
 
             def read(self, size=None):
                 return b""
@@ -361,6 +361,44 @@ def iter_members(fileobj, kind: str, depth: int = 0, checkpoint: Callable | None
         yield from _iter_7z(fileobj, depth, checkpoint, budget, skip)
     else:
         raise ValueError(kind)
+
+
+class PacedFile(io.RawIOBase):
+    """An archive file on /mnt whose reads are paced (pace.spend) by the bytes
+    actually read from the disk. Members decompress to more than that, and an
+    archive inside an archive is read from memory: neither costs the disk
+    anything, so neither is charged (2026-12-20)."""
+
+    def __init__(self, f):
+        super().__init__()
+        self.f = f
+
+    def read(self, n: int = -1) -> bytes:
+        if n is not None and n > 0:
+            pace.spend(n)
+            return self.f.read(n)
+        b = self.f.read() if n is None or n < 0 else self.f.read(n)
+        pace.spend(len(b))
+        return b
+
+    def readinto(self, buf) -> int:
+        pace.spend(len(buf))
+        return self.f.readinto(buf)
+
+    def seek(self, *a):
+        return self.f.seek(*a)
+
+    def tell(self) -> int:
+        return self.f.tell()
+
+    def seekable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self.f.fileno()
 
 
 class _HashingReader:
@@ -432,7 +470,9 @@ def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns or not stat.S_ISREG(st.st_mode):
             raise FileChanged()
-        src = _HashingReader(f) if kind == "tar" else f
+        pace.spend(0, files=1)  # opening it costs a seek: the busy target counts it
+        paced = PacedFile(f)
+        src = _HashingReader(paced) if kind == "tar" else paced
         step = checkpoint
         if on_position is not None:
             def step() -> None:  # called between chunks: say where in the file we are
@@ -446,7 +486,7 @@ def stream_archive(path: str, exp: Expected, checkpoint: Callable | None = None,
                 if src.ok and src.pos == exp.size:
                     found["blake3"] = src.b3.digest()
             elif kind == "zip":
-                found["zip_sig"] = zip_signature(f, exp.size)
+                found["zip_sig"] = zip_signature(paced, exp.size)
         st = os.fstat(f.fileno())
         if st.st_size != exp.size or st.st_mtime_ns != exp.mtime_ns:
             raise FileChanged()

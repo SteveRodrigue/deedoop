@@ -11,7 +11,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable
 
-from . import db, dirty, pace
+from . import backups, db, dirty, pace
 from .archives import (
     ARCHIVE_EXTS,
     JSON_LIMIT,
@@ -99,15 +99,20 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
          *([disk] if disk is not None else [])],
     ).fetchall()
     paths = settings["takeout_paths"]
+
+    def wanted(r) -> bool:
+        rel = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
+        return bool(settings["archives_everywhere"] or is_takeout_download(r["name"]) or in_scope(
+            paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"))
+
     out = []
     for r in rows:
-        if not archive_kind(r["name"]):
+        # Duplicati volumes are read through their catalogs (backups.py), below
+        if not archive_kind(r["name"]) or backups.volume_kind(r["name"]):
             continue
-        rel = f"{r['dir']}/{r['name']}" if r["dir"] else r["name"]
-        if settings["archives_everywhere"] or is_takeout_download(r["name"]) or in_scope(
-            paths, f"{r['user_path']}/{rel}", f"{r['root_path']}/{rel}"
-        ):
+        if wanted(r):
             out.append(r)
+    out += backups.candidates(conn, settings, wanted, disk)
     # Zips read in full before they had a signature: it is taken (a few MB from
     # the end of each), so a later move or copy is recognised without a read.
     # Their size counts 0 in the phase's progress: they take seconds, not hours.
@@ -154,11 +159,17 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
     conn = db.connect(ctx.db_path)
     base = 0  # bytes of the archives already read
     work = 0  # archives with new contents in the index (signatures alone add no file)
+    reader = backups.Reader(conn, st, SAVE_EVERY)
     try:
         for row in rows:
             control.checkpoint()
             path = os.path.join(row["root_path"], row["dir"], row["name"])
             size = row["size"]
+            if _keys(row).get("backup") and _backup_volume(st, reader, row, path, disk, control):
+                base += size
+                st.disk(disk, done_bytes=base)
+                st.add(disk, "done_files", 1)
+                continue
             if _keys(row).get("sig_only"):
                 # read in full before zips had a signature: take it now (a few MB from
                 # its end), so it is recognised if it is moved or copied later
@@ -180,10 +191,36 @@ def archive_disk(ctx, disk: str, phase: str, rows: list[sqlite3.Row], settings: 
                     continue
             base += size
             st.disk(disk, done_bytes=base)
+        if reader.volumes:
+            _patiently(reader.save, st, "backup sets")
         st.disk(disk, state="done", current="")
+    except Stopped:
+        if reader.volumes:
+            _patiently(reader.save, st, "backup sets")  # keep what was read: the next scan carries on
+        raise
     finally:
         conn.close()
     return work
+
+
+def _backup_volume(st, reader: backups.Reader, row, path: str, disk: str, control) -> bool:
+    """Read a Duplicati volume through its table of contents or its catalog
+    (backups.py). False when it is not Duplicati's after all: the caller reads
+    it as any other archive."""
+    st.disk(disk, state="reading backup catalogs", current=path)
+    try:
+        return reader.read(row, path, control.checkpoint)
+    except FileChanged:
+        return True  # being written: the next scan sees it
+    except Stopped:
+        raise
+    except sqlite3.OperationalError:
+        raise  # the index itself is in trouble: not this volume's fault
+    except Exception as e:  # noqa: BLE001 - a damaged volume must not stop the scan
+        error = readable(f"{type(e).__name__}: {e}")[:300]
+        st.log("warn", f"{path}: {error}")
+        reader.failed(row, error)
+        return True
 
 
 def _keys(row) -> dict:

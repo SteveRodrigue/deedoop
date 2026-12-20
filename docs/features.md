@@ -33,6 +33,7 @@ A tour of every feature. For setup see [install-unraid.md](install-unraid.md) an
 
 - [Takeout and other archives are read in place](#reading-archives-and-takeout), never extracted.
 - [Remove an archive](#removing-archives-that-are-already-on-disk) once everything in it is already on your disks.
+- [Duplicati backups](#duplicati-backups) are read through their own catalogs: files kept twice, by two backups, or already on disk.
 
 **Browsing**
 
@@ -312,6 +313,23 @@ Folded under "Other folders of archives to open" you can list folders, such as o
 - Google's JSON sidecars are matched to their photos across parts, including the truncated and `(1)` names Google produces, to give each photo its date taken and GPS.
 
 Copies inside archives never count as reclaimable space, because they can't be removed on their own. Tick "Include copies only inside archives" on the Duplicates screen to see them.
+
+### Duplicati backups
+
+A Duplicati backup is a folder of zips: `dblock` volumes hold the data as blocks of about 100 KB, named by the SHA-256 of their content, and one `dlist` per backup version lists every backed-up file with its path, size, date and the SHA-256 of the whole file. A block is a slice of a file, so it never matches a file on disk, and reading every block as a file of its own wrote rows by the million (about 205 hours for 2 TB of volumes on an index on an array disk). deedoop reads what the backup already says instead, and skips nothing:
+
+- **Each dblock**: only its table of contents (the zip's list of names and sizes, at the end of the file: one seek and about 50 KB). No block is decompressed and no row is written per block. A fixed sample of the block names (4,096 per set, 32 KB) tells how much two backup sets share, within about 2%, and shows a backup folder copied whole.
+- **Each dlist**: its file list, streamed with a fixed 1 MB buffer, saved once per file and set. A dlist never changes once written, so each is read once. A file an older version already listed writes nothing.
+- **Each dindex**: noted; what it says, the dblocks say too.
+
+Volumes are found by their names (`<prefix>-b….dblock.zip`, `-i….dindex.zip`, `-<date>.dlist.zip`) and confirmed by the `manifest` inside; a zip named like one without a manifest is read as an ordinary archive. The same archive scanner choice applies: Duplicati folders are read with "Every archive" or when listed under "Other folders of archives to open". Encrypted backups (`.aes`) can't be read and are compared as plain files.
+
+The **Backup sets** card on the Archives screen shows, for each set: its versions, volumes and size; how much it shares with each other set (or "copy of" another folder); and from its catalog the files listed twice under other paths, the files another set keeps too, and the files on disk:
+
+- **probably**: a file on disk with the same name, size and date;
+- **surely**: a file deedoop read in full anyway (to compare it with another file) has the same SHA-256. While a file is read, deedoop computes SHA-256 alongside BLAKE3 only when a catalog lists a file of that size, and saves it only when a catalog holds it.
+
+The hints are worked out at the end of a scan that read a volume or a catalog, or proved a disk file is in one. When Duplicati removes a volume (compacting) or an old version (retention), the set is read again from the start by the next scan: its tables of contents and catalogs, not its blocks. deedoop never offers to remove a backup volume: that would break the backup.
 
 ### Removing archives that are already on disk
 

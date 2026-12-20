@@ -75,8 +75,9 @@ def _read_exact(fd: int, n: int, offset: int) -> bytes:
     return bytes(out)
 
 
-def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
-    """Return ``(partial, blake3_or_None)``. ``blake3`` is set for small files."""
+def partial_hash(path: str, exp: Expected, also=None) -> tuple[bytes, bytes | None]:
+    """Return ``(partial, blake3_or_None)``. ``blake3`` is set for small files,
+    and ``also`` (a hashlib object) is fed a small file's bytes too."""
     fd = _open(path)
     try:
         _check(fd, exp)
@@ -89,6 +90,8 @@ def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
                 raise FileChanged()
             h.update(data)
             full = blake3.blake3(data).digest()
+            if also is not None:
+                also.update(data)
         else:
             head = _read_exact(fd, EDGE, 0)
             tail = _read_exact(fd, EDGE, exp.size - EDGE)
@@ -106,9 +109,10 @@ def partial_hash(path: str, exp: Expected) -> tuple[bytes, bytes | None]:
         os.close(fd)
 
 
-def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpoint=None) -> bytes:
+def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpoint=None, also=None) -> bytes:
     """BLAKE3 of the whole file. ``on_bytes(n)`` reports progress and
-    ``checkpoint()`` is called between chunks so a scan can pause or stop."""
+    ``checkpoint()`` is called between chunks so a scan can pause or stop.
+    ``also``: another hash object (hashlib) fed the same bytes, no second read."""
     fd = _open(path)
     try:
         _check(fd, exp)
@@ -128,6 +132,8 @@ def full_hash(path: str, exp: Expected, threads: int = 1, on_bytes=None, checkpo
             if not b:
                 break
             h.update(b)
+            if also is not None:
+                also.update(b)
             read += len(b)
             if on_bytes:
                 on_bytes(len(b))

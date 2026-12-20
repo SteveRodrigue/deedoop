@@ -266,6 +266,8 @@ table.scan-log tr.error td.msg { color: var(--err); }
 table.scan-log tr.progress td.msg { color: var(--muted); }
 table.scan-log tr.gap td { text-align: center; font-style: italic; }
 
+.show-phone { display: none; }  /* its counterpart of .hide-phone: shown on phones only */
+
 @media (max-width: 640px) {
   table.scan-log { display: table; }
   table.scan-log th:nth-child(2), table.scan-log td:nth-child(2) { display: none; }
@@ -287,6 +289,8 @@ table.scan-log tr.gap td { text-align: center; font-style: italic; }
   .side .kv { grid-template-columns: 1fr; font-size: 12px; }
   .decide kbd { display: none; }
   .hide-phone { display: none; }
+  .show-phone { display: block; }
+  #backups .path { white-space: normal; word-break: break-all; }
   table.plan { display: table; table-layout: fixed; width: 100%; }
   table.plan td.move .path { white-space: normal; word-break: break-all; }
   table.plan th:nth-child(3), table.plan td:nth-child(3) { width: 96px; }

@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from ... import auth, changes, db, queries, scanners
+from ... import auth, backups, changes, db, queries, scanners
 from ...archive_index import LEVELS, level_of
 from ..context import AppContext, Page, _q_params, _with_msg, threshold_of
 
@@ -42,7 +42,8 @@ def router(ctx: AppContext) -> APIRouter:
     def archives_page(request: Request):
         c = ctx.conn()
         try:
-            return ctx.render(request, "archives.html", archives=queries.archive_list(c), settings=db.get_settings(c))
+            return ctx.render(request, "archives.html", archives=queries.archive_list(c), settings=db.get_settings(c),
+                              backup_sets=backups.set_list(c))
         finally:
             c.close()
 

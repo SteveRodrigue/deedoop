@@ -1004,6 +1004,62 @@ MIGRATIONS: list[str | Batched] = [
         DELETE FROM av WHERE file_id = NEW.id;
     END;
     """,
+    # Backup sets (backups.py, 2026-12-20): Duplicati volumes are read through
+    # their own catalogs instead of a row per block. New, empty tables: instant.
+    """
+    CREATE TABLE IF NOT EXISTS backup_sets (
+        id          INTEGER PRIMARY KEY,
+        folder      TEXT NOT NULL,          -- e.g. /mnt/user/Backups/photos (a share folder, on any disk)
+        prefix      TEXT NOT NULL,          -- the volumes' name prefix, usually 'duplicati'
+        block_hash  TEXT, file_hash TEXT, block_size INTEGER,  -- from the manifests
+        sample      BLOB,                   -- up to 4096 smallest block-hash prefixes, 8 bytes each, sorted
+        blocks      INTEGER NOT NULL DEFAULT 0,
+        block_bytes INTEGER NOT NULL DEFAULT 0,
+        volumes     INTEGER NOT NULL DEFAULT 0,
+        versions    INTEGER NOT NULL DEFAULT 0,
+        read_at     REAL,
+        stale       INTEGER NOT NULL DEFAULT 0,  -- lost a volume or a version: read again
+        -- hints, saved by the scan when the set or the disk files proved in it changed
+        shares      TEXT, files INTEGER, file_bytes INTEGER, twice INTEGER, other_sets INTEGER,
+        on_disk     INTEGER, confirmed INTEGER, hints_at REAL,
+        UNIQUE (folder, prefix)
+    );
+    CREATE TABLE IF NOT EXISTS backup_volumes (
+        file_id  INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+        set_id   INTEGER REFERENCES backup_sets(id) ON DELETE CASCADE,
+        kind     TEXT NOT NULL,             -- dblock, dindex, dlist, or other (not Duplicati's after all)
+        blocks   INTEGER NOT NULL DEFAULT 0,  -- blocks (dblock) or files listed (dlist)
+        bytes    INTEGER NOT NULL DEFAULT 0,
+        read_at  REAL NOT NULL,
+        error    TEXT
+    );
+    CREATE INDEX IF NOT EXISTS backup_volumes_set ON backup_volumes(set_id);
+    CREATE TABLE IF NOT EXISTS backup_files (
+        id         INTEGER PRIMARY KEY,
+        set_id     INTEGER NOT NULL REFERENCES backup_sets(id) ON DELETE CASCADE,
+        path       TEXT NOT NULL,           -- as backed up (the source machine's path)
+        sha256     BLOB NOT NULL,           -- of the whole file
+        name       TEXT NOT NULL,
+        size       INTEGER NOT NULL,
+        mtime      INTEGER,                 -- seconds, UTC
+        first_seen TEXT NOT NULL,           -- the first version listing it (dlist time)
+        UNIQUE (set_id, path, sha256)
+    );
+    CREATE INDEX IF NOT EXISTS backup_files_hash ON backup_files(sha256);
+    CREATE INDEX IF NOT EXISTS backup_files_size ON backup_files(size, set_id);
+    DROP TRIGGER IF EXISTS backup_volume_gone;
+    CREATE TRIGGER backup_volume_gone AFTER DELETE ON backup_volumes
+    WHEN OLD.set_id IS NOT NULL AND OLD.kind IN ('dblock', 'dlist')
+    BEGIN
+        UPDATE backup_sets SET stale = 1 WHERE id = OLD.set_id;
+    END;
+    DROP TRIGGER IF EXISTS files_changed_backup;
+    CREATE TRIGGER files_changed_backup AFTER UPDATE OF size, mtime_ns, inode ON files
+    WHEN NEW.container_id = 0
+    BEGIN
+        DELETE FROM backup_volumes WHERE file_id = NEW.id;
+    END;
+    """,
 ]
 
 # Hash kinds stored in the fingerprints table instead of hashes (see above).
