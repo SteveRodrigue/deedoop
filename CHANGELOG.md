@@ -11,6 +11,20 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.51.0] - 2026-12-20
+
+A big file on disk that is also inside an archive is found again: the Archives screen no longer calls it "not on disk yet". ([#156](https://github.com/SteveRodrigue/deedoop/pull/156))
+
+Zips are read faster: a file inside whose size nothing else has is listed, not unzipped, until a file of that size turns up. ([#157](https://github.com/SteveRodrigue/deedoop/pull/157))
+
+### Changed
+
+- A file inside a zip whose size no other file has (on disk, in another archive, or in the same zip) is listed from the zip's table of contents and counted as not on disk yet. It is not unzipped or hashed. When a file of that size turns up, the full-hash step reads just that file from the zip. Photos, JSON files and archives inside archives are always read. This saves the unzip and one hash row per such file. Tar and 7z files are still read whole.
+
+### Fixed
+
+- A file over 128 KB that is on disk and inside an archive, with no other copy on disk, never had its full hash taken (since files inside archives stopped keeping a quick hash), so videos, documents and other big files inside Takeouts and zips showed as not on disk, and their archive never reached 100%. The full-hash step now also reads such files. The next scan checks each disk's big files once for this (reading only the ones that match a file inside an archive by size); later scans look only from new files and new archives.
+
 ## [0.50.0] - 2026-12-20
 
 Duplicati backups are read in minutes instead of days, and still checked for duplicate files: deedoop reads each backup's own catalog instead of every 100 KB block. ([#155](https://github.com/SteveRodrigue/deedoop/pull/155))
