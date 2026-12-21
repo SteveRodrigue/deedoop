@@ -11,6 +11,27 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.51.1] - 2026-12-21
+
+A change that a restart stopped no longer sits "queued" forever with nothing running. ([#158](https://github.com/SteveRodrigue/deedoop/pull/158))
+
+Scans with the index on an array disk no longer stall for hours stepping aside from their own index reads or probing other disks' hashes. ([#159](https://github.com/SteveRodrigue/deedoop/pull/159))
+
+### Fixed
+
+- A change could stay "queued" for good with nothing running and no way to
+  start, undo or empty it. A restart had stopped its job before the change
+  touched its first file, and Dismiss on the Dashboard closed only the job.
+  Dismiss now closes the change too, and deedoop closes any change whose job
+  has ended when it starts and after each job, so a stuck one from before
+  this fix shows as stopped after the update.
+- A change waiting for Resume after a restart now reads "interrupted" on the
+  Changes pages, with a link to Resume or Dismiss it on the Dashboard, instead
+  of "queued".
+- Behind `/mnt/user` (`shfs`), `indexpace` no longer triggers 15-second step-aside pauses from its own random SQLite reads: kernel readahead on the array disk (e.g. 128 KB+ per 4 KB page) and unpaced web-UI reads were invisible to `rchar`, causing index reads to wait 4–5 minutes out of every 5. The busy-target governor and host-strain guard remain active.
+- Normal paced connections keep SQLite temporary B-trees in memory (`PRAGMA temp_store=MEMORY`) instead of writing to `/tmp` (tmpfs on Unraid) through syscalls that `indexpace` billed at 2× write weight against the array disk's budget. Huge upgrade index builds (`_lean_pairs`) still spill to disk in the index's folder.
+- Per-disk candidate queries (`Photos`, `Photo prints`, `Metadata`, `Archives`, `Takeout JSON`, `Media info`, `Video/Song prints`) now filter by `f.root_id` before running correlated `NOT EXISTS` lookups against `hashes`, `media`, `archives`, `sidecar_json`, `av`, and `fingerprints`, so each disk skips other disks' files instead of probing their hashes.
+
 ## [0.51.0] - 2026-12-20
 
 A big file on disk that is also inside an archive is found again: the Archives screen no longer calls it "not on disk yet". ([#156](https://github.com/SteveRodrigue/deedoop/pull/156))
