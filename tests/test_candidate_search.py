@@ -88,3 +88,27 @@ def test_the_files_are_read_in_id_order_not_one_seek_per_quick_hash(tmp_path):
     assert all({x[0]: x[3] for x in p}.get(r[1]) in ("MATERIALIZE dupv", "MATERIALIZE quick_ids")
                for p, r in walks), plan
     assert not [r for r in plan if r[3].startswith("SCAN f")], plan  # nor a pass over the whole files table
+
+
+def test_per_disk_photo_candidates_filter_roots_before_probing_hashes(tmp_path):
+    """Per-disk candidate queries must filter f.root_id via roots before
+    running correlated NOT EXISTS lookups in hashes/media, so scanning one disk
+    does not probe hashes for photos on every other disk."""
+    c = _index(tmp_path / "i.db", 0)
+    plans: list[list[str]] = []
+    real = c.execute
+
+    class Spy:
+        def execute(self, sql, args=()):
+            plans.append([r[3] for r in real("EXPLAIN QUERY PLAN " + sql, args).fetchall()])
+            return real(sql, args)
+
+    engine._image_candidates(Spy(), 100, disk="disk1")  # type: ignore[arg-type]
+    engine._similar_candidates(Spy(), 100, disk="disk1")  # type: ignore[arg-type]
+    engine._metadata_candidates(Spy(), disk="disk1")  # type: ignore[arg-type]
+    assert len(plans) == 3
+    for plan in plans:
+        roots_pos = next(i for i, line in enumerate(plan) if "SCAN roots" in line)
+        corr_pos = next(i for i, line in enumerate(plan) if "CORRELATED SCALAR SUBQUERY" in line)
+        assert roots_pos < corr_pos, plan
+    c.close()

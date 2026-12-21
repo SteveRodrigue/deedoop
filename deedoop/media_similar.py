@@ -145,7 +145,7 @@ def fp_candidates(conn: sqlite3.Connection, kind: str, disk: str | None = None) 
             {_LOOSE} AND av.kind = ? AND av.duration >= ?{dirty.narrow(conn)}
               AND NOT EXISTS (SELECT 1 FROM fingerprints fp WHERE fp.file_id = f.id AND fp.kind = ?)
               AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = ?)
-              {"AND r.disk = ?" if disk is not None else ""}
+              {"AND f.root_id IN (SELECT id FROM roots WHERE enabled = 1 AND disk = ?)" if disk is not None else ""}
             ORDER BY r.disk, f.dev, f.inode""",  # SC5: placeholders only
         (kind, least, hk, hk + "_none", *([disk] if disk is not None else [])),
     ).fetchall()

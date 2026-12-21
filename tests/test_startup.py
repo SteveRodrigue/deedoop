@@ -194,15 +194,16 @@ def test_a_long_upgrade_shows_its_part_activity_and_latest_log_lines(monkeypatch
     assert "ABCD" not in page
 
 
-def test_connect_temp_store_depends_on_paced(tmp_path):
-    """H4: paced work connections keep SQLite temp tables on disk (FILE=1);
-    short-lived web-pool connections keep them in MEMORY (2)."""
+def test_connect_temp_store_uses_memory_for_normal_connections(tmp_path):
+    """Normal connections (paced and web) keep SQLite temp B-trees in MEMORY (2)
+    so indexpace never bills /tmp syscalls as array-disk parity writes. Large
+    upgrade index builds (_lean_pairs) explicitly switch to FILE on disk."""
     path = tmp_path / "deedoop.db"
     db.init(path)
     paced = db.connect(path, paced=True)
     web_conn = db.connect(path, paced=False)
     try:
-        assert paced.execute("PRAGMA temp_store").fetchone()[0] == 1
+        assert paced.execute("PRAGMA temp_store").fetchone()[0] == 2
         assert web_conn.execute("PRAGMA temp_store").fetchone()[0] == 2
     finally:
         paced.close()

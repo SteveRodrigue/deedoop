@@ -320,7 +320,7 @@ def _lean_pairs(conn: sqlite3.Connection, log: logging.Logger) -> None:
                 shrink_wal(conn, wait_ms=1000)
                 indexpace.charge(_index_path(conn))
         finally:
-            conn.execute("PRAGMA temp_store=FILE")
+            conn.execute("PRAGMA temp_store=MEMORY")
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
 
@@ -1195,7 +1195,12 @@ def connect(path: Path | str, factory: type[sqlite3.Connection] = Conn, paced: b
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA busy_timeout={int(BUSY_MS)}")
-    conn.execute(f"PRAGMA temp_store={'FILE' if paced else 'MEMORY'}")
+    # Keep normal temp B-trees (ORDER BY, temp._since, small CTEs) in memory:
+    # on Unraid /tmp is tmpfs (RAM) anyway, and temp_store=FILE routes them
+    # through read/write syscalls that indexpace bills at 2x write weight as if
+    # they were array-disk parity writes. Large upgrade index builds (_lean_pairs)
+    # explicitly switch to temp_store=FILE with temp_store_directory on disk.
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-65536")
     # After a checkpoint the write-ahead log is cut back to this size instead of
     # staying as large as it once grew (it reached gigabytes in a long first scan).

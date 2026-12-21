@@ -89,7 +89,8 @@ def probe_candidates(conn: sqlite3.Connection, exts: list[str], disk: str | None
     return conn.execute(
         f"""SELECT f.id, f.size, f.mtime_ns, f.dev, f.inode, f.dir, f.name, f.ext, r.disk, r.path AS root_path
             {_LOOSE} AND f.ext IN ({_marks(len(exts))}){dirty.narrow(conn)}
-              AND NOT EXISTS (SELECT 1 FROM av WHERE av.file_id = f.id) {"AND r.disk = ?" if one else ""}
+              AND NOT EXISTS (SELECT 1 FROM av WHERE av.file_id = f.id)
+              {"AND f.root_id IN (SELECT id FROM roots WHERE enabled = 1 AND disk = ?)" if one else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
         [*exts, *one],
     ).fetchall()
