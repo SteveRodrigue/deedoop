@@ -135,14 +135,20 @@ def _make_budget(db_path: Path, target: int | None = None) -> pace.Bucket:
     devices = _drives(db_path)
     if not devices:
         return pace.Bucket(FALLBACK_BPS, burst=1.0)
+    if _share(db_path):
+        # Behind /mnt/user (FUSE/shfs), the kernel counts disk reads for shfs,
+        # not for deedoop. Counting our own read calls (rchar via share_reads)
+        # misses kernel block-device readahead (e.g. 128 KB+ on disk for a
+        # single 4 KB SQLite page), filesystem metadata reads, and unpaced
+        # web-UI reads, so "another program" falsely fires on deedoop's own
+        # random B-tree lookups and stalls index work 4-5 min of every 5 min.
+        # Keep the busy-target governor (diskstats io_ticks) and host-strain
+        # guard (wait_for_calm), without step-aside.
+        return pace.Governor(lambda: pace.busy_ms(devices), target, others=None)
 
     def others() -> int | None:
         # Every read deedoop makes is its own on the index's drive, whichever
-        # thread or process makes it, and so are the ones shfs makes for the
-        # index (pace.process_reads). Job 32 (2026-12-17) counted only the
-        # calling thread's storage reads: behind /mnt/user those are 0, so the
-        # index's own reads were "another program" and index work stepped
-        # aside from itself, 15 s at a time, for hours.
+        # thread or process makes it (pace.process_reads).
         io, own = pace.drive_io(devices), pace.process_reads()
         if io is None or own is None:
             return None

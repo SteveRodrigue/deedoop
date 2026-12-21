@@ -93,7 +93,7 @@ def archive_candidates(conn: sqlite3.Connection, settings: dict, disk: str | Non
                               AND (a.unstored IS NOT NULL OR a.kind = 'zip')
                               -- read partway when a scan stopped: carry on
                               AND a.resume_at IS NULL)
-              {"AND r.disk = ?" if disk is not None else ""}
+              {"AND f.root_id IN (SELECT id FROM roots WHERE enabled = 1 AND disk = ?)" if disk is not None else ""}
             ORDER BY r.disk, r.path, f.dir, f.name""",  # SC5: placeholders only
         [*exts, needed_version(settings), RETRY_ERROR,
          *([disk] if disk is not None else [])],
@@ -142,7 +142,7 @@ def loose_json_candidates(conn: sqlite3.Connection, settings: dict, disk: str | 
               AND f.size <= {JSON_LIMIT}{dirty.narrow(conn)}
               AND NOT EXISTS (SELECT 1 FROM sidecar_json s WHERE s.file_id = f.id)
               AND NOT EXISTS (SELECT 1 FROM hashes h WHERE h.file_id = f.id AND h.kind = 'json_none')
-              {"AND r.disk = ?" if disk is not None else ""}""",  # SC5: placeholders only
+              {"AND f.root_id IN (SELECT id FROM roots WHERE enabled = 1 AND disk = ?)" if disk is not None else ""}""",  # SC5: placeholders only
         [disk] if disk is not None else [],
     ).fetchall()
     out = []

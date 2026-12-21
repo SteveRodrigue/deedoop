@@ -992,7 +992,9 @@ def _same_in_twins(conn: sqlite3.Connection, row) -> list[int]:
     return out
 
 
-_DISK = "AND r.disk = ?"  # one disk's files, for that disk's job in the queue
+# Filter by f.root_id (not r.disk) so SQLite skips other disks' rows before
+# running correlated NOT EXISTS lookups in hashes/media.
+_DISK = "AND f.root_id IN (SELECT id FROM roots WHERE enabled = 1 AND disk = ?)"
 
 
 def _disk_arg(disk: str | None) -> list[str]:

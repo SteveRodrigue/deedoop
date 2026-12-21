@@ -190,30 +190,33 @@ def test_activity_counts_what_paced_work_moved(unraid, monkeypatch):
 
 
 def test_the_index_never_steps_aside_from_its_own_reads_through_the_share_layer(unraid, monkeypatch):
-    """Job 32 (2026-12-17): with the index behind /mnt/user, shfs reads the
-    array disk for deedoop and the kernel counts those reads for shfs. The
-    index's governor took them for another program and stepped aside from
-    itself, 15 s at a time: a candidate search and a folder sat for hours."""
+    """Behind /mnt/user (shfs), kernel block-device readahead (e.g. 128 KB+ per
+    4 KB SQLite page) and unpaced web-UI reads make diskstats - share_reads()
+    falsely fire 'another program' on deedoop's own random B-tree reads, stalling
+    index work 4-5 min out of every 5 (scan #48). Behind shfs, the index
+    governor keeps the busy target without step-aside; on a direct disk mount,
+    step-aside stays active."""
     indexpace.reset()
-    monkeypatch.setattr(indexpace, "_share", lambda path: True)
-    monkeypatch.setattr(indexpace, "CHECK_SECONDS", 0)
-    drive = [0]
-    monkeypatch.setattr(pace, "drive_io", lambda devices, proc="/proc": (drive[0], 0))
-    monkeypatch.setattr(pace, "_io_read_bytes", lambda path: 0)  # storage counters stay at 0 through FUSE
     monkeypatch.setattr(indexpace, "_drives", lambda path: ["sdz"])
     monkeypatch.setattr(pace, "busy_ms", lambda devices, proc="/proc": {"sdz": 0})
-    io = [0]
-    monkeypatch.setattr(indexpace, "_io_so_far", lambda tid: (0, io[0], 0, 0))
+    drive = [0]
+    monkeypatch.setattr(pace, "drive_io", lambda devices, proc="/proc": (drive[0], 0))
+    monkeypatch.setattr(pace, "_io_read_bytes", lambda path: 0)
+
+    # Behind shfs: busy-target governor stays active, step-aside (others) is off.
+    monkeypatch.setattr(indexpace, "_share", lambda path: True)
     budget = indexpace._make_budget(unraid.db_path)
-    seen = budget.others()
-    indexpace.charge(unraid.db_path)  # first look
-    for _ in range(3):  # 3 MB of index pages asked for, which shfs read from the disk
-        io[0] += 1_000_000
-        drive[0] += 1_000_000
-        indexpace.charge(unraid.db_path)
-    assert budget.others() - seen == 0  # all of it deedoop's own
-    drive[0] += 5_000_000  # and a real other reader still shows
-    assert budget.others() - seen == 5_000_000
+    assert isinstance(budget, pace.Governor)
+    assert budget.others is None
+
+    # Direct mount: step-aside stays active and sees external readers.
+    monkeypatch.setattr(indexpace, "_share", lambda path: False)
+    direct = indexpace._make_budget(unraid.db_path)
+    assert isinstance(direct, pace.Governor)
+    assert direct.others is not None
+    seen = direct.others()
+    drive[0] += 5_000_000
+    assert direct.others() - seen == 5_000_000
     indexpace.reset()
 
 
