@@ -68,6 +68,7 @@ from .actions import (
     list_actions,
     request_purge,
     request_undo,
+    settle_orphans,
 )
 from .executor import (
     _SET_CHECKS,
@@ -305,6 +306,7 @@ __all__ = [
     "removal_skip",
     "request_purge",
     "request_undo",
+    "settle_orphans",
     "require_open",
     "review_removals",
     "run_action",

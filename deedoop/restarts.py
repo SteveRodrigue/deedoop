@@ -211,7 +211,9 @@ def _stop(conn: sqlite3.Connection, job_id: int, why: str, now: float) -> None:
     conn.execute("INSERT INTO scan_log(job_id, at, level, message) VALUES (?, ?, 'info', ?)", (job_id, now, why))
     if job["type"] in ("action", "undo"):
         # A change cut short by a crash never recorded its end (changes._finish).
+        # 'queued' too: a restart can come after the job started but before the
+        # change touched its first file; it stayed "queued" for good (2026-12-21).
         action = json.loads(job["params"] or "{}").get("action_id")
         if action is not None:
             conn.execute("UPDATE actions SET state = 'stopped', finished_at = COALESCE(finished_at, ?) "
-                         "WHERE id = ? AND state = 'running'", (now, action))
+                         "WHERE id = ? AND state IN ('queued', 'running')", (now, action))

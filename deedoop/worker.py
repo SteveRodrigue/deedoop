@@ -359,6 +359,7 @@ class Worker:
             # A job that was running when deedoop stopped waits for Resume on the
             # Dashboard (or carries on, if Setup says so); an unclean stop is noticed.
             began = restarts.begin(conn, self.cfg.config_dir)
+            self._settle_changes(conn)
         finally:
             conn.close()
         if began["scheduled_today"]:
@@ -369,6 +370,15 @@ class Worker:
         self._thread.start()
         self._watcher = threading.Thread(target=self._watch_parity, name="deedoop-parity", daemon=True)
         self._watcher.start()
+
+    @staticmethod
+    def _settle_changes(conn: sqlite3.Connection) -> None:
+        """A change whose job is over never stays "queued" (changes.settle_orphans)."""
+        try:
+            for aid in changes.settle_orphans(conn):
+                log.warning("Change %s was still marked queued or running after its job ended; closed it", aid)
+        except sqlite3.Error:  # a locked index: the next job or start tries again
+            log.warning("Could not check for changes left marked queued; will try again", exc_info=True)
 
     def shutdown(self, timeout: float = 10) -> None:
         restarts.end(self.cfg.config_dir)  # a clean stop, even if the job takes a while to wind down
@@ -639,6 +649,7 @@ class Worker:
             if job["type"] in ("action", "undo", "purge") and state != "queued":
                 # its process may have died before recording how it ended (issue #68)
                 changes.close_action(conn, params.get("action_id"), job["type"])
+            self._settle_changes(conn)
             self.compactor.touch()  # after a quiet spell, see whether there is space to give back
             return state != "queued"
         finally:
