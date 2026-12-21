@@ -8,7 +8,7 @@
 <section class="card">
   <div class="row between">
     <h2 style="margin:0;overflow-wrap:anywhere">{{ a.label }}</h2>
-    <span class="pill {{ 'ok' if a.state == 'done' else 'warn' if a.state in ('failed', 'stopped') else '' }}">{{ a.state }}</span>
+    <span class="pill {{ 'ok' if a.state == 'done' else 'warn' if a.state in ('failed', 'stopped') or a.interrupted else '' }}">{{ "interrupted" if a.interrupted else a.state }}</span>
   </div>
   <dl class="kv" style="margin-top:10px">
     <dt>How</dt><dd>{{ modes.get(a.mode) if a.kind == "remove" else "Move files to their planned place" }}
@@ -22,7 +22,8 @@
       {% elif a.kept_back %}<span class="small">{{ "{:,}".format(a.kept_back) }} kept because the copy you kept no longer matches (see below); Undo puts them back</span>
       {% elif gate.quarantine_days and a.finished_at %}<span class="muted small">deleted automatically after {{ gate.quarantine_days }} days</span>{% endif %}</dd>{% endif %}
   </dl>
-  {% if not a.busy and gate.open %}
+  {% if a.interrupted %}<p class="muted small">deedoop restarted before this change finished. It waits for you: <a href="/">Resume or Dismiss it on the Dashboard</a>.</p>
+  {% elif not a.busy and gate.open %}
   <div class="row" style="margin-top:12px">
     {% if a.can_undo %}<form method="post" action="/changes/{{ a.id }}/undo">{% include "_csrf.html" %}<button class="secondary"{% if waits_for %} title="Starts when {{ waits_for }} finishes"{% endif %}>Undo the whole change</button></form>{% endif %}
     {% if a.quarantined %}

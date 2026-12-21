@@ -292,6 +292,15 @@ def _hydrate_actions(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[
             (len(UNDO_FAILED), UNDO_FAILED, len(KEPT_BACK), KEPT_BACK, *chunk),
         ):
             agg[row["action_id"]] = row
+    # A change whose job a restart interrupted waits for Resume or Dismiss on
+    # the Dashboard: say so rather than a bare "queued" (2026-12-21).
+    held_ids = {
+        r[0]
+        for r in conn.execute(
+            "SELECT json_extract(params, '$.action_id') FROM jobs WHERE state = 'interrupted' AND type = 'action'"
+        )
+        if r[0] is not None
+    }
     busy_ids = {
         r[0]
         for r in conn.execute(
@@ -325,6 +334,7 @@ def _hydrate_actions(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[
             has_done = bool(m["has_done"])
         a["can_undo"] = has_done and a["mode"] != "delete" and a["state"] in ("done", "stopped", "failed")
         a["busy"] = a["id"] in busy_ids
+        a["interrupted"] = a["id"] in held_ids
         out.append(a)
     return out
 
@@ -362,6 +372,25 @@ def _finish(conn, action_id: int, state: str | None = None) -> dict:
         args.append(state)
     conn.execute(f"UPDATE actions SET {', '.join(sets)} WHERE id = ?", args + [action_id])  # noqa: S608 - fixed column names + "?" placeholders (SC5)
     return counts
+
+
+def settle_orphans(conn: sqlite3.Connection) -> list[int]:
+    """Close every change still marked queued or running whose job is over.
+
+    Found live (2026-12-21): a change showed "queued" for good with nothing
+    running and no way to start, undo or dismiss it. Its job had ended (a
+    restart interrupted it before it started a file and the notice was
+    dismissed, or recording its end failed) while the change itself never
+    heard. Called when deedoop starts and after each job: one read of the
+    small actions table joined to its job by id, writes only for a stray.
+    Returns the ids it closed."""
+    rows = conn.execute(
+        "SELECT a.id, j.state FROM actions a JOIN jobs j ON j.id = a.job_id "
+        "WHERE a.state IN ('queued', 'running') AND j.state NOT IN ('queued', 'running', 'interrupted')"
+    ).fetchall()
+    for r in rows:
+        close_action(conn, r["id"], "action", state="stopped" if r["state"] == "stopped" else "failed")
+    return [r["id"] for r in rows]
 
 
 def close_action(conn: sqlite3.Connection, action_id: int | None, job_type: str = "action",

@@ -724,6 +724,45 @@ def test_a_change_cut_short_by_a_restart_and_dismissed_can_still_be_undone(unrai
     assert Path(it["src_path"]).read_bytes() == DATA
 
 
+def test_a_change_interrupted_before_its_first_file_and_dismissed_is_not_left_queued(unraid, conn, dups):
+    # Found live (2026-12-21): the restart came after the job started, before the
+    # change touched a file, so the change itself was still 'queued'; Dismiss left
+    # it "queued" for good with nothing running.
+    from deedoop import restarts
+
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    conn.execute("UPDATE jobs SET state = 'running', started_at = 1 WHERE type = 'action'")
+    restarts.begin(conn, unraid.config_dir)
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "queued" and a["interrupted"] and not a["busy"]
+    from tests.test_web import make_client
+
+    with make_client(unraid) as client:  # the page says so, not a bare "queued"
+        assert "Resume or Dismiss it on the Dashboard" in client.get(f"/changes/{aid}").text
+    n = next(n for n in restarts.open_notices(conn) if n["job_id"])
+    restarts.dismiss(conn, n["id"])
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "stopped" and not a["interrupted"]
+
+
+def test_settle_orphans_closes_a_change_whose_job_ended_without_telling_it(unraid, conn, dups):
+    allow(conn)
+    gid = conn.execute("SELECT id FROM groups WHERE method = 'exact'").fetchone()[0]
+    changes.mark_group(conn, gid, fid(conn, "a.bin"))
+    aid = changes.create_removal(conn, dups, "quarantine")
+    assert changes.settle_orphans(conn) == []  # still queued with its job: left alone
+    conn.execute("UPDATE jobs SET state = 'interrupted' WHERE type = 'action'")
+    assert changes.settle_orphans(conn) == []  # waits for Resume or Dismiss
+    conn.execute("UPDATE jobs SET state = 'stopped' WHERE type = 'action'")
+    assert changes.settle_orphans(conn) == [aid]
+    a = changes.get_action(conn, aid)
+    assert a["state"] == "stopped" and a["finished_at"] and a["counts"] == {"pending": a["total"]}
+    assert changes.settle_orphans(conn) == []  # nothing more to write
+
+
 # -- issue #70: a file Undo could not put back is never purged by itself ------------------
 
 
