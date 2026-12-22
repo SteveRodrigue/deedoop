@@ -108,11 +108,14 @@ class Status:
 
     # -- progress -----------------------------------------------------------
 
-    def reset(self, **kw: Any) -> None:
+    def reset(self, prior: dict[str, Any] | None = None, **kw: Any) -> None:
         with self._lock:
             now = time.time()
+            carried = _carry_over(prior) if isinstance(prior, dict) and prior else {}
+            prior_active = carried.get("prior_active", 0.0)
             self._data = {"disks": {}, "started": now, "paused_total": 0.0, "paused_since": None,
-                          "phase_started": now, "phase_active": 0.0, "log_dropped": 0, **kw}
+                          "phase_started": now, "phase_active": prior_active, "log_dropped": 0,
+                          **carried, **kw}
             self._log, self._flushed, self._progress_lines = [], 0, 0
             self._samples.clear()
             self._disk_samples.clear()
@@ -120,7 +123,7 @@ class Status:
     def _active(self, now: float) -> float:
         d = self._data
         paused = d.get("paused_total", 0.0) + (now - d["paused_since"] if d.get("paused_since") else 0.0)
-        return max(0.0, now - d.get("started", now) - paused)
+        return max(0.0, now - d.get("started", now) - paused) + d.get("prior_active", 0.0)
 
     def set(self, **kw: Any) -> None:
         with self._lock:
@@ -379,6 +382,46 @@ class Status:
         """The last ``n`` drained lines were not written after all: drain them again."""
         with self._lock:
             self._flushed = max(0, self._flushed - n)
+
+
+_WALK_KEYS = ("walked", "walked_bytes", "walked_dirs", "new", "changed")
+
+
+def _carry_over(prior: dict[str, Any]) -> dict[str, Any]:
+    """What survives a restart when a job resumes: completed stage timings,
+    cumulative working time, and walk totals for disks that finished walking.
+    Transient state (busy, current file, failed, empty) is left behind so the
+    resumed run starts clean."""
+    out: dict[str, Any] = {}
+    if isinstance(prior.get("active"), int | float) and prior["active"] > 0:
+        out["prior_active"] = float(prior["active"])
+    if isinstance(prior.get("log_dropped"), int) and prior["log_dropped"] > 0:
+        out["log_dropped"] = prior["log_dropped"]
+    disk_times: dict[str, dict[str, float]] = {}
+    if isinstance(prior.get("disk_times"), dict):
+        for name, phases in prior["disk_times"].items():
+            if isinstance(phases, dict):
+                clean = {p: float(t) for p, t in phases.items() if isinstance(t, int | float)}
+                if clean:
+                    disk_times[name] = clean
+    if disk_times:
+        out["disk_times"] = disk_times
+    for key in ("phase_times", "step_times"):
+        if isinstance(prior.get(key), dict):
+            clean = {k: float(v) for k, v in prior[key].items() if isinstance(v, int | float)}
+            if clean:
+                out[key] = clean
+    disks: dict[str, dict[str, Any]] = {}
+    if isinstance(prior.get("disks"), dict):
+        for name, d in prior["disks"].items():
+            if not isinstance(d, dict) or "walk" not in disk_times.get(name, {}):
+                continue  # mid-walk disks re-walk their unfinished folders: don't double-count
+            kept = {k: d[k] for k in _WALK_KEYS if isinstance(d.get(k), int | float)}
+            if kept:
+                disks[name] = kept
+    if disks:
+        out["disks"] = disks
+    return out
 
 
 def _rate(s: collections.deque, phase: str, files: int, size: int, now: float, paused: bool) -> tuple[float, float]:

@@ -280,3 +280,87 @@ def test_late_warnings_of_a_long_scan_are_kept():
     lines = [m for _, level, m in st.recent_log(5) if level == "warn"]
     assert lines == ["/mnt/disk3/late: cannot open folder (Permission denied)"]
     assert st.snapshot()["log_dropped"] >= 50
+
+
+def test_resumed_status_preserves_completed_stages_walk_totals_and_active_time():
+    """Resuming a scan after a restart keeps finished stages' timings, disk
+    walk totals, and cumulative active time so the stage table does not show
+    '—' and '0 files walked' for work done before the restart."""
+    prior = {
+        "active": 7200.0,
+        "log_dropped": 3,
+        "disk_times": {
+            "disk1": {"walk": 1800.0, "hash_image": 600.0},
+            "disk2": {"walk": 780.0},
+        },
+        "phase_times": {"walk": 1800.0, "hash_image": 600.0},
+        "step_times": {"group:exact": 12.0},
+        "disks": {
+            "disk1": {"walked": 800_000, "walked_bytes": 3_900_000_000_000, "walked_dirs": 5000,
+                      "new": 125, "changed": 2, "busy": True, "phase": "archives", "current": "/mnt/disk1/a.zip",
+                      "empty": ["probe"]},
+            "disk2": {"walked": 100_000, "walked_bytes": 1_800_000_000_000, "new": 0, "changed": 0},
+            # disk4 was mid-walk before restart ("walk" not in disk_times): must not carry partial counts
+            "disk4": {"walked": 12_345, "walked_bytes": 50_000_000, "new": 10, "changed": 0, "busy": True},
+        },
+    }
+    st = Status()
+    st.reset(prior=prior, job=48, type="scan", phase="starting")
+    st.set(per_disk=True, plan=["walk", "hash_image", "archives", "group"],
+           disks_order=["disk1", "disk2", "disk4"])
+    for d in ("disk1", "disk2", "disk4"):
+        st.disk(d, state="waiting", pos=0)
+    # On resume, already-walked disks have nothing left for walk/hash_image -> disk_empty is called.
+    st.disk_empty("disk1", "walk")
+    st.disk_empty("disk1", "hash_image")
+    st.disk_empty("disk2", "walk")
+    st.disk_phase("disk1", "archives", todo_bytes=1000, done_bytes=0)
+
+    snap = st.snapshot()
+    assert snap["active"] >= 7200.0
+    assert snap["log_dropped"] == 3
+    assert snap["disks"]["disk1"]["walked"] == 800_000
+    assert snap["disks"]["disk1"]["new"] == 125
+    assert "current" not in snap["disks"]["disk1"] or snap["disks"]["disk1"]["current"] == ""
+    assert "walked" not in snap["disks"]["disk4"]  # mid-walk disk starts clean
+
+    view = progress_view(snap, time.time())
+    grid = {r["disk"]: r for r in view["grid"]["rows"]}
+    assert grid["disk1"]["size"] == 3_900_000_000_000
+    assert grid["disk1"]["cells"][0] == {"state": "done", "took": "30 min"}   # walk: ✓ not —
+    assert grid["disk1"]["cells"][1] == {"state": "done", "took": "10 min"}   # hash_image: ✓ not —
+    assert grid["disk1"]["cells"][2]["state"] == "run"                        # archives running now
+    assert grid["disk2"]["cells"][0] == {"state": "done", "took": "13 min"}
+    assert grid["disk4"]["size"] == 0
+    # Newly started phase elapsed time starts at ~0, not 7200 s.
+    assert view["disks"]["disk1"]["elapsed"] == "0 s"
+
+
+def test_worker_loads_saved_progress_when_resuming_job(unraid, conn, monkeypatch):
+    """Worker._run_next passes saved jobs.progress to Status.reset(prior=...) when resuming."""
+    import json
+
+    from deedoop.worker import Worker
+
+    jid = db.enqueue_job(conn, "scan")
+    saved = {
+        "active": 3600.0,
+        "disk_times": {"disk1": {"walk": 900.0}},
+        "disks": {"disk1": {"walked": 42_000, "walked_bytes": 1_000_000_000, "new": 7, "changed": 1}},
+    }
+    conn.execute("UPDATE jobs SET started_at = ?, progress = ? WHERE id = ?",
+                 (time.time() - 4000, json.dumps(saved), jid))
+
+    w = Worker(unraid)
+    seen = {}
+
+    def fake_run(job, params):
+        seen["snap"] = w.status.snapshot()
+        return "done", None, {}
+
+    monkeypatch.setattr(w, "_run_job", fake_run)
+    assert w._run_next() is True
+    assert seen["snap"]["active"] >= 3600.0
+    assert seen["snap"]["disk_times"] == {"disk1": {"walk": 900.0}}
+    assert seen["snap"]["disks"]["disk1"]["walked"] == 42_000
+    assert seen["snap"]["disks"]["disk1"]["walked_bytes"] == 1_000_000_000
