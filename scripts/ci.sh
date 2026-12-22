@@ -36,12 +36,20 @@ quick() {
 
 audit() {
   step "pip-audit (SC9)"
+  # Accepted for one exact version only, so the exception ends with the next Pillow update.
+  # CVE-2026-137940: PIL.ImageMath can crash on a crafted image. No release fixes it yet
+  # (13.1.0 will), and deedoop never uses ImageMath: ruff bans it in pyproject.toml.
+  local accepted=()
+  if grep -q '^pillow==13\.0\.0 ' requirements.lock; then
+    accepted=(--ignore-vuln CVE-2026-137940)
+    echo "  accepted until Pillow 13.1.0: CVE-2026-137940 (ImageMath, which deedoop never uses)"
+  fi
   if docker image inspect "$IMAGE-test" >/dev/null 2>&1; then
     docker run --rm "${RUN_OPTS[@]}" --entrypoint pip-audit "$IMAGE-test" --cache-dir /tmp/pip-audit \
       -r /src/requirements.lock --require-hashes \
-      --disable-pip --progress-spinner off
+      --disable-pip --progress-spinner off "${accepted[@]}"
   else
-    pip-audit -r requirements.lock --require-hashes --disable-pip --progress-spinner off
+    pip-audit -r requirements.lock --require-hashes --disable-pip --progress-spinner off "${accepted[@]}"
   fi
 }
 
