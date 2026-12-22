@@ -11,6 +11,14 @@ Pull requests don't edit this file: each adds a fragment in
 here when it is merged.
 What is planned next is in [ROADMAP.md](ROADMAP.md).
 
+## [0.51.2] - 2026-12-22
+
+A resumed scan now keeps its completed stages, walk totals, and cumulative running time in the Scan progress table. ([#160](https://github.com/SteveRodrigue/deedoop/pull/160))
+
+### Fixed
+
+- Resuming an interrupted scan after a restart no longer resets `Status` from scratch: completed stages' timings (`disk_times`, `phase_times`, `step_times`), cumulative working time (`active`), and walk counts/sizes for disks that already finished walking are restored from the job's saved progress. Stages finished before the restart now keep their `✓` timing instead of showing `—`, and `Files walked` / `New / changed` / disk sizes stay populated.
+
 ## [0.51.1] - 2026-12-21
 
 A change that a restart stopped no longer sits "queued" forever with nothing running. ([#158](https://github.com/SteveRodrigue/deedoop/pull/158))
