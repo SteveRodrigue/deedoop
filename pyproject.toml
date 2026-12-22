@@ -76,5 +76,6 @@ ignore = ["E501"]  # long SQL lines read better unwrapped
 "os.remove".msg = "SC2: delete files through deedoop.safepath."
 "shutil.move".msg = "SC2: move files through deedoop.safepath."
 "shutil.rmtree".msg = "SC2: never delete folder trees."
+"PIL.ImageMath".msg = "SC9: CVE-2026-137940 crashes it in Pillow 13.0.0 (accepted in scripts/ci.sh because it is unused)."
 "pickle".msg = "Never unpickle data; use JSON."
 "marshal".msg = "Never unmarshal data; use JSON."

@@ -145,6 +145,11 @@ commit SHA. Dependabot proposes updates weekly.
 *Checked by:* `make audit` (pip-audit on the lock file) and Trivy (image scan)
 in `make ci`; CodeQL on GitHub.
 
+An advisory with no fixed release is accepted only when deedoop cannot reach
+the affected code. `audit` in `scripts/ci.sh` then names the advisory, the
+reason and the exact package version it applies to, so the exception ends with
+the next update, and ruff bans the affected module (`TID251`).
+
 ### SC10 Every control has a test
 
 A security fix ships with a test that fails without it. Never weaken,
