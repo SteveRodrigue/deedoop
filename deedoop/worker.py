@@ -612,7 +612,15 @@ class Worker:
                 self._user_paused = self._parity_held = False
                 self.current_job = job["id"]
                 self._job_is_scheduled = bool(params.get("scheduled"))
-            self.status.reset(job=job["id"], type=job["type"], phase="starting")
+            prior = None
+            if job["started_at"] and job["progress"]:
+                try:
+                    loaded = json.loads(job["progress"])
+                    if isinstance(loaded, dict):
+                        prior = loaded
+                except ValueError:
+                    pass
+            self.status.reset(prior=prior, job=job["id"], type=job["type"], phase="starting")
             db.prune_logs(conn)
             self.status.log("info", f"{JOB_NAMES.get(job['type'], job['type'])} #{job['id']} "
                                     f"{'resumed' if job['started_at'] else 'started'}"
